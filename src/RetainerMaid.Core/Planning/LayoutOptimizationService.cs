@@ -1,5 +1,6 @@
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 
@@ -13,7 +14,8 @@ public interface ILayoutOptimizationService
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         PlanningSettings settings,
-        DateTimeOffset nowUtc);
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null);
 }
 
 public sealed class LayoutOptimizationService : ILayoutOptimizationService
@@ -24,7 +26,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         PlanningSettings settings,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -47,7 +50,22 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         var placements = new Dictionary<string, PlannedItemPlacement>(allSlots.Count, StringComparer.Ordinal);
         var plannedSlotsUsed = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
+        var plannedCategorySlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal);
+        var plannedSecondarySlots = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
         var movableSlots = new List<MovableSlot>();
+
+        void RecordPlacedCategory(string containerId, string? uiCategory, int slotDelta = 1)
+        {
+            var cat = NormalizeCategory(uiCategory);
+            var catMap = plannedCategorySlots[containerId];
+            catMap[cat] = catMap.GetValueOrDefault(cat) + slotDelta;
+            if (containerMeta.TryGetValue(containerId, out var cm)
+                && cm.Role is not null
+                && cm.Role.SecondaryCategories.Contains(cat))
+            {
+                plannedSecondarySlots[containerId] += slotDelta;
+            }
+        }
 
         // Step 1: Lock fixed, protected, NPC sale, and non-movable items in place.
         foreach (var slot in allSlots)
@@ -75,6 +93,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     IsProtected = isProtected,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
+                RecordPlacedCategory(cInfo.ContainerId, itemMeta?.UiCategoryName);
                 continue;
             }
 
@@ -92,6 +111,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     IsProtected = false,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
+                RecordPlacedCategory(cInfo.ContainerId, itemMeta?.UiCategoryName);
                 continue;
             }
 
@@ -119,15 +139,20 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     IsProtected = false,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
+                RecordPlacedCategory(cInfo.ContainerId, itemMeta?.UiCategoryName);
                 continue;
             }
+
+            ItemUsageProfile? usageProfile = null;
+            usageProfiles?.TryGetValue(slot.Item.ItemId, out usageProfile);
 
             movableSlots.Add(new MovableSlot(
                 slot,
                 cInfo,
                 itemMeta,
                 decision,
-                hasValidPin ? userOverride!.PinnedContainerId : null));
+                hasValidPin ? userOverride!.PinnedContainerId : null,
+                usageProfile));
         }
 
         var slotsFreedByConsolidation = 0;
@@ -179,6 +204,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 .FirstOrDefault() ?? members[0].Slot.SlotKey;
 
             plannedSlotsUsed[targetId] += neededSlots;
+            RecordPlacedCategory(targetId, primary.Metadata?.UiCategoryName, neededSlots);
             slotsFreedByConsolidation += members.Count - neededSlots;
 
             foreach (var member in members)
@@ -207,14 +233,29 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
-        // Step 3: Inertia Pass — keep items already in an acceptable target container.
+        // Step 3: Inertia Pass — keep items already in an acceptable target container (unless violating diversity cap).
         var needsRelocation = new List<MovableSlot>();
         foreach (var item in remainingMovable)
         {
             var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
-            if (candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta))
+            var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
+            var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
+            var inertiaOk = candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta);
+            if (inertiaOk && !isPinned)
+            {
+                inertiaOk = CanAcceptWithDiversity(
+                    item.Container,
+                    uiCat,
+                    plannedSlotsUsed[item.Container.ContainerId],
+                    pendingInTarget: 0,
+                    plannedCategorySlots[item.Container.ContainerId],
+                    plannedSecondarySlots[item.Container.ContainerId]);
+            }
+
+            if (inertiaOk)
             {
                 plannedSlotsUsed[item.Container.ContainerId]++;
+                RecordPlacedCategory(item.Container.ContainerId, uiCat);
                 placements[item.Slot.SlotKey] = new PlannedItemPlacement
                 {
                     OriginalStack = item.Slot.Item,
@@ -233,36 +274,81 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
+        // Deterministic ordering so layout results are reproducible across runs.
+        needsRelocation = needsRelocation
+            .OrderByDescending(m => !string.IsNullOrWhiteSpace(m.PinnedContainerId))
+            .ThenBy(m => m.Slot.Item.ContainerId, StringComparer.Ordinal)
+            .ThenBy(m => m.Slot.Item.SubContainerKey, StringComparer.Ordinal)
+            .ThenBy(m => m.Slot.Item.SlotIndex)
+            .ToList();
+
         // Track pending outgoing counts so we never over-commit a container whose own item might fail to relocate.
         var pendingOutgoingByContainer = needsRelocation
             .GroupBy(m => m.Container.ContainerId, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-        // Step 4: Relocate remaining items where capacity allows.
+        // Step 4: Relocate remaining items where capacity & diversity constraints allow (pins override diversity caps).
         foreach (var item in needsRelocation)
         {
             var sourceId = item.Container.ContainerId;
             pendingOutgoingByContainer[sourceId]--;
 
             var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
+            var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
+            var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
             string? chosenTarget = null;
+            var usedSoftCapFallback = false;
 
+            // Pass 4a: Strict capacity + diversity cap & secondary reservation (bypassed for explicit user pins)
             foreach (var candidateId in candidates)
             {
-                if (string.Equals(candidateId, sourceId, StringComparison.Ordinal))
-                {
-                    chosenTarget = sourceId;
-                    break;
-                }
-
                 var targetMeta = containerMeta[candidateId];
+                var isSame = string.Equals(candidateId, sourceId, StringComparison.Ordinal);
                 var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
                 var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
 
-                if (projectedInTarget < targetMeta.EffectiveCapacity && projectedInTarget < targetMeta.Capacity)
+                if (!isSame && (projectedInTarget >= targetMeta.EffectiveCapacity || projectedInTarget >= targetMeta.Capacity))
                 {
-                    chosenTarget = candidateId;
-                    break;
+                    continue;
+                }
+
+                if (!isPinned && !CanAcceptWithDiversity(
+                        targetMeta,
+                        uiCat,
+                        plannedSlotsUsed[candidateId],
+                        pendingInTarget,
+                        plannedCategorySlots[candidateId],
+                        plannedSecondarySlots[candidateId]))
+                {
+                    continue;
+                }
+
+                chosenTarget = candidateId;
+                break;
+            }
+
+            // Pass 4b: Soft-cap fallback if diversity cap or secondary reservation made placement impossible
+            if (chosenTarget is null)
+            {
+                foreach (var candidateId in candidates)
+                {
+                    if (string.Equals(candidateId, sourceId, StringComparison.Ordinal))
+                    {
+                        chosenTarget = sourceId;
+                        usedSoftCapFallback = true;
+                        break;
+                    }
+
+                    var targetMeta = containerMeta[candidateId];
+                    var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
+                    var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
+
+                    if (projectedInTarget < targetMeta.EffectiveCapacity && projectedInTarget < targetMeta.Capacity)
+                    {
+                        chosenTarget = candidateId;
+                        usedSoftCapFallback = true;
+                        break;
+                    }
                 }
             }
 
@@ -271,8 +357,13 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 chosenTarget = sourceId;
                 warnings.Add($"No capacity available in target tier for item #{item.Slot.Item.ItemId}; kept in {item.Container.DisplayName}.");
             }
+            else if (usedSoftCapFallback && !isPinned && containerMeta[chosenTarget].Role is { } fallbackRole)
+            {
+                warnings.Add($"Category '{uiCat}' exceeded diversity cap ({fallbackRole.MaxCategoryShare:P0}) or secondary reservation in {containerMeta[chosenTarget].DisplayName} (soft-cap fallback).");
+            }
 
             plannedSlotsUsed[chosenTarget]++;
+            RecordPlacedCategory(chosenTarget, uiCat);
             var moved = !string.Equals(chosenTarget, sourceId, StringComparison.Ordinal);
 
             placements[item.Slot.SlotKey] = new PlannedItemPlacement
@@ -285,7 +376,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 Disposition = item.Decision?.Action ?? ItemDisposition.Keep,
                 Reason = moved
                     ? $"Relocate from {item.Container.DisplayName} to {containerMeta[chosenTarget].DisplayName} ({item.Decision?.Action})."
-                    : $"Retained in {item.Container.DisplayName} (no target capacity).",
+                    : $"Retained in {item.Container.DisplayName} ({(usedSoftCapFallback ? "soft-cap fallback" : "no target capacity")}).",
                 IsProtected = false,
             };
         }
@@ -370,14 +461,17 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
             if (snap.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
             {
-                var plannable = snap.IsAvailable && snap.CapturedAtUtc.HasValue && snap.Capacity > 0;
-                if (!plannable && snap.Items.Count > 0)
+                settings.RetainerRoles.TryGetValue(id, out var saddleRole);
+                var plannable = snap.IsAvailable && snap.CapturedAtUtc.HasValue && snap.Capacity > 0 && saddleRole?.ExcludedFromPlanning != true;
+                if (!plannable && snap.Items.Count > 0 && saddleRole?.ExcludedFromPlanning != true)
                 {
                     warnings.Add($"{snap.DisplayName} has no verified snapshot; excluded from planning.");
                 }
 
-                var eff = plannable ? Math.Min(snap.Capacity, (int)Math.Floor(snap.Capacity * settings.DefaultMaxUtilization)) : 0;
-                map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, plannable ? StorageTier.Tier0_5_Saddlebag : StorageTier.Excluded, snap.IsAvailable, snap.Capacity, eff, 50, null);
+                var maxUtil = saddleRole?.MaxUtilization ?? settings.DefaultMaxUtilization;
+                var eff = plannable ? Math.Min(snap.Capacity, (int)Math.Floor(snap.Capacity * maxUtil)) : 0;
+                var prio = saddleRole?.Priority ?? 50;
+                map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, plannable ? StorageTier.Tier0_5_Saddlebag : StorageTier.Excluded, snap.IsAvailable, snap.Capacity, eff, prio, saddleRole);
                 continue;
             }
 
@@ -434,14 +528,17 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         var disp = slot.Decision?.Action ?? ItemDisposition.Keep;
-        var uiCat = slot.Metadata?.UiCategoryName ?? string.Empty;
+        var uiCat = NormalizeCategory(slot.Metadata?.UiCategoryName);
+        var usageScore = slot.UsageProfile is { Confidence: >= 0.35f } u ? u.UsageScore : (double?)null;
 
         var preferredTiers = disp switch
         {
             ItemDisposition.KeepAccessible => new[] { StorageTier.Tier0_PlayerInventory, StorageTier.Tier0_5_Saddlebag, StorageTier.Tier1_FreeRetainer },
             ItemDisposition.MoveToSaddlebag => new[] { StorageTier.Tier0_5_Saddlebag, StorageTier.Tier0_PlayerInventory, StorageTier.Tier1_FreeRetainer },
             ItemDisposition.PrepareForMarketBoard => new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer },
-            ItemDisposition.MoveToFreeRetainer => new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer },
+            ItemDisposition.MoveToFreeRetainer => usageScore is >= 0.65
+                ? new[] { StorageTier.Tier0_5_Saddlebag, StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer }
+                : new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer },
             ItemDisposition.MoveToPaidRetainer => settings.AllowPaidRetainerFallbackToFree
                 ? new[] { StorageTier.Tier2_PaidRetainer, StorageTier.Tier1_FreeRetainer }
                 : new[] { StorageTier.Tier2_PaidRetainer },
@@ -453,7 +550,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         {
             var matching = containers.Values
                 .Where(c => c.Tier == tier)
-                .OrderByDescending(c => c.Role is not null && (c.Role.PreferredDispositions.Contains(disp) || (!string.IsNullOrEmpty(uiCat) && c.Role.PreferredUiCategories.Contains(uiCat))))
+                .OrderByDescending(c => ScoreRoleMatch(c.Role, disp, uiCat))
                 .ThenBy(c => c.Priority)
                 .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
                 .Select(c => c.ContainerId);
@@ -463,6 +560,73 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         return ordered;
     }
+
+    private static int ScoreRoleMatch(RetainerRoleConfig? role, ItemDisposition disp, string uiCat)
+    {
+        if (role is null)
+        {
+            return 0;
+        }
+
+        var score = 0;
+        if (!string.IsNullOrEmpty(uiCat) && role.PreferredUiCategories.Contains(uiCat))
+        {
+            score += 4;
+        }
+        else if (!string.IsNullOrEmpty(uiCat) && role.SecondaryCategories.Contains(uiCat))
+        {
+            score += 2;
+        }
+
+        if (role.PreferredDispositions.Contains(disp))
+        {
+            score += 1;
+        }
+
+        return score;
+    }
+
+    private static bool CanAcceptWithDiversity(
+        ContainerMeta targetMeta,
+        string uiCat,
+        int currentPlannedSlots,
+        int pendingInTarget,
+        Dictionary<string, int> categoryCounts,
+        int currentSecondarySlots)
+    {
+        var role = targetMeta.Role;
+        if (role is null || targetMeta.EffectiveCapacity <= 0)
+        {
+            return true;
+        }
+
+        var maxShare = Math.Clamp(role.MaxCategoryShare, 0.05, 1.0);
+        if (maxShare < 1.0)
+        {
+            var maxSlotsForCategory = Math.Max(1, (int)Math.Floor(targetMeta.EffectiveCapacity * maxShare));
+            if (categoryCounts.GetValueOrDefault(uiCat) + 1 > maxSlotsForCategory)
+            {
+                return false;
+            }
+        }
+
+        var minSecShare = Math.Clamp(role.MinSecondaryShare, 0.0, 0.95);
+        if (minSecShare > 0.0 && role.SecondaryCategories.Count > 0 && !role.SecondaryCategories.Contains(uiCat))
+        {
+            var reservedSecondarySlots = (int)Math.Ceiling(targetMeta.EffectiveCapacity * minSecShare);
+            var remainingSecondaryNeeded = Math.Max(0, reservedSecondarySlots - currentSecondarySlots);
+            var remainingFreeAfterThis = targetMeta.EffectiveCapacity - (currentPlannedSlots + pendingInTarget + 1);
+            if (remainingFreeAfterThis < remainingSecondaryNeeded)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string NormalizeCategory(string? uiCategoryName)
+        => string.IsNullOrWhiteSpace(uiCategoryName) ? "Uncategorized" : uiCategoryName.Trim();
 
     private static bool IsInertiaSatisfied(
         MovableSlot slot,
@@ -548,5 +712,6 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         ContainerMeta Container,
         ItemMetadata? Metadata,
         DispositionDecision? Decision,
-        string? PinnedContainerId);
+        string? PinnedContainerId,
+        ItemUsageProfile? UsageProfile);
 }

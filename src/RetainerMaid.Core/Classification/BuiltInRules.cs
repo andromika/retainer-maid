@@ -1,4 +1,5 @@
 using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -132,6 +133,19 @@ public sealed class ImmediatelyUsefulRuleEvaluator : IRuleEvaluator
             };
         }
 
+        if (context.UsageProfile is { Confidence: >= 0.50f } usage
+            && (usage.Tier == ItemUsageTier.Frequent || usage.UsageScore >= 0.70))
+        {
+            return new RuleEvaluation
+            {
+                RuleId = Id,
+                Priority = DefaultPriority,
+                Tags = [ClassificationTags.ImmediatelyUseful],
+                Confidence = Math.Clamp(usage.Confidence, 0.70f, 0.95f),
+                Explanation = $"Learned frequent usage — {usage.EvidenceSummary}",
+            };
+        }
+
         return null;
     }
 }
@@ -144,19 +158,32 @@ public sealed class ActiveGoalsRuleEvaluator : IRuleEvaluator
 
     public RuleEvaluation? Evaluate(ItemEvaluationContext context)
     {
-        if (!context.Settings.ActiveGoalItemIds.Contains(context.ItemStack.ItemId))
+        if (context.Settings.ActiveGoalItemIds.Contains(context.ItemStack.ItemId))
         {
-            return null;
+            return new RuleEvaluation
+            {
+                RuleId = Id,
+                Priority = DefaultPriority,
+                Tags = [ClassificationTags.ActiveGoal],
+                Confidence = 0.95f,
+                Explanation = "Item ID is configured in user Active Goals.",
+            };
         }
 
-        return new RuleEvaluation
+        if (context.Metadata?.IsCraftingIngredient == true
+            && context.UsageProfile is { Confidence: >= 0.40f, UsageScore: >= 0.45 } usage)
         {
-            RuleId = Id,
-            Priority = DefaultPriority,
-            Tags = [ClassificationTags.ActiveGoal],
-            Confidence = 0.95f,
-            Explanation = "Item ID is configured in user Active Goals.",
-        };
+            return new RuleEvaluation
+            {
+                RuleId = Id,
+                Priority = DefaultPriority,
+                Tags = [ClassificationTags.ActiveGoal],
+                Confidence = Math.Clamp(usage.Confidence, 0.65f, 0.90f),
+                Explanation = $"Active crafting material usage — {usage.EvidenceSummary}",
+            };
+        }
+
+        return null;
     }
 }
 
@@ -504,6 +531,18 @@ public sealed class ShortTermStorageRuleEvaluator : IRuleEvaluator
             return null;
         }
 
+        if (context.UsageProfile is { Confidence: >= 0.35f, UsageScore: >= 0.25 } usage)
+        {
+            return new RuleEvaluation
+            {
+                RuleId = Id,
+                Priority = DefaultPriority,
+                Tags = [ClassificationTags.ShortTermUseful],
+                Confidence = Math.Clamp(usage.Confidence, 0.65f, 0.90f),
+                Explanation = $"Recent/occasional usage — {usage.EvidenceSummary}",
+            };
+        }
+
         if (meta.IsCraftingIngredient || meta.IsCollectable)
         {
             return new RuleEvaluation
@@ -534,6 +573,18 @@ public sealed class LongTermStorageRuleEvaluator : IRuleEvaluator
         if (meta is null)
         {
             return null;
+        }
+
+        if (context.UsageProfile is { Confidence: >= 0.40f, Tier: ItemUsageTier.Dormant } usage)
+        {
+            return new RuleEvaluation
+            {
+                RuleId = Id,
+                Priority = DefaultPriority,
+                Tags = [ClassificationTags.LongTermStorage],
+                Confidence = Math.Clamp(usage.Confidence, 0.65f, 0.90f),
+                Explanation = $"Dormant item suited for long-term storage — {usage.EvidenceSummary}",
+            };
         }
 
         var unitPrice = context.MarketPrice?.Record?.GetPreferredUnitPrice(context.ItemStack.IsHq);

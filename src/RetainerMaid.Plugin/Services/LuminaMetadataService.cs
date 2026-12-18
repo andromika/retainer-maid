@@ -23,6 +23,8 @@ public sealed class LuminaMetadataService : IMetadataService
         _tables = new Lazy<LookupTables>(() => BuildLookupTables(dataManager));
     }
 
+    public IReadOnlyList<string> GetAllUiCategoryNames() => _tables.Value.UiCategoryNames;
+
     public ItemMetadata? GetItemMetadata(uint itemId)
     {
         if (itemId == 0)
@@ -121,6 +123,9 @@ public sealed class LuminaMetadataService : IMetadataService
             IsCraftableResult = tables.CraftableResultItemIds.Contains(itemId),
             IsArmoireEligible = hasCabinet,
             CabinetRowId = hasCabinet ? cabinetRowId : null,
+            IsEquippable = row.EquipSlotCategory.RowId > 0,
+            DesynthLevel = row.Desynth,
+            AetherialReduce = row.AetherialReduce,
         };
     }
 
@@ -163,11 +168,27 @@ public sealed class LuminaMetadataService : IMetadataService
             }
         }
 
-        return new LookupTables(cabinetByItem, ingredients, results);
+        var uiCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var uiCatSheet = dataManager.GetExcelSheet<ItemUICategory>();
+        if (uiCatSheet is not null)
+        {
+            foreach (var row in uiCatSheet)
+            {
+                var catName = row.Name.ExtractText();
+                if (!string.IsNullOrWhiteSpace(catName))
+                {
+                    uiCategories.Add(catName);
+                }
+            }
+        }
+
+        var orderedCategories = uiCategories.OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList();
+        return new LookupTables(cabinetByItem, ingredients, results, orderedCategories);
     }
 
     private sealed record LookupTables(
         Dictionary<uint, uint> CabinetByItemId,
         HashSet<uint> IngredientItemIds,
-        HashSet<uint> CraftableResultItemIds);
+        HashSet<uint> CraftableResultItemIds,
+        IReadOnlyList<string> UiCategoryNames);
 }

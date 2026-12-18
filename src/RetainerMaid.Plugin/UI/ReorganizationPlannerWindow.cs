@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -35,10 +36,12 @@ public sealed class ReorganizationPlannerWindow : Window
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
     private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
     private IReadOnlyDictionary<uint, UserItemOverride> _overrides = new Dictionary<uint, UserItemOverride>();
+    private IReadOnlyList<AdvisoryRecommendation> _advisories = [];
     private ReorganizationPlan? _plan;
 
     private string _searchQuery = string.Empty;
     private uint _draggingItemId;
+    private AdvisoryCategory? _selectedAdvisoryCategory;
 
     public ReorganizationPlannerWindow(
         IMetadataService metadataService,
@@ -73,13 +76,15 @@ public sealed class ReorganizationPlannerWindow : Window
         IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
-        ReorganizationPlan plan)
+        ReorganizationPlan plan,
+        IReadOnlyList<AdvisoryRecommendation>? advisories = null)
     {
         _state = state;
         _prices = prices;
         _dispositions = dispositions;
         _overrides = overrides;
         _plan = plan;
+        _advisories = advisories ?? [];
     }
 
     public override void Draw()
@@ -571,50 +576,64 @@ public sealed class ReorganizationPlannerWindow : Window
 
     private void DrawAdvisoryActionsTab(CharacterInventoryState state)
     {
-        ImGui.TextColored(ColorCached, "Advisory Actions are manual recommendations (Armoire, Glamour Dresser, Doman Enclave, Ownership Review) and are never auto-executed.");
-        var containerNames = state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
-        var query = _searchQuery.Trim();
+        ImGui.TextColored(ColorCached, "Advisory Actions are manual recommendations (Armoire, Glamour Dresser, GC Expert Delivery, Doman Enclave, Calamity Salvager, Desynthesis, Ownership Review) and are never auto-executed.");
 
-        var advisories = state.Containers
-            .SelectMany(c => c.Snapshot.Items)
-            .Select(item =>
+        if (ImGui.SmallButton(_selectedAdvisoryCategory is null ? "[All]" : "All"))
+        {
+            _selectedAdvisoryCategory = null;
+        }
+        foreach (var cat in Enum.GetValues<AdvisoryCategory>())
+        {
+            ImGui.SameLine();
+            var label = _selectedAdvisoryCategory == cat ? $"[{cat}]" : cat.ToString();
+            if (ImGui.SmallButton($"{label}##advcat_{cat}"))
             {
-                var key = Core.Ownership.OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
-                _dispositions.TryGetValue(key, out var decision);
-                return (Item: item, Decision: decision);
-            })
-            .Where(x => x.Decision is { Action: ItemDisposition.AdvisoryOnly or ItemDisposition.ReviewOwnership or ItemDisposition.ReviewManually })
-            .Where(x => MatchesQuery(x.Item, query))
+                _selectedAdvisoryCategory = cat;
+            }
+        }
+
+        var query = _searchQuery.Trim();
+        var filtered = _advisories
+            .Where(a => _selectedAdvisoryCategory is null || a.Category == _selectedAdvisoryCategory.Value)
+            .Where(a => string.IsNullOrEmpty(query)
+                || a.ItemName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || a.ContainerName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || a.SuggestedAction.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || a.Reason.Contains(query, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
+        ImGui.TextUnformatted($"Showing {filtered.Count} advisory recommendation(s) out of {_advisories.Count} total.");
+
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY;
-        using var table = ImRaii.Table("##AdvisoryTable", 5, flags, new Vector2(0, -1));
+        using var table = ImRaii.Table("##AdvisoryTable", 6, flags, new Vector2(0, -1));
         if (!table)
         {
             return;
         }
 
+        ImGui.TableSetupColumn("Category", ImGuiTableColumnFlags.WidthFixed, 175);
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthFixed, 150);
-        ImGui.TableSetupColumn("Disposition", ImGuiTableColumnFlags.WidthFixed, 130);
-        ImGui.TableSetupColumn("Suggested Action/Target", ImGuiTableColumnFlags.WidthFixed, 165);
-        ImGui.TableSetupColumn("Reason", ImGuiTableColumnFlags.WidthFixed, 300);
+        ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthFixed, 140);
+        ImGui.TableSetupColumn("Suggested Action", ImGuiTableColumnFlags.WidthFixed, 175);
+        ImGui.TableSetupColumn("Est. Benefit", ImGuiTableColumnFlags.WidthFixed, 175);
+        ImGui.TableSetupColumn("Reason", ImGuiTableColumnFlags.WidthFixed, 290);
         ImGui.TableHeadersRow();
 
-        foreach (var (item, decision) in advisories)
+        foreach (var adv in filtered)
         {
-            var name = _metadataService.GetItemMetadata(item.ItemId)?.Name ?? $"Item #{item.ItemId}";
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(name);
+            ImGui.TextColored(ColorAmber, adv.Category.ToString());
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(containerNames.GetValueOrDefault(item.ContainerId, item.ContainerId));
+            ImGui.TextUnformatted(adv.Quantity > 1 ? $"{adv.ItemName} x{adv.Quantity}" : adv.ItemName);
             ImGui.TableNextColumn();
-            ImGui.TextColored(ColorAmber, decision!.Action.ToString());
+            ImGui.TextUnformatted(adv.ContainerName);
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(decision.SuggestedDestination ?? "-");
+            ImGui.TextUnformatted(adv.SuggestedAction);
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(decision.Reason);
+            ImGui.TextColored(ColorFresh, adv.EstimatedBenefit);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(adv.Reason);
         }
     }
 

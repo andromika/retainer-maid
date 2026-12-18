@@ -29,4 +29,7 @@ public sealed class ItemMetadata
     public bool IsCraftableResult { get; init; }
     public bool IsArmoireEligible { get; init; }
     public uint? CabinetRowId { get; init; }
+    public bool IsEquippable { get; init; }
+    public ushort DesynthLevel { get; init; }
+    public ushort AetherialReduce { get; init; }
 }

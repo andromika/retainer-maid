@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Game.Inventory;
 using Dalamud.Game.Inventory.InventoryEventArgTypes;
@@ -10,6 +11,7 @@ using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -31,6 +33,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ICommandManager _commandManager;
     private readonly IClientState _clientState;
     private readonly IPlayerState _playerState;
+    private readonly ICondition _condition;
     private readonly IGameInventory _gameInventory;
     private readonly IFramework _framework;
     private readonly IPluginLog _pluginLog;
@@ -52,6 +55,10 @@ public sealed class Plugin : IDalamudPlugin
     private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
     private readonly DalamudVendorAdapter _vendorAdapter;
     private readonly NpcSaleExecutionStateMachine _npcSaleStateMachine;
+    private readonly AdvisoryService _advisoryService = new();
+    private readonly UsageTrackingSettings _usageSettings = new();
+    private readonly UsageTrackingService _usageTrackingService;
+    private readonly RetainerTemplateService _templateService = new();
     private readonly RuleSettings _ruleSettings = new();
     private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
@@ -63,6 +70,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly DryRunSimulatorWindow _dryRunWindow;
     private readonly AutomatedExecutionWindow _automatedWindow;
     private readonly NpcSaleWindow _npcSaleWindow;
+    private readonly SettingsAndTemplatesWindow _settingsWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -71,6 +79,10 @@ public sealed class Plugin : IDalamudPlugin
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
     private IReadOnlyDictionary<string, DispositionDecision> _latestDispositions = new Dictionary<string, DispositionDecision>();
     private IReadOnlyDictionary<uint, UserItemOverride> _latestOverrides = new Dictionary<uint, UserItemOverride>();
+    private IReadOnlyList<AdvisoryRecommendation> _latestAdvisories = [];
+    private IReadOnlyDictionary<uint, ItemUsageRecord> _latestUsageStats = new Dictionary<uint, ItemUsageRecord>();
+    private IReadOnlyDictionary<uint, ItemUsageProfile> _latestUsageProfiles = new Dictionary<uint, ItemUsageProfile>();
+    private ulong _loadedRolesCharacterId;
     private ReorganizationPlan? _latestPlan;
     private ExecutionRunRecord? _activeGuidedRun;
     private NpcSaleSession? _npcSaleSession;
@@ -93,6 +105,7 @@ public sealed class Plugin : IDalamudPlugin
         _commandManager = commandManager;
         _clientState = clientState;
         _playerState = playerState;
+        _condition = condition;
         _gameInventory = gameInventory;
         _framework = framework;
         _pluginLog = pluginLog;
@@ -114,7 +127,7 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.8.0"));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.9.0"));
         var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
 
@@ -136,6 +149,7 @@ public sealed class Plugin : IDalamudPlugin
             _repository,
             _npcSaleSettings,
             logSink);
+        _usageTrackingService = new UsageTrackingService(_repository, _usageSettings);
 
         _dashboardWindow = new DashboardWindow(
             _metadataService,
@@ -144,6 +158,7 @@ public sealed class Plugin : IDalamudPlugin
             TriggerPriceFetchAsync,
             OpenPlannerWindow,
             OpenGuidedWindow,
+            OpenSettingsWindow,
             ToggleOffLimits,
             ClearOverride);
 
@@ -188,18 +203,31 @@ public sealed class Plugin : IDalamudPlugin
             EmergencyStopNpcSales,
             () => _vendorAdapter.GetVendorStatus());
 
+        _settingsWindow = new SettingsAndTemplatesWindow(
+            _metadataService,
+            _ruleSettings,
+            _planningSettings,
+            _usageSettings,
+            ApplyRetainerTemplatePreset,
+            RecomputePlanFromCurrentState,
+            SaveRetainerRolesAndRecompute,
+            ClearUsageTrackingData,
+            ExportConfigurationBundle,
+            ImportConfigurationBundle);
+
         _windowSystem.AddWindow(_dashboardWindow);
         _windowSystem.AddWindow(_plannerWindow);
         _windowSystem.AddWindow(_guidedWindow);
         _windowSystem.AddWindow(_dryRunWindow);
         _windowSystem.AddWindow(_automatedWindow);
         _windowSystem.AddWindow(_npcSaleWindow);
+        _windowSystem.AddWindow(_settingsWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid dryrun', '/rmaid guided', '/rmaid auto', '/rmaid sell').",
+            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid dryrun', '/rmaid guided', '/rmaid auto', '/rmaid sell', '/rmaid settings').",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -209,6 +237,9 @@ public sealed class Plugin : IDalamudPlugin
         _pluginInterface.UiBuilder.Draw += DrawUi;
         _pluginInterface.UiBuilder.OpenMainUi += ToggleDashboard;
         _gameInventory.InventoryChanged += OnInventoryChanged;
+        _gameInventory.ItemRemovedExplicit += OnItemRemovedExplicit;
+        _gameInventory.ItemMovedExplicit += OnItemMovedExplicit;
+        _gameInventory.ItemChangedExplicit += OnItemChangedExplicit;
         _clientState.Login += OnLogin;
         _framework.Update += OnFrameworkUpdate;
 
@@ -226,6 +257,9 @@ public sealed class Plugin : IDalamudPlugin
 
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
+        _gameInventory.ItemChangedExplicit -= OnItemChangedExplicit;
+        _gameInventory.ItemMovedExplicit -= OnItemMovedExplicit;
+        _gameInventory.ItemRemovedExplicit -= OnItemRemovedExplicit;
         _gameInventory.InventoryChanged -= OnInventoryChanged;
         _pluginInterface.UiBuilder.OpenMainUi -= ToggleDashboard;
         _pluginInterface.UiBuilder.Draw -= DrawUi;
@@ -271,6 +305,13 @@ public sealed class Plugin : IDalamudPlugin
         if (string.Equals(arg, "sell", StringComparison.OrdinalIgnoreCase))
         {
             OpenNpcSaleWindow();
+            return;
+        }
+
+        if (string.Equals(arg, "settings", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arg, "templates", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenSettingsWindow();
             return;
         }
 
@@ -328,6 +369,24 @@ public sealed class Plugin : IDalamudPlugin
         RefreshNpcSaleWindowView();
     }
 
+    private void OpenSettingsWindow()
+    {
+        _settingsWindow.IsOpen = true;
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+        else if (_latestState is not null && _latestState.CharacterContentId != 0)
+        {
+            _latestUsageStats = _repository.LoadUsageStats(_latestState.CharacterContentId);
+            _latestUsageProfiles = _usageTrackingService.GetUsageProfiles(
+                _latestState.CharacterContentId,
+                TimeSpan.FromDays(_usageSettings.DefaultWindowDays),
+                DateTimeOffset.UtcNow);
+        }
+        _settingsWindow.UpdateContext(_latestState, _latestPlan, _latestUsageStats, _latestUsageProfiles);
+    }
+
     private void DrawUi()
     {
         _windowSystem.Draw();
@@ -378,6 +437,126 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private void OnItemRemovedExplicit(InventoryItemRemovedArgs args)
+    {
+        if (!_usageSettings.Enabled || !_discoveryAdapter.IsCharacterLoaded)
+        {
+            return;
+        }
+
+        var isPluginMove = _automatedStateMachine.IsActive || _npcSaleStateMachine.IsActive;
+        var item = args.Item;
+        var itemId = item.BaseItemId != 0 ? item.BaseItemId : item.ItemId;
+        if (itemId == 0 || item.Quantity <= 0 || !IsPlayerBag(args.Inventory))
+        {
+            return;
+        }
+
+        var eventType = ClassifyRemovalEvent();
+        _usageTrackingService.RecordEvents(
+            [new ItemUsageEvent
+            {
+                CharacterContentId = _discoveryAdapter.CurrentCharacterContentId,
+                ItemId = itemId,
+                IsHq = item.IsHq,
+                EventType = eventType,
+                Quantity = item.Quantity,
+                ContainerId = DalamudInventoryAdapter.PlayerInventoryId,
+                TimestampUtc = DateTimeOffset.UtcNow,
+            }],
+            isPluginAutomatedMove: isPluginMove);
+    }
+
+    private void OnItemChangedExplicit(InventoryItemChangedArgs args)
+    {
+        if (!_usageSettings.Enabled || !_discoveryAdapter.IsCharacterLoaded)
+        {
+            return;
+        }
+
+        var isPluginMove = _automatedStateMachine.IsActive || _npcSaleStateMachine.IsActive;
+        var delta = args.OldItemState.Quantity - args.Item.Quantity;
+        if (delta <= 0 || !IsPlayerBag(args.Inventory))
+        {
+            return;
+        }
+
+        var itemId = args.Item.BaseItemId != 0 ? args.Item.BaseItemId : args.Item.ItemId;
+        if (itemId == 0)
+        {
+            return;
+        }
+
+        var eventType = ClassifyRemovalEvent();
+        _usageTrackingService.RecordEvents(
+            [new ItemUsageEvent
+            {
+                CharacterContentId = _discoveryAdapter.CurrentCharacterContentId,
+                ItemId = itemId,
+                IsHq = args.Item.IsHq,
+                EventType = eventType,
+                Quantity = delta,
+                ContainerId = DalamudInventoryAdapter.PlayerInventoryId,
+                TimestampUtc = DateTimeOffset.UtcNow,
+            }],
+            isPluginAutomatedMove: isPluginMove);
+    }
+
+    private void OnItemMovedExplicit(InventoryItemMovedArgs args)
+    {
+        if (!_usageSettings.Enabled || !_discoveryAdapter.IsCharacterLoaded)
+        {
+            return;
+        }
+
+        var isPluginMove = _automatedStateMachine.IsActive || _npcSaleStateMachine.IsActive;
+        var srcPlayer = IsPlayerBag(args.SourceInventory);
+        var dstPlayer = IsPlayerBag(args.TargetInventory);
+        if (srcPlayer == dstPlayer)
+        {
+            return;
+        }
+
+        var item = args.Item;
+        var itemId = item.BaseItemId != 0 ? item.BaseItemId : item.ItemId;
+        if (itemId == 0 || item.Quantity <= 0)
+        {
+            return;
+        }
+
+        var evType = dstPlayer ? UsageEventType.Withdrawn : UsageEventType.Deposited;
+        _usageTrackingService.RecordEvents(
+            [new ItemUsageEvent
+            {
+                CharacterContentId = _discoveryAdapter.CurrentCharacterContentId,
+                ItemId = itemId,
+                IsHq = item.IsHq,
+                EventType = evType,
+                Quantity = item.Quantity,
+                ContainerId = dstPlayer ? args.SourceInventory.ToString() : args.TargetInventory.ToString(),
+                TimestampUtc = DateTimeOffset.UtcNow,
+            }],
+            isPluginAutomatedMove: isPluginMove);
+    }
+
+    private UsageEventType ClassifyRemovalEvent()
+    {
+        if (_condition[ConditionFlag.Crafting] || _condition[ConditionFlag.ExecutingCraftingAction])
+        {
+            return UsageEventType.CraftedWith;
+        }
+
+        if (_vendorAdapter.GetVendorStatus().IsVendorOpen)
+        {
+            return UsageEventType.Sold;
+        }
+
+        return UsageEventType.Consumed;
+    }
+
+    private static bool IsPlayerBag(GameInventoryType inv)
+        => inv is GameInventoryType.Inventory1 or GameInventoryType.Inventory2 or GameInventoryType.Inventory3 or GameInventoryType.Inventory4;
+
     private void TriggerScanOnFrameworkThread()
     {
         if (_framework.IsInFrameworkUpdateThread)
@@ -424,7 +603,28 @@ public sealed class Plugin : IDalamudPlugin
 
     private void PublishStateAndIntelligence(CharacterInventoryState state, DateTimeOffset nowUtc)
     {
+        var previousState = _latestState;
         _latestState = state;
+        if (state.CharacterContentId != 0)
+        {
+            if (_loadedRolesCharacterId != state.CharacterContentId)
+            {
+                _loadedRolesCharacterId = state.CharacterContentId;
+                var savedRoles = _repository.LoadRetainerRoles(state.CharacterContentId);
+                _planningSettings.RetainerRoles.Clear();
+                foreach (var kvp in savedRoles)
+                {
+                    _planningSettings.RetainerRoles[kvp.Key] = kvp.Value;
+                }
+                _usageTrackingService.PruneOldData(state.CharacterContentId, nowUtc);
+            }
+
+            _latestUsageStats = _usageTrackingService.RecordScanDelta(previousState, state, nowUtc);
+            _latestUsageProfiles = _usageTrackingService.GetUsageProfiles(
+                state.CharacterContentId,
+                TimeSpan.FromDays(_usageSettings.DefaultWindowDays),
+                nowUtc);
+        }
         _latestOwnership = _ownershipService.AnalyzeInventory(state, _metadataService, nowUtc);
         var distinctIds = state.Containers
             .SelectMany(c => c.Snapshot.Items)
@@ -467,7 +667,8 @@ public sealed class Plugin : IDalamudPlugin
             _latestPrices,
             _latestOwnership,
             overrides,
-            _ruleSettings);
+            _ruleSettings,
+            _latestUsageProfiles);
 
         var layout = _layoutOptimizer.GenerateLayout(
             _latestState,
@@ -475,7 +676,8 @@ public sealed class Plugin : IDalamudPlugin
             dispositions,
             overrides,
             _planningSettings,
-            nowUtc);
+            nowUtc,
+            _latestUsageProfiles);
         var moveGraph = _moveGraphService.BuildMoveGraph(_latestState, layout);
         var validation = _planValidator.Validate(_latestState, layout, moveGraph, dispositions);
         var plan = new ReorganizationPlan
@@ -488,12 +690,118 @@ public sealed class Plugin : IDalamudPlugin
         _latestPlan = plan;
         _latestDispositions = dispositions;
         _latestOverrides = overrides;
+        _latestAdvisories = _advisoryService.GenerateAdvisories(
+            _latestState,
+            _metadataService,
+            _latestPrices,
+            dispositions,
+            _latestOwnership);
+
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
-        _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
+        _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan, _latestAdvisories);
+        _settingsWindow.UpdateContext(_latestState, _latestPlan, _latestUsageStats, _latestUsageProfiles);
         RefreshAutomatedWindowView();
         if (!_npcSaleStateMachine.IsActive)
         {
             RebuildNpcSaleCandidates();
+        }
+    }
+
+    private void ApplyRetainerTemplatePreset(RetainerTemplatePreset preset)
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            return;
+        }
+
+        _templateService.ApplyPreset(preset, _latestState, _planningSettings);
+        _repository.SaveRetainerRoles(_latestState.CharacterContentId, _planningSettings.RetainerRoles, DateTimeOffset.UtcNow);
+        RecomputePlanFromCurrentState();
+    }
+
+    private void SaveRetainerRolesAndRecompute()
+    {
+        if (_latestState is not null && _latestState.CharacterContentId != 0)
+        {
+            _repository.SaveRetainerRoles(_latestState.CharacterContentId, _planningSettings.RetainerRoles, DateTimeOffset.UtcNow);
+        }
+
+        RecomputePlanFromCurrentState();
+    }
+
+    private void ClearUsageTrackingData()
+    {
+        var charId = _latestState?.CharacterContentId ?? _discoveryAdapter.CurrentCharacterContentId;
+        if (charId != 0)
+        {
+            _usageTrackingService.ClearAllData(charId);
+        }
+
+        _latestUsageStats = new Dictionary<uint, ItemUsageRecord>();
+        _latestUsageProfiles = new Dictionary<uint, ItemUsageProfile>();
+        RecomputePlanFromCurrentState();
+    }
+
+    private string ExportConfigurationBundle()
+    {
+        return _templateService.ExportBundleJson(_ruleSettings, _planningSettings, _latestOverrides);
+    }
+
+    private (bool Ok, string Message) ImportConfigurationBundle(string json)
+    {
+        try
+        {
+            var imported = _templateService.ImportBundleJson(json);
+
+            _ruleSettings.MinMarketPriceGil = imported.Rules.MinMarketPriceGil;
+            _ruleSettings.MinSaleVelocityPerDay = imported.Rules.MinSaleVelocityPerDay;
+            _ruleSettings.MarketTaxRate = imported.Rules.MarketTaxRate;
+            _ruleSettings.MaxNpcTrashMarketPriceGil = imported.Rules.MaxNpcTrashMarketPriceGil;
+            _ruleSettings.MaxNpcTrashSaleVelocityPerDay = imported.Rules.MaxNpcTrashSaleVelocityPerDay;
+            _ruleSettings.MaxNpcTrashRarity = imported.Rules.MaxNpcTrashRarity;
+            _ruleSettings.AllowHqNpcTrash = imported.Rules.AllowHqNpcTrash;
+            _ruleSettings.AllowCraftingIngredientNpcTrash = imported.Rules.AllowCraftingIngredientNpcTrash;
+            _ruleSettings.MinCommodityVendorValue = imported.Rules.MinCommodityVendorValue;
+
+            _ruleSettings.RuleEnabledOverrides.Clear();
+            foreach (var kvp in imported.Rules.RuleEnabledOverrides)
+            {
+                _ruleSettings.RuleEnabledOverrides[kvp.Key] = kvp.Value;
+            }
+
+            _ruleSettings.RulePriorityOverrides.Clear();
+            foreach (var kvp in imported.Rules.RulePriorityOverrides)
+            {
+                _ruleSettings.RulePriorityOverrides[kvp.Key] = kvp.Value;
+            }
+
+            _ruleSettings.CustomRules.Clear();
+            _ruleSettings.CustomRules.AddRange(imported.Rules.CustomRules);
+
+            _planningSettings.PlayerInventoryFreeSlotReserve = imported.Planning.PlayerInventoryFreeSlotReserve;
+            _planningSettings.DefaultMaxUtilization = imported.Planning.DefaultMaxUtilization;
+            _planningSettings.AllowPaidRetainerFallbackToFree = imported.Planning.AllowPaidRetainerFallbackToFree;
+            _planningSettings.RetainerRoles.Clear();
+            foreach (var kvp in imported.Planning.RetainerRoles)
+            {
+                _planningSettings.RetainerRoles[kvp.Key] = kvp.Value;
+            }
+
+            if (_latestState is not null && _latestState.CharacterContentId != 0)
+            {
+                _repository.SaveRetainerRoles(_latestState.CharacterContentId, _planningSettings.RetainerRoles, DateTimeOffset.UtcNow);
+                foreach (var ov in imported.Overrides)
+                {
+                    _repository.UpsertOverride(_latestState.CharacterContentId, ov);
+                }
+            }
+
+            RecomputePlanFromCurrentState();
+            return (true, $"Imported configuration bundle ({imported.Planning.RetainerRoles.Count} retainer role(s), {imported.Overrides.Count} override(s)).");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Import failed: {ex.Message}");
         }
     }
 

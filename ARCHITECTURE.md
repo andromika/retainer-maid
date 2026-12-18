@@ -28,9 +28,10 @@ RetainerMaid.sln
 |---|---|---|
 | Inventory (models, identity, discovery, snapshots, freshness) | `RetainerMaid.Core/Inventory` + `Plugin/Services/DalamudInventoryAdapter` | **Implemented & Tested** (Core) / **Implemented, Awaiting In-Game Test** (Adapter) |
 | Persistence (per-character SQLite snapshots & metadata) | `RetainerMaid.Core/Persistence` | **Implemented & Tested** |
-| Configuration (freshness thresholds) | `RetainerMaid.Core/Configuration` | **Implemented** (base settings; full UI settings in M7+) |
+| Configuration (freshness, rules, retainer templates & JSON bundles) | `RetainerMaid.Core/Configuration` | **Implemented & Tested** (Presets, thresholds, validated bundle import/export) |
+| Intelligence (categorized advisories & usage tracking) | `RetainerMaid.Core/Intelligence` + `SqliteSnapshotRepository` (v6) | **Implemented & Tested** (`AdvisoryService`, `UsageTrackingService`, SQLite `item_usage_stats`) |
 | Logging (`ILogSink` / `DalamudLogSink`) | `RetainerMaid.Core/Logging` + `Plugin/Services` | **Implemented** |
-| UI (Dashboard, Planner, Dry-Run, Guided, Automated, NPC Sale) | `Plugin/UI/*Window` | **Implemented (M8)** (Full Planner, Execution & NPC Sale review windows) |
+| UI (Dashboard, Planner, Dry-Run, Guided, Automated, NPC Sale, Settings) | `Plugin/UI/*Window` | **Implemented (M9)** (Full Planner, Execution, NPC Sale & Settings/Templates windows) |
 | Metadata (Lumina sheet enrichment) | `RetainerMaid.Core/Metadata` + `Plugin/Services/LuminaMetadataService` | **Implemented** (Compiles cleanly; awaiting in-game Lumina load check) |
 | Market Data (Universalis v2 client & SQLite cache) | `RetainerMaid.Core/MarketData` + `Persistence` | **Implemented & Tested** (HTTP unit tests + SQLite cache tests; live Universalis network test pending) |
 | Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |

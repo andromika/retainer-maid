@@ -4,6 +4,19 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.9.0-dev] - 2026-12-18
+
+### Added (M9 — Advanced Intelligence: Advisories, Usage Tracking & Templates)
+- **Extended Lumina Item Metadata** *(Implemented & Compiled)*: Added `IsEquippable` (`EquipSlotCategory.RowId > 0`), `DesynthLevel` (`Desynth`), and `AetherialReduce` to `ItemMetadata` and `LuminaMetadataService`.
+- **Advisory Recommendation Engine** *(Implemented & Tested)*: Added `AdvisoryCategory`, `AdvisoryRecommendation`, and `AdvisoryService` generating manual-only suggestions for `Armoire`, `GlamourDresser`, `GrandCompanyExpertDelivery`, `DomanEnclave`, `CalamitySalvager`, `Desynthesis`, and `OwnershipReview` (excluding Equipped/Gearset/Off-Limits items from disposal turn-ins), surfaced with category filtering in `ReorganizationPlannerWindow` Tab 5.
+- **Historical Usage & Retrieval Tracking** *(Implemented & Tested)*: Added `UsageTrackingService` and SQLite schema v6 (`item_usage_stats` via `IUsageStatsRepository`) tracking per-character scan counts, quantity deltas, and storage-to-player retrieval events (`Frequent`, `Occasional`, `Dormant`).
+- **Event-Driven Usage Tracking & Balanced Retainer Assignment (SQLite v7)** *(Implemented & Tested)*:
+  - Added SQLite schema v7 tables `item_usage_events`, `item_usage_daily_rollup`, and `retainer_role_configs` (per-character).
+  - Captured `IGameInventory` (`ItemRemovedExplicit`, `ItemMovedExplicit`, `ItemChangedExplicit`) events in `Plugin.cs`, classifying `Consumed`, `CraftedWith`, `Sold`, `Withdrawn`, and `Deposited` while ignoring plugin-automated moves/sales.
+  - Extended `UsageTrackingService` with `GetUsageScore`, `GetUsageProfile` (`LastUsedUtc`, `UsesPerWeek`, confidence-weighted scoring), retention pruning, enable/disable toggle, and clear-data support, feeding usage profiles into P1/P2/P8/P9 rules, `DispositionDecision` traces, and `LayoutOptimizationService` retrieval costs.
+  - Extended `RetainerRoleConfig` with `SecondaryCategories`, `MaxCategoryShare` (default `0.60`), and `MinSecondaryShare`; enforced diversity caps and secondary slot reservations with soft-cap fallback warnings and pin overrides in `LayoutOptimizationService`, plus Lumina `ItemUICategory` picker and live planned-fill preview in `SettingsAndTemplatesWindow`.
+- **Retainer Templates, Settings & JSON Import/Export** *(Implemented & Tested)*: Added `RetainerTemplateService` presets (`Balanced`, `CrafterGatherer`, `RaiderCombat`, `MarketSeller`) and validated `ConfigurationExportBundle` JSON export/import preserving `P0`/`P10` safeguards, exposed in `SettingsAndTemplatesWindow` (`/rmaid settings`).
+
 ## [0.8.0-dev] - 2026-12-18
 
 ### Added (M8 — NPC Selling Workflow)

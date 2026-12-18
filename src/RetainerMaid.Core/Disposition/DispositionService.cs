@@ -1,5 +1,6 @@
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -17,7 +18,8 @@ public interface IDispositionService
         IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
-        RuleSettings settings);
+        RuleSettings settings,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null);
 }
 
 public sealed class DispositionService : IDispositionService
@@ -35,7 +37,8 @@ public sealed class DispositionService : IDispositionService
         IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
-        RuleSettings settings)
+        RuleSettings settings,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -67,6 +70,8 @@ public sealed class DispositionService : IDispositionService
             OwnershipAssessment? own = null;
             ownership?.AssessmentsBySlotKey.TryGetValue(slotKey, out own);
             overrides.TryGetValue(item.ItemId, out var userOverride);
+            ItemUsageProfile? usageProfile = null;
+            usageProfiles?.TryGetValue(item.ItemId, out usageProfile);
 
             var idKey = string.IsNullOrEmpty(item.IdentityKey) ? $"item:{item.ItemId}:{(item.IsHq ? 1 : 0)}" : item.IdentityKey;
             var context = new ItemEvaluationContext
@@ -80,6 +85,7 @@ public sealed class DispositionService : IDispositionService
                 UserOverride = userOverride,
                 Settings = settings,
                 SameIdentityStackCount = stackCountByIdentity.GetValueOrDefault(idKey, 1),
+                UsageProfile = usageProfile,
             };
 
             var classification = _classificationService.Classify(context);

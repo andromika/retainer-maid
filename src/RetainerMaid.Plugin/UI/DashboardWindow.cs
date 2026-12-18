@@ -27,6 +27,7 @@ public sealed class DashboardWindow : Window
     private readonly Action _onFetchPricesRequested;
     private readonly Action _onOpenPlannerRequested;
     private readonly Action _onOpenGuidedRequested;
+    private readonly Action _onOpenSettingsRequested;
     private readonly Action<uint, bool> _onToggleOffLimits;
     private readonly Action<uint> _onClearOverride;
 
@@ -48,9 +49,10 @@ public sealed class DashboardWindow : Window
         Action onFetchPricesRequested,
         Action onOpenPlannerRequested,
         Action onOpenGuidedRequested,
+        Action onOpenSettingsRequested,
         Action<uint, bool> onToggleOffLimits,
         Action<uint> onClearOverride)
-        : base("Retainer Maid — Inventory & Execution Dashboard (M7)###RetainerMaidDashboard")
+        : base("Retainer Maid — Inventory & Execution Dashboard###RetainerMaidDashboard")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onScanRequested = onScanRequested ?? throw new ArgumentNullException(nameof(onScanRequested));
@@ -58,6 +60,7 @@ public sealed class DashboardWindow : Window
         _onFetchPricesRequested = onFetchPricesRequested ?? throw new ArgumentNullException(nameof(onFetchPricesRequested));
         _onOpenPlannerRequested = onOpenPlannerRequested ?? throw new ArgumentNullException(nameof(onOpenPlannerRequested));
         _onOpenGuidedRequested = onOpenGuidedRequested ?? throw new ArgumentNullException(nameof(onOpenGuidedRequested));
+        _onOpenSettingsRequested = onOpenSettingsRequested ?? throw new ArgumentNullException(nameof(onOpenSettingsRequested));
         _onToggleOffLimits = onToggleOffLimits ?? throw new ArgumentNullException(nameof(onToggleOffLimits));
         _onClearOverride = onClearOverride ?? throw new ArgumentNullException(nameof(onClearOverride));
 
@@ -99,7 +102,7 @@ public sealed class DashboardWindow : Window
 
     public override void Draw()
     {
-        ImGui.TextColored(ColorCached, "M7 Ready: Rules, Planner (`/rmaid plan`), Dry-Run (`/rmaid dryrun`), Guided (`/rmaid guided`), and Verified Auto (`/rmaid auto`). NPC selling pending M8.");
+        ImGui.TextColored(ColorCached, "Commands: `/rmaid`, `/rmaid plan`, `/rmaid dryrun`, `/rmaid guided`, `/rmaid auto`, `/rmaid sell`, `/rmaid settings`.");
         ImGui.Separator();
 
         if (_state is null || _state.CharacterContentId == 0)
@@ -152,6 +155,11 @@ public sealed class DashboardWindow : Window
         if (ImGui.Button("Guided Execution"))
         {
             _onOpenGuidedRequested();
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Settings & Templates"))
+        {
+            _onOpenSettingsRequested();
         }
         ImGui.SameLine();
         ImGui.TextColored(ColorUnknown, $"Market: {_priceFetchStatus}");

@@ -65,7 +65,7 @@ Status Legend:
 
 | Sheet | Verified Properties Used | Status |
 |---|---|---|
-| `Lumina.Excel.Sheets.Item` | `RowId`, `Name`, `Icon`, `StackSize`, `PriceLow`, `PriceMid`, `Rarity`, `IsUnique`, `IsUntradable`, `IsIndisposable`, `CanBeHq`, `IsCollectable`, `AlwaysCollectable`, `LevelEquip`, `LevelItem`, `ItemUICategory`, `ItemSearchCategory`, `ClassJobCategory`, `ItemAction` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.Item` | `RowId`, `Name`, `Icon`, `StackSize`, `PriceLow`, `PriceMid`, `Rarity`, `IsUnique`, `IsUntradable`, `IsIndisposable`, `CanBeHq`, `IsCollectable`, `AlwaysCollectable`, `LevelEquip`, `LevelItem`, `ItemUICategory`, `ItemSearchCategory`, `ClassJobCategory`, `ItemAction`, `EquipSlotCategory`, `Desynth`, `AetherialReduce` | Verified (SDK + Compile) |
 | `Lumina.Excel.Sheets.ItemUICategory` / `ItemSearchCategory` / `ClassJobCategory` | `RowId`, `Name` | Verified (SDK + Compile) |
 | `Lumina.Excel.Sheets.Cabinet` | `RowId`, `Item` | Verified (SDK + Compile) |
 | `Lumina.Excel.Sheets.Recipe` | `ItemResult`, `Ingredient` | Verified (SDK + Compile) |

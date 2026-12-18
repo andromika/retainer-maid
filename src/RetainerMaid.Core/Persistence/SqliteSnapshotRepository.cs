@@ -3,15 +3,16 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Persistence;
 
-public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository
+public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository
 {
-    private const int CurrentSchemaVersion = 5;
+    private const int CurrentSchemaVersion = 7;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -81,6 +82,16 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             if (existingVersion < 5)
             {
                 ApplyMigrationV5(conn);
+            }
+
+            if (existingVersion < 6)
+            {
+                ApplyMigrationV6(conn);
+            }
+
+            if (existingVersion < 7)
+            {
+                ApplyMigrationV7(conn);
             }
         }
     }
@@ -1375,6 +1386,473 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         markCmd.Transaction = tx;
         markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
         markCmd.Parameters.AddWithValue("$v", 5);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void UpsertUsageStats(ulong characterContentId, IEnumerable<ItemUsageRecord> records)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var tx = conn.BeginTransaction();
+            foreach (var r in records)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO item_usage_stats (
+                        character_content_id, item_id, seen_count, quantity_change_events,
+                        retrieval_events, first_seen_utc, last_seen_utc, last_activity_utc
+                    )
+                    VALUES ($charId, $itemId, $seen, $qtyChanges, $retrievals, $first, $last, $activity)
+                    ON CONFLICT(character_content_id, item_id) DO UPDATE SET
+                        seen_count = excluded.seen_count,
+                        quantity_change_events = excluded.quantity_change_events,
+                        retrieval_events = excluded.retrieval_events,
+                        last_seen_utc = excluded.last_seen_utc,
+                        last_activity_utc = excluded.last_activity_utc;
+                    """;
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$itemId", (long)r.ItemId);
+                cmd.Parameters.AddWithValue("$seen", r.SeenCount);
+                cmd.Parameters.AddWithValue("$qtyChanges", r.QuantityChangeEvents);
+                cmd.Parameters.AddWithValue("$retrievals", r.RetrievalEvents);
+                cmd.Parameters.AddWithValue("$first", r.FirstSeenUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$last", r.LastSeenUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$activity", r.LastActivityUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public IReadOnlyDictionary<uint, ItemUsageRecord> LoadUsageStats(ulong characterContentId)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT character_content_id, item_id, seen_count, quantity_change_events,
+                       retrieval_events, first_seen_utc, last_seen_utc, last_activity_utc
+                FROM item_usage_stats
+                WHERE character_content_id = $charId;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+
+            var result = new Dictionary<uint, ItemUsageRecord>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var itemId = (uint)reader.GetInt64(1);
+                result[itemId] = new ItemUsageRecord
+                {
+                    CharacterContentId = unchecked((ulong)reader.GetInt64(0)),
+                    ItemId = itemId,
+                    SeenCount = reader.GetInt32(2),
+                    QuantityChangeEvents = reader.GetInt32(3),
+                    RetrievalEvents = reader.GetInt32(4),
+                    FirstSeenUtc = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    LastSeenUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    LastActivityUtc = DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                };
+            }
+
+            return result;
+        }
+    }
+
+    private static void ApplyMigrationV6(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS item_usage_stats (
+                character_content_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                seen_count INTEGER NOT NULL,
+                quantity_change_events INTEGER NOT NULL,
+                retrieval_events INTEGER NOT NULL,
+                first_seen_utc TEXT NOT NULL,
+                last_seen_utc TEXT NOT NULL,
+                last_activity_utc TEXT NOT NULL,
+                PRIMARY KEY (character_content_id, item_id)
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 6);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void AppendUsageEvents(IEnumerable<ItemUsageEvent> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var tx = conn.BeginTransaction();
+            foreach (var ev in events)
+            {
+                if (ev.CharacterContentId == 0 || ev.ItemId == 0 || ev.Quantity <= 0)
+                {
+                    continue;
+                }
+
+                var tsUtc = ev.TimestampUtc.ToUniversalTime();
+                var dayStr = DateOnly.FromDateTime(tsUtc.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        INSERT INTO item_usage_events (
+                            character_content_id, item_id, is_hq, event_type, qty, container_id, timestamp_utc
+                        )
+                        VALUES ($charId, $itemId, $isHq, $type, $qty, $containerId, $ts);
+                        """;
+                    cmd.Parameters.AddWithValue("$charId", unchecked((long)ev.CharacterContentId));
+                    cmd.Parameters.AddWithValue("$itemId", (long)ev.ItemId);
+                    cmd.Parameters.AddWithValue("$isHq", ev.IsHq ? 1 : 0);
+                    cmd.Parameters.AddWithValue("$type", (int)ev.EventType);
+                    cmd.Parameters.AddWithValue("$qty", ev.Quantity);
+                    cmd.Parameters.AddWithValue("$containerId", ev.ContainerId);
+                    cmd.Parameters.AddWithValue("$ts", tsUtc.ToString("O", CultureInfo.InvariantCulture));
+                    cmd.ExecuteNonQuery();
+                }
+
+                using (var rollup = conn.CreateCommand())
+                {
+                    rollup.Transaction = tx;
+                    rollup.CommandText = """
+                        INSERT INTO item_usage_daily_rollup (
+                            character_content_id, item_id, day_utc,
+                            consumed_qty, crafted_qty, sold_qty, withdrawn_qty, deposited_qty, event_count
+                        )
+                        VALUES ($charId, $itemId, $day, $consumed, $crafted, $sold, $withdrawn, $deposited, 1)
+                        ON CONFLICT(character_content_id, item_id, day_utc) DO UPDATE SET
+                            consumed_qty = consumed_qty + excluded.consumed_qty,
+                            crafted_qty = crafted_qty + excluded.crafted_qty,
+                            sold_qty = sold_qty + excluded.sold_qty,
+                            withdrawn_qty = withdrawn_qty + excluded.withdrawn_qty,
+                            deposited_qty = deposited_qty + excluded.deposited_qty,
+                            event_count = event_count + 1;
+                        """;
+                    rollup.Parameters.AddWithValue("$charId", unchecked((long)ev.CharacterContentId));
+                    rollup.Parameters.AddWithValue("$itemId", (long)ev.ItemId);
+                    rollup.Parameters.AddWithValue("$day", dayStr);
+                    rollup.Parameters.AddWithValue("$consumed", ev.EventType == UsageEventType.Consumed ? ev.Quantity : 0);
+                    rollup.Parameters.AddWithValue("$crafted", ev.EventType == UsageEventType.CraftedWith ? ev.Quantity : 0);
+                    rollup.Parameters.AddWithValue("$sold", ev.EventType == UsageEventType.Sold ? ev.Quantity : 0);
+                    rollup.Parameters.AddWithValue("$withdrawn", ev.EventType == UsageEventType.Withdrawn ? ev.Quantity : 0);
+                    rollup.Parameters.AddWithValue("$deposited", ev.EventType == UsageEventType.Deposited ? ev.Quantity : 0);
+                    rollup.ExecuteNonQuery();
+                }
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public IReadOnlyList<ItemUsageDailyRollup> LoadUsageRollups(ulong characterContentId, DateOnly sinceDayUtc)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT character_content_id, item_id, day_utc,
+                       consumed_qty, crafted_qty, sold_qty, withdrawn_qty, deposited_qty, event_count
+                FROM item_usage_daily_rollup
+                WHERE character_content_id = $charId AND day_utc >= $sinceDay
+                ORDER BY day_utc ASC;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+            cmd.Parameters.AddWithValue("$sinceDay", sinceDayUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+
+            var list = new List<ItemUsageDailyRollup>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new ItemUsageDailyRollup
+                {
+                    CharacterContentId = unchecked((ulong)reader.GetInt64(0)),
+                    ItemId = (uint)reader.GetInt64(1),
+                    DayUtc = DateOnly.ParseExact(reader.GetString(2), "yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    ConsumedQty = reader.GetInt32(3),
+                    CraftedQty = reader.GetInt32(4),
+                    SoldQty = reader.GetInt32(5),
+                    WithdrawnQty = reader.GetInt32(6),
+                    DepositedQty = reader.GetInt32(7),
+                    EventCount = reader.GetInt32(8),
+                });
+            }
+
+            return list;
+        }
+    }
+
+    public IReadOnlyDictionary<uint, DateTimeOffset> LoadLastUsedUtcByItem(ulong characterContentId)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT item_id, MAX(timestamp_utc)
+                FROM item_usage_events
+                WHERE character_content_id = $charId
+                GROUP BY item_id;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+
+            var result = new Dictionary<uint, DateTimeOffset>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(1))
+                {
+                    result[(uint)reader.GetInt64(0)] = DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+                }
+            }
+
+            return result;
+        }
+    }
+
+    public int PruneUsageData(ulong characterContentId, DateTimeOffset olderThanUtc)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            var cutoffIso = olderThanUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+            var cutoffDay = DateOnly.FromDateTime(olderThanUtc.ToUniversalTime().UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            using var tx = conn.BeginTransaction();
+            int deleted;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM item_usage_events WHERE character_content_id = $charId AND timestamp_utc < $cutoff;";
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$cutoff", cutoffIso);
+                deleted = cmd.ExecuteNonQuery();
+            }
+
+            using (var cmd2 = conn.CreateCommand())
+            {
+                cmd2.Transaction = tx;
+                cmd2.CommandText = "DELETE FROM item_usage_daily_rollup WHERE character_content_id = $charId AND day_utc < $cutoffDay;";
+                cmd2.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd2.Parameters.AddWithValue("$cutoffDay", cutoffDay);
+                deleted += cmd2.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return deleted;
+        }
+    }
+
+    public void ClearUsageData(ulong characterContentId)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var tx = conn.BeginTransaction();
+            foreach (var table in new[] { "item_usage_events", "item_usage_daily_rollup", "item_usage_stats" })
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = $"DELETE FROM {table} WHERE character_content_id = $charId;";
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public void SaveRetainerRoles(ulong characterContentId, IReadOnlyDictionary<string, RetainerRoleConfig> roles, DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(roles);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var tx = conn.BeginTransaction();
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM retainer_role_configs WHERE character_content_id = $charId;";
+                del.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                del.ExecuteNonQuery();
+            }
+
+            foreach (var role in roles.Values)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO retainer_role_configs (
+                        character_content_id, container_id, role_name, tier, priority,
+                        excluded, max_utilization, max_category_share, min_secondary_share,
+                        preferred_dispositions_json, preferred_categories_json, secondary_categories_json,
+                        updated_at_utc
+                    )
+                    VALUES (
+                        $charId, $containerId, $roleName, $tier, $priority,
+                        $excluded, $maxUtil, $maxCatShare, $minSecShare,
+                        $dispJson, $prefCatJson, $secCatJson, $updated
+                    );
+                    """;
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$containerId", role.ContainerId);
+                cmd.Parameters.AddWithValue("$roleName", role.RoleName);
+                cmd.Parameters.AddWithValue("$tier", (int)role.Tier);
+                cmd.Parameters.AddWithValue("$priority", role.Priority);
+                cmd.Parameters.AddWithValue("$excluded", role.ExcludedFromPlanning ? 1 : 0);
+                cmd.Parameters.AddWithValue("$maxUtil", role.MaxUtilization);
+                cmd.Parameters.AddWithValue("$maxCatShare", role.MaxCategoryShare);
+                cmd.Parameters.AddWithValue("$minSecShare", role.MinSecondaryShare);
+                cmd.Parameters.AddWithValue("$dispJson", JsonSerializer.Serialize(role.PreferredDispositions.Select(d => (int)d).ToArray()));
+                cmd.Parameters.AddWithValue("$prefCatJson", JsonSerializer.Serialize(role.PreferredUiCategories.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+                cmd.Parameters.AddWithValue("$secCatJson", JsonSerializer.Serialize(role.SecondaryCategories.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+                cmd.Parameters.AddWithValue("$updated", nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public Dictionary<string, RetainerRoleConfig> LoadRetainerRoles(ulong characterContentId)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT container_id, role_name, tier, priority, excluded,
+                       max_utilization, max_category_share, min_secondary_share,
+                       preferred_dispositions_json, preferred_categories_json, secondary_categories_json
+                FROM retainer_role_configs
+                WHERE character_content_id = $charId;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+
+            var result = new Dictionary<string, RetainerRoleConfig>(StringComparer.Ordinal);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var containerId = reader.GetString(0);
+                var dispInts = JsonSerializer.Deserialize<int[]>(reader.GetString(8)) ?? [];
+                var prefCats = JsonSerializer.Deserialize<string[]>(reader.GetString(9)) ?? [];
+                var secCats = JsonSerializer.Deserialize<string[]>(reader.GetString(10)) ?? [];
+
+                result[containerId] = new RetainerRoleConfig
+                {
+                    ContainerId = containerId,
+                    RoleName = reader.GetString(1),
+                    Tier = (StorageTier)reader.GetInt32(2),
+                    Priority = reader.GetInt32(3),
+                    ExcludedFromPlanning = reader.GetInt32(4) != 0,
+                    MaxUtilization = reader.GetDouble(5),
+                    MaxCategoryShare = reader.GetDouble(6),
+                    MinSecondaryShare = reader.GetDouble(7),
+                    PreferredDispositions = dispInts.Select(i => (ItemDisposition)i).ToHashSet(),
+                    PreferredUiCategories = new HashSet<string>(prefCats, StringComparer.OrdinalIgnoreCase),
+                    SecondaryCategories = new HashSet<string>(secCats, StringComparer.OrdinalIgnoreCase),
+                };
+            }
+
+            return result;
+        }
+    }
+
+    private static void ApplyMigrationV7(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS item_usage_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_content_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                is_hq INTEGER NOT NULL,
+                event_type INTEGER NOT NULL,
+                qty INTEGER NOT NULL,
+                container_id TEXT NOT NULL,
+                timestamp_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_item_usage_events_char_item_ts
+                ON item_usage_events(character_content_id, item_id, timestamp_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS item_usage_daily_rollup (
+                character_content_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                day_utc TEXT NOT NULL,
+                consumed_qty INTEGER NOT NULL,
+                crafted_qty INTEGER NOT NULL,
+                sold_qty INTEGER NOT NULL,
+                withdrawn_qty INTEGER NOT NULL,
+                deposited_qty INTEGER NOT NULL,
+                event_count INTEGER NOT NULL,
+                PRIMARY KEY (character_content_id, item_id, day_utc)
+            );
+
+            CREATE TABLE IF NOT EXISTS retainer_role_configs (
+                character_content_id INTEGER NOT NULL,
+                container_id TEXT NOT NULL,
+                role_name TEXT NOT NULL,
+                tier INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                excluded INTEGER NOT NULL,
+                max_utilization REAL NOT NULL,
+                max_category_share REAL NOT NULL,
+                min_secondary_share REAL NOT NULL,
+                preferred_dispositions_json TEXT NOT NULL,
+                preferred_categories_json TEXT NOT NULL,
+                secondary_categories_json TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (character_content_id, container_id)
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 7);
         markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         markCmd.ExecuteNonQuery();
 

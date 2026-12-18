@@ -16,13 +16,16 @@ public enum StorageTier
 public sealed class RetainerRoleConfig
 {
     public required string ContainerId { get; init; }
-    public required string RoleName { get; init; }
-    public StorageTier Tier { get; init; } = StorageTier.Tier1_FreeRetainer;
-    public int Priority { get; init; } = 100;
-    public bool ExcludedFromPlanning { get; init; }
-    public double MaxUtilization { get; init; } = 0.95;
+    public required string RoleName { get; set; }
+    public StorageTier Tier { get; set; } = StorageTier.Tier1_FreeRetainer;
+    public int Priority { get; set; } = 100;
+    public bool ExcludedFromPlanning { get; set; }
+    public double MaxUtilization { get; set; } = 0.95;
+    public double MaxCategoryShare { get; set; } = 0.60;
+    public double MinSecondaryShare { get; set; } = 0.0;
     public HashSet<ItemDisposition> PreferredDispositions { get; init; } = [];
     public HashSet<string> PreferredUiCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> SecondaryCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class PlanningSettings

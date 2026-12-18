@@ -1,5 +1,6 @@
 using RetainerMaid.Core.Configuration;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -50,6 +51,7 @@ public sealed class ItemEvaluationContext
     public UserItemOverride? UserOverride { get; init; }
     public RuleSettings Settings { get; init; } = new();
     public int SameIdentityStackCount { get; init; } = 1;
+    public ItemUsageProfile? UsageProfile { get; init; }
 }
 
 public sealed class RuleEvaluation
