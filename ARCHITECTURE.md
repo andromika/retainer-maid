@@ -30,15 +30,15 @@ RetainerMaid.sln
 | Persistence (per-character SQLite snapshots & metadata) | `RetainerMaid.Core/Persistence` | **Implemented & Tested** |
 | Configuration (freshness thresholds) | `RetainerMaid.Core/Configuration` | **Implemented** (base settings; full UI settings in M7+) |
 | Logging (`ILogSink` / `DalamudLogSink`) | `RetainerMaid.Core/Logging` + `Plugin/Services` | **Implemented** |
-| UI (Dashboard + Interactive Reorganization Planner) | `Plugin/UI/DashboardWindow` & `ReorganizationPlannerWindow` | **Implemented (M5)** (Guided/Automated execution controls disabled pending M6–M8) |
+| UI (Dashboard, Planner, Guided Execution) | `Plugin/UI/DashboardWindow`, `ReorganizationPlannerWindow`, `GuidedExecutionWindow` | **Implemented (M6)** (Automated execution & NPC sale controls disabled pending M7–M8) |
 | Metadata (Lumina sheet enrichment) | `RetainerMaid.Core/Metadata` + `Plugin/Services/LuminaMetadataService` | **Implemented** (Compiles cleanly; awaiting in-game Lumina load check) |
 | Market Data (Universalis v2 client & SQLite cache) | `RetainerMaid.Core/MarketData` + `Persistence` | **Implemented & Tested** (HTTP unit tests + SQLite cache tests; live Universalis network test pending) |
 | Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |
 | Classification (ordered non-exclusive rules P0–P10 + custom rules) | `RetainerMaid.Core/Classification` + `Configuration/RuleSettings` | **Implemented & Tested** |
 | Disposition (explainable recommendations + overrides) | `RetainerMaid.Core/Disposition` + `Persistence/item_overrides` | **Implemented & Tested** |
-| Planning (layout optimizer, MoveGraph, staging) | `RetainerMaid.Core/Planning` | **Implemented & Tested** (UI Planner integration pending M5) |
+| Planning (layout optimizer, MoveGraph, staging) | `RetainerMaid.Core/Planning` | **Implemented & Tested** |
 | Validation (safety & feasibility checks) | `RetainerMaid.Core/Validation` | **Implemented & Tested** |
-| Execution (simulation backend, state machine, NPC selling) | — | **Not implemented** (M6–M8) |
+| Execution (simulation backend, journal, reconciliation, guided mode) | `RetainerMaid.Core/Execution` + `Persistence/execution_journal` + `GuidedExecutionWindow` | **Partially implemented & Tested** (Simulation, Journal, Reconciliation & Guided Mode ready; Automated M7 & NPC Sale M8 pending) |
 
 ## 3. Architectural Boundaries
 

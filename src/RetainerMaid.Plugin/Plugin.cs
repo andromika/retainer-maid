@@ -9,6 +9,7 @@ using Dalamud.Utility;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -44,6 +45,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly LayoutOptimizationService _layoutOptimizer = new();
     private readonly MoveGraphService _moveGraphService = new();
     private readonly PlanValidationService _planValidator = new();
+    private readonly ExecutionCoordinator _executionCoordinator;
     private readonly RuleSettings _ruleSettings = new();
     private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
@@ -51,12 +53,15 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardWindow;
     private readonly ReorganizationPlannerWindow _plannerWindow;
+    private readonly GuidedExecutionWindow _guidedWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
     private CharacterInventoryState? _latestState;
     private OwnershipAnalysisResult? _latestOwnership;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
+    private ReorganizationPlan? _latestPlan;
+    private ExecutionRunRecord? _activeGuidedRun;
     private int _priceFetchRunning;
 
     public Plugin(
@@ -94,12 +99,13 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.5.0"));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.6.0"));
         var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
 
         var classificationService = new ClassificationService();
         _dispositionService = new DispositionService(classificationService);
+        _executionCoordinator = new ExecutionCoordinator(_repository, logSink);
 
         _dashboardWindow = new DashboardWindow(
             _metadataService,
@@ -107,6 +113,7 @@ public sealed class Plugin : IDalamudPlugin
             TriggerReloadFromDb,
             TriggerPriceFetchAsync,
             OpenPlannerWindow,
+            OpenGuidedWindow,
             ToggleOffLimits,
             ClearOverride);
 
@@ -116,16 +123,26 @@ public sealed class Plugin : IDalamudPlugin
             PinItemToContainer,
             ClearPin,
             ResetAllPins,
-            ExcludeFromNpcSale);
+            ExcludeFromNpcSale,
+            StartGuidedMode);
+
+        _guidedWindow = new GuidedExecutionWindow(
+            _metadataService,
+            TriggerScanOnFrameworkThread,
+            VerifyGuidedStep,
+            SkipGuidedStep,
+            ReconcileGuidedRun,
+            CancelGuidedRun);
 
         _windowSystem.AddWindow(_dashboardWindow);
         _windowSystem.AddWindow(_plannerWindow);
+        _windowSystem.AddWindow(_guidedWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle the Retainer Maid dashboard (use '/rmaid plan' for Reorganization Planner).",
+            HelpMessage = "Toggle dashboard ('/rmaid plan' for Planner, '/rmaid guided' for Guided Execution).",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -164,9 +181,16 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnCommand(string command, string args)
     {
-        if (string.Equals(args.Trim(), "plan", StringComparison.OrdinalIgnoreCase))
+        var arg = args.Trim();
+        if (string.Equals(arg, "plan", StringComparison.OrdinalIgnoreCase))
         {
             OpenPlannerWindow();
+            return;
+        }
+
+        if (string.Equals(arg, "guided", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenGuidedWindow();
             return;
         }
 
@@ -185,6 +209,15 @@ public sealed class Plugin : IDalamudPlugin
     private void OpenPlannerWindow()
     {
         _plannerWindow.IsOpen = true;
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+    }
+
+    private void OpenGuidedWindow()
+    {
+        _guidedWindow.IsOpen = true;
         if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
         {
             TriggerScanOnFrameworkThread();
@@ -269,7 +302,13 @@ public sealed class Plugin : IDalamudPlugin
             state.DataCenter,
             nowUtc);
 
+        if (_activeGuidedRun is null && state.CharacterContentId != 0)
+        {
+            _activeGuidedRun = _repository.LoadLatestActiveRun(state.CharacterContentId);
+        }
+
         RecomputeDispositionsAndPlan(nowUtc);
+        _guidedWindow.UpdateSession(_latestState, _activeGuidedRun);
     }
 
     private void RecomputePlanFromCurrentState()
@@ -309,8 +348,84 @@ public sealed class Plugin : IDalamudPlugin
             Validation = validation,
         };
 
+        _latestPlan = plan;
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
         _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
+    }
+
+    private void StartGuidedMode()
+    {
+        if (_latestState is null || _latestPlan is null)
+        {
+            return;
+        }
+
+        if (!_latestPlan.Validation.IsValid || !_latestPlan.MoveGraph.IsFeasible || _latestPlan.MoveGraph.Operations.Count == 0)
+        {
+            _guidedWindow.SetFeedback("Cannot start Guided Mode: current plan is invalid or has 0 operations.", isError: true);
+            return;
+        }
+
+        _activeGuidedRun = _executionCoordinator.StartGuidedRun(_latestState, _latestPlan, DateTimeOffset.UtcNow);
+        _guidedWindow.SetFeedback($"Started Guided Execution run ({_activeGuidedRun.Entries.Count} steps).", isError: false);
+        _guidedWindow.UpdateSession(_latestState, _activeGuidedRun);
+        _guidedWindow.IsOpen = true;
+    }
+
+    private void VerifyGuidedStep(string operationId)
+    {
+        if (_activeGuidedRun is null)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var currentState = _snapshotService.ScanAndPersist(now);
+        PublishStateAndIntelligence(currentState, now);
+
+        var ok = _executionCoordinator.TryVerifyGuidedStep(_activeGuidedRun, operationId, currentState, now, out var feedback);
+        _guidedWindow.SetFeedback(feedback, isError: !ok);
+        _guidedWindow.UpdateSession(currentState, _activeGuidedRun);
+    }
+
+    private void SkipGuidedStep(string operationId)
+    {
+        if (_activeGuidedRun is null)
+        {
+            return;
+        }
+
+        _executionCoordinator.SkipGuidedStep(_activeGuidedRun, operationId, "Skipped by user.", DateTimeOffset.UtcNow);
+        _guidedWindow.SetFeedback($"Skipped {operationId}.", isError: false);
+        _guidedWindow.UpdateSession(_latestState, _activeGuidedRun);
+    }
+
+    private void ReconcileGuidedRun()
+    {
+        if (_activeGuidedRun is null)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var currentState = _snapshotService.ScanAndPersist(now);
+        PublishStateAndIntelligence(currentState, now);
+
+        var report = _executionCoordinator.ReconcileRun(_activeGuidedRun, currentState, now);
+        _activeGuidedRun = report.UpdatedRun;
+        _guidedWindow.UpdateSession(currentState, _activeGuidedRun, report);
+    }
+
+    private void CancelGuidedRun()
+    {
+        if (_activeGuidedRun is null)
+        {
+            return;
+        }
+
+        _executionCoordinator.CancelRun(_activeGuidedRun, DateTimeOffset.UtcNow);
+        _guidedWindow.SetFeedback("Guided Execution run cancelled.", isError: true);
+        _guidedWindow.UpdateSession(_latestState, _activeGuidedRun);
     }
 
     private void ToggleOffLimits(uint itemId, bool isOffLimits)

@@ -4,6 +4,13 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.6.0-dev] - 2026-12-18
+
+### Added (M6 — Simulation Backend, Execution Journal & Guided Manual Execution)
+- **Simulation Backend & Invariant Verifier** *(Implemented & Tested)*: `SimulatedInventoryBackend` (enforcing Summoning Bell retainer access, capacity ceilings, stack consolidation merges, and fault injection) and `SimulationInvariantChecker` (quantity conservation, zero negative/zero quantities, protected-item immutability, unavailable-container immutability).
+- **Persistent Execution Journal & Recovery** *(Implemented & Tested)*: SQLite schema v4 (`execution_runs`, `execution_journal_entries`), `PlanHasher`, and `ExecutionCoordinator` supporting simulation runs, interruption resumption, emergency stop cancellation, and post-crash state reconciliation (`ReadyToResume`, `Completed`, `StateDiverged_ReplanRequired`).
+- **Guided Manual Execution UI** *(Implemented, Awaiting In-Game Verification)*: `GuidedExecutionWindow` (`/rmaid guided` and `Start Guided Mode` button in `ReorganizationPlannerWindow`) with live verification, step-by-step instructions, skip/cancel controls, and automatic active-run reload from SQLite.
+
 ## [0.5.0-dev] - 2026-12-18
 
 ### Added (M5 — Interactive Reorganization Planner UI & Unified Build Output)

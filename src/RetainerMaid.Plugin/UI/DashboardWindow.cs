@@ -26,6 +26,7 @@ public sealed class DashboardWindow : Window
     private readonly Action _onReloadFromDbRequested;
     private readonly Action _onFetchPricesRequested;
     private readonly Action _onOpenPlannerRequested;
+    private readonly Action _onOpenGuidedRequested;
     private readonly Action<uint, bool> _onToggleOffLimits;
     private readonly Action<uint> _onClearOverride;
 
@@ -46,15 +47,17 @@ public sealed class DashboardWindow : Window
         Action onReloadFromDbRequested,
         Action onFetchPricesRequested,
         Action onOpenPlannerRequested,
+        Action onOpenGuidedRequested,
         Action<uint, bool> onToggleOffLimits,
         Action<uint> onClearOverride)
-        : base("Retainer Maid — Inventory & Planner Dashboard (M5)###RetainerMaidDashboard")
+        : base("Retainer Maid — Inventory & Planner Dashboard (M6)###RetainerMaidDashboard")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onScanRequested = onScanRequested ?? throw new ArgumentNullException(nameof(onScanRequested));
         _onReloadFromDbRequested = onReloadFromDbRequested ?? throw new ArgumentNullException(nameof(onReloadFromDbRequested));
         _onFetchPricesRequested = onFetchPricesRequested ?? throw new ArgumentNullException(nameof(onFetchPricesRequested));
         _onOpenPlannerRequested = onOpenPlannerRequested ?? throw new ArgumentNullException(nameof(onOpenPlannerRequested));
+        _onOpenGuidedRequested = onOpenGuidedRequested ?? throw new ArgumentNullException(nameof(onOpenGuidedRequested));
         _onToggleOffLimits = onToggleOffLimits ?? throw new ArgumentNullException(nameof(onToggleOffLimits));
         _onClearOverride = onClearOverride ?? throw new ArgumentNullException(nameof(onClearOverride));
 
@@ -96,7 +99,7 @@ public sealed class DashboardWindow : Window
 
     public override void Draw()
     {
-        ImGui.TextColored(ColorCached, "Read-Only Planning Mode (M5): Rules, Dispositions, and Interactive Reorganization Planner active (`/rmaid plan`). No automation enabled.");
+        ImGui.TextColored(ColorCached, "Guided Planning Mode (M6): Rules, Reorganization Planner (`/rmaid plan`), and Guided Execution (`/rmaid guided`). Automated execution pending M7.");
         ImGui.Separator();
 
         if (_state is null || _state.CharacterContentId == 0)
@@ -144,6 +147,11 @@ public sealed class DashboardWindow : Window
         if (ImGui.Button("Open Reorganization Planner"))
         {
             _onOpenPlannerRequested();
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Guided Execution"))
+        {
+            _onOpenGuidedRequested();
         }
         ImGui.SameLine();
         ImGui.TextColored(ColorUnknown, $"Market: {_priceFetchStatus}");

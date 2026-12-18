@@ -2,14 +2,16 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Persistence;
 
-public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository
+public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository
 {
-    private const int CurrentSchemaVersion = 3;
+    private const int CurrentSchemaVersion = 4;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -69,6 +71,11 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             if (existingVersion < 3)
             {
                 ApplyMigrationV3(conn);
+            }
+
+            if (existingVersion < 4)
+            {
+                ApplyMigrationV4(conn);
             }
         }
     }
@@ -882,6 +889,341 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         markCmd.Transaction = tx;
         markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
         markCmd.Parameters.AddWithValue("$v", 3);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void CreateExecutionRun(ExecutionRunRecord run)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            if (run.CharacterContentId != 0)
+            {
+                using var ensureChar = conn.CreateCommand();
+                ensureChar.Transaction = tx;
+                ensureChar.CommandText = """
+                    INSERT INTO characters (content_id, name, home_world, last_seen_utc)
+                    VALUES ($id, '', '', $seen)
+                    ON CONFLICT(content_id) DO NOTHING;
+                    """;
+                ensureChar.Parameters.AddWithValue("$id", unchecked((long)run.CharacterContentId));
+                ensureChar.Parameters.AddWithValue("$seen", run.StartedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                ensureChar.ExecuteNonQuery();
+            }
+
+            using (var insertRun = conn.CreateCommand())
+            {
+                insertRun.Transaction = tx;
+                insertRun.CommandText = """
+                    INSERT INTO execution_runs (
+                        execution_id, character_content_id, plan_hash, mode, status, started_at_utc, updated_at_utc
+                    ) VALUES (
+                        $execId, $charId, $planHash, $mode, $status, $startedAt, $updatedAt
+                    );
+                    """;
+                insertRun.Parameters.AddWithValue("$execId", run.ExecutionId);
+                insertRun.Parameters.AddWithValue("$charId", unchecked((long)run.CharacterContentId));
+                insertRun.Parameters.AddWithValue("$planHash", run.PlanHash);
+                insertRun.Parameters.AddWithValue("$mode", (int)run.Mode);
+                insertRun.Parameters.AddWithValue("$status", (int)run.Status);
+                insertRun.Parameters.AddWithValue("$startedAt", run.StartedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                insertRun.Parameters.AddWithValue("$updatedAt", run.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                insertRun.ExecuteNonQuery();
+            }
+
+            foreach (var entry in run.Entries)
+            {
+                UpsertJournalEntryInternal(conn, tx, entry);
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public void UpdateRunStatus(string executionId, ExecutionRunStatus status, DateTimeOffset updatedAtUtc)
+    {
+        if (string.IsNullOrWhiteSpace(executionId))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE execution_runs
+                SET status = $status, updated_at_utc = $updatedAt
+                WHERE execution_id = $execId;
+                """;
+            cmd.Parameters.AddWithValue("$status", (int)status);
+            cmd.Parameters.AddWithValue("$updatedAt", updatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            cmd.Parameters.AddWithValue("$execId", executionId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void UpsertJournalEntry(ExecutionJournalEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+            UpsertJournalEntryInternal(conn, tx, entry);
+            tx.Commit();
+        }
+    }
+
+    public ExecutionRunRecord? LoadExecutionRun(string executionId)
+    {
+        if (string.IsNullOrWhiteSpace(executionId))
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            ExecutionRunRecord? run = null;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = """
+                    SELECT execution_id, character_content_id, plan_hash, mode, status, started_at_utc, updated_at_utc
+                    FROM execution_runs
+                    WHERE execution_id = $execId;
+                    """;
+                cmd.Parameters.AddWithValue("$execId", executionId);
+
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    run = new ExecutionRunRecord
+                    {
+                        ExecutionId = reader.GetString(0),
+                        CharacterContentId = unchecked((ulong)reader.GetInt64(1)),
+                        PlanHash = reader.GetString(2),
+                        Mode = (ExecutionMode)reader.GetInt32(3),
+                        Status = (ExecutionRunStatus)reader.GetInt32(4),
+                        StartedAtUtc = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                        UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    };
+                }
+            }
+
+            if (run is null)
+            {
+                return null;
+            }
+
+            LoadJournalEntriesIntoRun(conn, run);
+            return run;
+        }
+    }
+
+    public ExecutionRunRecord? LoadLatestActiveRun(ulong characterContentId)
+    {
+        if (characterContentId == 0)
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            ExecutionRunRecord? run = null;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = """
+                    SELECT execution_id, character_content_id, plan_hash, mode, status, started_at_utc, updated_at_utc
+                    FROM execution_runs
+                    WHERE character_content_id = $charId
+                      AND mode = $guidedMode
+                      AND status IN ($pending, $inProgress, $paused, $interrupted)
+                    ORDER BY updated_at_utc DESC
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$guidedMode", (int)ExecutionMode.Guided);
+                cmd.Parameters.AddWithValue("$pending", (int)ExecutionRunStatus.Pending);
+                cmd.Parameters.AddWithValue("$inProgress", (int)ExecutionRunStatus.InProgress);
+                cmd.Parameters.AddWithValue("$paused", (int)ExecutionRunStatus.Paused);
+                cmd.Parameters.AddWithValue("$interrupted", (int)ExecutionRunStatus.Interrupted);
+
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    run = new ExecutionRunRecord
+                    {
+                        ExecutionId = reader.GetString(0),
+                        CharacterContentId = unchecked((ulong)reader.GetInt64(1)),
+                        PlanHash = reader.GetString(2),
+                        Mode = (ExecutionMode)reader.GetInt32(3),
+                        Status = (ExecutionRunStatus)reader.GetInt32(4),
+                        StartedAtUtc = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                        UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    };
+                }
+            }
+
+            if (run is null)
+            {
+                return null;
+            }
+
+            LoadJournalEntriesIntoRun(conn, run);
+            return run;
+        }
+    }
+
+    private static void UpsertJournalEntryInternal(SqliteConnection conn, SqliteTransaction tx, ExecutionJournalEntry entry)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO execution_journal_entries (
+                execution_id, operation_id, sequence_order, wave_index, kind, item_id, identity_key,
+                quantity, source_container_id, source_sub_container_key, source_slot_index,
+                destination_container_id, required_retainer_id, depends_on_json,
+                before_state, after_state, status, error_message, timestamp_utc
+            ) VALUES (
+                $execId, $opId, $seqOrder, $wave, $kind, $itemId, $identityKey,
+                $qty, $srcContainer, $srcSubKey, $srcSlot,
+                $dstContainer, $reqRetainer, $dependsOn,
+                $beforeState, $afterState, $status, $err, $ts
+            )
+            ON CONFLICT(execution_id, operation_id) DO UPDATE SET
+                before_state = excluded.before_state,
+                after_state = excluded.after_state,
+                status = excluded.status,
+                error_message = excluded.error_message,
+                timestamp_utc = excluded.timestamp_utc;
+            """;
+
+        cmd.Parameters.AddWithValue("$execId", entry.ExecutionId);
+        cmd.Parameters.AddWithValue("$opId", entry.OperationId);
+        cmd.Parameters.AddWithValue("$seqOrder", entry.SequenceOrder);
+        cmd.Parameters.AddWithValue("$wave", entry.WaveIndex);
+        cmd.Parameters.AddWithValue("$kind", (int)entry.Kind);
+        cmd.Parameters.AddWithValue("$itemId", (long)entry.ItemId);
+        cmd.Parameters.AddWithValue("$identityKey", entry.IdentityKey);
+        cmd.Parameters.AddWithValue("$qty", entry.Quantity);
+        cmd.Parameters.AddWithValue("$srcContainer", entry.SourceContainerId);
+        cmd.Parameters.AddWithValue("$srcSubKey", entry.SourceSubContainerKey);
+        cmd.Parameters.AddWithValue("$srcSlot", entry.SourceSlotIndex);
+        cmd.Parameters.AddWithValue("$dstContainer", entry.DestinationContainerId);
+        cmd.Parameters.AddWithValue("$reqRetainer", entry.RequiredRetainerId.HasValue ? unchecked((long)entry.RequiredRetainerId.Value) : DBNull.Value);
+        cmd.Parameters.AddWithValue("$dependsOn", JsonSerializer.Serialize(entry.DependsOnOperationIds));
+        cmd.Parameters.AddWithValue("$beforeState", entry.BeforeState);
+        cmd.Parameters.AddWithValue("$afterState", entry.AfterState);
+        cmd.Parameters.AddWithValue("$status", (int)entry.Status);
+        cmd.Parameters.AddWithValue("$err", (object?)entry.ErrorMessage ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$ts", entry.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void LoadJournalEntriesIntoRun(SqliteConnection conn, ExecutionRunRecord run)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT execution_id, operation_id, sequence_order, wave_index, kind, item_id, identity_key,
+                   quantity, source_container_id, source_sub_container_key, source_slot_index,
+                   destination_container_id, required_retainer_id, depends_on_json,
+                   before_state, after_state, status, error_message, timestamp_utc
+            FROM execution_journal_entries
+            WHERE execution_id = $execId
+            ORDER BY sequence_order ASC;
+            """;
+        cmd.Parameters.AddWithValue("$execId", run.ExecutionId);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            run.Entries.Add(new ExecutionJournalEntry
+            {
+                ExecutionId = reader.GetString(0),
+                OperationId = reader.GetString(1),
+                SequenceOrder = reader.GetInt32(2),
+                WaveIndex = reader.GetInt32(3),
+                Kind = (MoveOperationKind)reader.GetInt32(4),
+                ItemId = (uint)reader.GetInt64(5),
+                IdentityKey = reader.GetString(6),
+                Quantity = reader.GetInt32(7),
+                SourceContainerId = reader.GetString(8),
+                SourceSubContainerKey = reader.GetString(9),
+                SourceSlotIndex = reader.GetInt32(10),
+                DestinationContainerId = reader.GetString(11),
+                RequiredRetainerId = reader.IsDBNull(12) ? null : unchecked((ulong)reader.GetInt64(12)),
+                DependsOnOperationIds = JsonSerializer.Deserialize<string[]>(reader.GetString(13)) ?? [],
+                BeforeState = reader.GetString(14),
+                AfterState = reader.GetString(15),
+                Status = (OperationJournalStatus)reader.GetInt32(16),
+                ErrorMessage = reader.IsDBNull(17) ? null : reader.GetString(17),
+                TimestampUtc = DateTimeOffset.Parse(reader.GetString(18), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            });
+        }
+    }
+
+    private static void ApplyMigrationV4(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS execution_runs (
+                execution_id TEXT PRIMARY KEY,
+                character_content_id INTEGER NOT NULL,
+                plan_hash TEXT NOT NULL,
+                mode INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS execution_journal_entries (
+                execution_id TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                sequence_order INTEGER NOT NULL,
+                wave_index INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                identity_key TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                source_container_id TEXT NOT NULL,
+                source_sub_container_key TEXT NOT NULL,
+                source_slot_index INTEGER NOT NULL,
+                destination_container_id TEXT NOT NULL,
+                required_retainer_id INTEGER NULL,
+                depends_on_json TEXT NOT NULL,
+                before_state TEXT NOT NULL,
+                after_state TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                error_message TEXT NULL,
+                timestamp_utc TEXT NOT NULL,
+                PRIMARY KEY (execution_id, operation_id),
+                FOREIGN KEY (execution_id) REFERENCES execution_runs(execution_id) ON DELETE CASCADE
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 4);
         markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         markCmd.ExecuteNonQuery();
 
