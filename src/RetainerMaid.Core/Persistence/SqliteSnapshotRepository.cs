@@ -9,9 +9,9 @@ using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Persistence;
 
-public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository
+public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository
 {
-    private const int CurrentSchemaVersion = 4;
+    private const int CurrentSchemaVersion = 5;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -76,6 +76,11 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             if (existingVersion < 4)
             {
                 ApplyMigrationV4(conn);
+            }
+
+            if (existingVersion < 5)
+            {
+                ApplyMigrationV5(conn);
             }
         }
     }
@@ -1224,6 +1229,152 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         markCmd.Transaction = tx;
         markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
         markCmd.Parameters.AddWithValue("$v", 4);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void AppendSaleAudit(NpcSaleAuditRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO npc_sale_audit_log (
+                    audit_id, sale_batch_id, character_content_id, vendor_name,
+                    item_id, item_name, identity_key, quantity, is_hq,
+                    source_container_id, source_sub_container_key, source_slot_index,
+                    expected_unit_vendor_gil, expected_total_vendor_gil, actual_gil_delta,
+                    status, error_message, timestamp_utc
+                )
+                VALUES (
+                    $auditId, $batchId, $charId, $vendorName,
+                    $itemId, $itemName, $identityKey, $qty, $isHq,
+                    $srcContainer, $srcSubKey, $srcSlot,
+                    $unitGil, $totalGil, $actualDelta,
+                    $status, $err, $ts
+                );
+                """;
+            cmd.Parameters.AddWithValue("$auditId", record.AuditId);
+            cmd.Parameters.AddWithValue("$batchId", record.SaleBatchId);
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)record.CharacterContentId));
+            cmd.Parameters.AddWithValue("$vendorName", record.VendorName);
+            cmd.Parameters.AddWithValue("$itemId", (long)record.ItemId);
+            cmd.Parameters.AddWithValue("$itemName", record.ItemName);
+            cmd.Parameters.AddWithValue("$identityKey", record.IdentityKey);
+            cmd.Parameters.AddWithValue("$qty", record.Quantity);
+            cmd.Parameters.AddWithValue("$isHq", record.IsHq ? 1 : 0);
+            cmd.Parameters.AddWithValue("$srcContainer", record.SourceContainerId);
+            cmd.Parameters.AddWithValue("$srcSubKey", record.SourceSubContainerKey);
+            cmd.Parameters.AddWithValue("$srcSlot", record.SourceSlotIndex);
+            cmd.Parameters.AddWithValue("$unitGil", record.ExpectedUnitVendorGil);
+            cmd.Parameters.AddWithValue("$totalGil", record.ExpectedTotalVendorGil);
+            cmd.Parameters.AddWithValue("$actualDelta", record.ActualGilDelta.HasValue ? record.ActualGilDelta.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("$status", (int)record.Status);
+            cmd.Parameters.AddWithValue("$err", (object?)record.ErrorMessage ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$ts", record.TimestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public IReadOnlyList<NpcSaleAuditRecord> GetSaleAuditHistory(ulong characterContentId, int limit = 200)
+    {
+        if (limit <= 0)
+        {
+            return [];
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT audit_id, sale_batch_id, character_content_id, vendor_name,
+                       item_id, item_name, identity_key, quantity, is_hq,
+                       source_container_id, source_sub_container_key, source_slot_index,
+                       expected_unit_vendor_gil, expected_total_vendor_gil, actual_gil_delta,
+                       status, error_message, timestamp_utc
+                FROM npc_sale_audit_log
+                WHERE character_content_id = $charId
+                ORDER BY timestamp_utc DESC
+                LIMIT $limit;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+            cmd.Parameters.AddWithValue("$limit", limit);
+
+            var list = new List<NpcSaleAuditRecord>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new NpcSaleAuditRecord
+                {
+                    AuditId = reader.GetString(0),
+                    SaleBatchId = reader.GetString(1),
+                    CharacterContentId = unchecked((ulong)reader.GetInt64(2)),
+                    VendorName = reader.GetString(3),
+                    ItemId = (uint)reader.GetInt64(4),
+                    ItemName = reader.GetString(5),
+                    IdentityKey = reader.GetString(6),
+                    Quantity = reader.GetInt32(7),
+                    IsHq = reader.GetInt32(8) != 0,
+                    SourceContainerId = reader.GetString(9),
+                    SourceSubContainerKey = reader.GetString(10),
+                    SourceSlotIndex = reader.GetInt32(11),
+                    ExpectedUnitVendorGil = reader.GetInt64(12),
+                    ExpectedTotalVendorGil = reader.GetInt64(13),
+                    ActualGilDelta = reader.IsDBNull(14) ? null : reader.GetInt64(14),
+                    Status = (NpcSaleAuditStatus)reader.GetInt32(15),
+                    ErrorMessage = reader.IsDBNull(16) ? null : reader.GetString(16),
+                    TimestampUtc = DateTimeOffset.Parse(reader.GetString(17), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                });
+            }
+
+            return list;
+        }
+    }
+
+    private static void ApplyMigrationV5(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS npc_sale_audit_log (
+                audit_id TEXT PRIMARY KEY,
+                sale_batch_id TEXT NOT NULL,
+                character_content_id INTEGER NOT NULL,
+                vendor_name TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                item_name TEXT NOT NULL,
+                identity_key TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                is_hq INTEGER NOT NULL,
+                source_container_id TEXT NOT NULL,
+                source_sub_container_key TEXT NOT NULL,
+                source_slot_index INTEGER NOT NULL,
+                expected_unit_vendor_gil INTEGER NOT NULL,
+                expected_total_vendor_gil INTEGER NOT NULL,
+                actual_gil_delta INTEGER NULL,
+                status INTEGER NOT NULL,
+                error_message TEXT NULL,
+                timestamp_utc TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_npc_sale_audit_char_ts
+                ON npc_sale_audit_log(character_content_id, timestamp_utc DESC);
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 5);
         markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         markCmd.ExecuteNonQuery();
 

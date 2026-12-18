@@ -30,7 +30,7 @@ RetainerMaid.sln
 | Persistence (per-character SQLite snapshots & metadata) | `RetainerMaid.Core/Persistence` | **Implemented & Tested** |
 | Configuration (freshness thresholds) | `RetainerMaid.Core/Configuration` | **Implemented** (base settings; full UI settings in M7+) |
 | Logging (`ILogSink` / `DalamudLogSink`) | `RetainerMaid.Core/Logging` + `Plugin/Services` | **Implemented** |
-| UI (Dashboard, Planner, Dry-Run, Guided, Automated) | `Plugin/UI/*Window` | **Implemented (M7)** (NPC Sale execution controls pending M8) |
+| UI (Dashboard, Planner, Dry-Run, Guided, Automated, NPC Sale) | `Plugin/UI/*Window` | **Implemented (M8)** (Full Planner, Execution & NPC Sale review windows) |
 | Metadata (Lumina sheet enrichment) | `RetainerMaid.Core/Metadata` + `Plugin/Services/LuminaMetadataService` | **Implemented** (Compiles cleanly; awaiting in-game Lumina load check) |
 | Market Data (Universalis v2 client & SQLite cache) | `RetainerMaid.Core/MarketData` + `Persistence` | **Implemented & Tested** (HTTP unit tests + SQLite cache tests; live Universalis network test pending) |
 | Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |
@@ -38,7 +38,7 @@ RetainerMaid.sln
 | Disposition (explainable recommendations + overrides) | `RetainerMaid.Core/Disposition` + `Persistence/item_overrides` | **Implemented & Tested** |
 | Planning (layout optimizer, MoveGraph, staging) | `RetainerMaid.Core/Planning` | **Implemented & Tested** |
 | Validation (safety & feasibility checks) | `RetainerMaid.Core/Validation` | **Implemented & Tested** |
-| Execution (simulation, journal, guided, automated movement state machine) | `RetainerMaid.Core/Execution` + `Plugin/Services/DalamudMovementAdapter` | **Implemented & Tested** (Core state machine & simulation) / **Awaiting In-Game Verification** (Live `MoveItemSlot` adapter; NPC Sale pending M8) |
+| Execution (simulation, journal, guided, automated movement, NPC selling) | `RetainerMaid.Core/Execution` + `Plugin/Services/DalamudMovementAdapter` + `DalamudVendorAdapter` | **Implemented & Tested** (Core state machines & simulation; M7 movement verified in-game) / **Awaiting In-Game Vendor Verification** (`DalamudVendorAdapter`) |
 
 ## 3. Architectural Boundaries
 

@@ -50,7 +50,9 @@ Status Legend:
 | `RetainerManager.Instance()` | `static RetainerManager* Instance()` | Verified (SDK + Compile) |
 | `RetainerManager` | `bool IsReady`, `byte MaxRetainerEntitlement`, `ulong LastSelectedRetainerId`, `byte GetRetainerCount()`, `Retainer* GetRetainerBySortedIndex(uint sortedIndex)`, `Retainer* GetActiveRetainer()` | Verified (SDK + Compile) |
 | `RetainerManager.Retainer` | `ulong RetainerId`, `bool Available`, `byte ClassJob`, `byte Level`, `byte ItemCount`, `uint Gil`, `byte MarketItemCount`, `string NameString` | Verified (SDK + Compile) |
-| `InventoryManager.MoveItemSlot` | `int MoveItemSlot(InventoryType srcContainer, ushort srcSlot, InventoryType dstContainer, ushort dstSlot, bool a6)` | Awaiting In-Game Verification (M7) |
+| `InventoryManager.MoveItemSlot` | `int MoveItemSlot(InventoryType srcContainer, ushort srcSlot, InventoryType dstContainer, ushort dstSlot, bool a6)` | Verified (In-Game, M7) |
+| `AgentShop` & `AgentInventoryContext` | `AgentShop.Instance()->ShopName`, `AgentInventoryContext.Instance()->OpenForItemSlot(InventoryType, int, int, uint)`, `ContextCallbackInfos[i].Handler->HandleCallback(...)` | Verified (SDK + Compile; M8 awaiting live vendor test) |
+| `AgentModule` / `AgentInterface` | `AgentModule.Instance()->GetAgentByInternalId(AgentId.Inventory / AgentId.InventoryBuddy)->Show()` | Verified (In-Game, M7) |
 | `ItemFinderModule` | `Instance()`, `IsRetainerManagerReady`, `RetainerInventories`, `IsSaddleBagCached`, `SaddleBagItemIds`, `SaddleBagItemCount`, `PremiumSaddleBagItemIds`, `PremiumSaddleBagItemCount`, `IsGlamourDresserCached`, `GlamourDresserItemIds` | Verified (SDK + Compile) |
 | `AtkUnitBase`, `AtkValue`, `TargetSystem` | `IsReady`, `IsVisible`, `FireCallbackInt`, `FireCallback`, `Close`, `AtkValue.SetInt`, `TargetSystem.Instance()->InteractWithObject` | Verified (SDK + Compile; Summoning Bell callbacks awaiting live test) |
 | `RaptureGearsetModule` | `Instance()`, `Entries` (`Span<GearsetEntry>`), `IsValidGearset(int)`, `GearsetEntry.NameString`, `GearsetEntry.Items` (`GearsetItem.ItemId`) | Verified (SDK + Compile) |

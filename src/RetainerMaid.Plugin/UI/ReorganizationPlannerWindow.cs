@@ -29,6 +29,7 @@ public sealed class ReorganizationPlannerWindow : Window
     private readonly Action _onStartDryRun;
     private readonly Action _onStartGuidedMode;
     private readonly Action _onStartAutomatedMode;
+    private readonly Action _onOpenNpcSaleWindow;
 
     private CharacterInventoryState? _state;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
@@ -48,8 +49,9 @@ public sealed class ReorganizationPlannerWindow : Window
         Action<uint> onExcludeFromNpcSale,
         Action onStartDryRun,
         Action onStartGuidedMode,
-        Action onStartAutomatedMode)
-        : base("Retainer Maid — Reorganization Planner (M7)###RetainerMaidPlanner")
+        Action onStartAutomatedMode,
+        Action onOpenNpcSaleWindow)
+        : base("Retainer Maid — Reorganization Planner###RetainerMaidPlanner")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onRecalculatePlan = onRecalculatePlan ?? throw new ArgumentNullException(nameof(onRecalculatePlan));
@@ -60,6 +62,7 @@ public sealed class ReorganizationPlannerWindow : Window
         _onStartDryRun = onStartDryRun ?? throw new ArgumentNullException(nameof(onStartDryRun));
         _onStartGuidedMode = onStartGuidedMode ?? throw new ArgumentNullException(nameof(onStartGuidedMode));
         _onStartAutomatedMode = onStartAutomatedMode ?? throw new ArgumentNullException(nameof(onStartAutomatedMode));
+        _onOpenNpcSaleWindow = onOpenNpcSaleWindow ?? throw new ArgumentNullException(nameof(onOpenNpcSaleWindow));
 
         Size = new Vector2(1280, 780);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -483,7 +486,12 @@ public sealed class ReorganizationPlannerWindow : Window
 
     private void DrawNpcSaleReviewTab(ReorganizationPlan plan)
     {
-        ImGui.TextColored(ColorRed, "SAFETY NOTICE: Automated NPC selling is disabled until Milestone 8 (requires M6 simulation and double confirmation).");
+        ImGui.TextColored(ColorAmber, "SAFETY NOTICE: NPC selling is handled in a dedicated workflow requiring live verification and double confirmation (SELL).");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Open NPC Sale Workflow"))
+        {
+            _onOpenNpcSaleWindow();
+        }
         var containerNames = plan.Layout.Containers.ToDictionary(c => c.ContainerId, c => c.DisplayName, StringComparer.Ordinal);
         var query = _searchQuery.Trim();
 

@@ -4,6 +4,13 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.8.0-dev] - 2026-12-18
+
+### Added (M8 — NPC Selling Workflow)
+- **NPC Sale Filtering & Double Confirmation** *(Implemented & Tested)*: `NpcSaleSettings`, `NpcSaleLineItem`, `NpcSaleCandidateService` (hard-blocking Off-Limits/`P0`, Equipped, Gearset, RetainerMarket, 0-gil/indisposable, unresolved ownership, missing-market tradable items, and non-PlayerInventory items; HQ and Rare items blocked by default with opt-in flags and explicit warnings), and `NpcSaleSession` resetting both Stage 1 (`IsReviewConfirmed`) and Stage 2 (`TypedConfirmation == "SELL"`) on any selection or list edit.
+- **NPC Sale Execution State Machine & Immutable Audit Log** *(Implemented & Tested)*: `NpcSaleExecutionStateMachine` enforcing live slot/identity/quantity verification, gil delta accounting, timeout halting to `HaltedUncertain` without blind retries, and Emergency Stop, backed by SQLite schema v5 (`npc_sale_audit_log` via `INpcSaleAuditRepository`).
+- **Dalamud Vendor Adapter & UI** *(Implemented, Awaiting In-Game Vendor Test)*: `DalamudVendorAdapter` (checking `Shop` + Player Inventory open windows and invoking `AgentInventoryContext.OpenForItemSlot` / custom vendor callback), `NpcSaleWindow` (`/rmaid sell` and `"Open NPC Sale Workflow"` in Planner Tab 4), and M7 status updated to verified in-game movement execution.
+
 ## [0.7.0-dev] - 2026-12-18
 
 ### Added (M7 — Automated Movement Execution State Machine)

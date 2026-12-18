@@ -48,6 +48,10 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ExecutionCoordinator _executionCoordinator;
     private readonly AutomatedExecutionSettings _automatedSettings = new();
     private readonly AutomatedExecutionStateMachine _automatedStateMachine;
+    private readonly NpcSaleSettings _npcSaleSettings = new();
+    private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
+    private readonly DalamudVendorAdapter _vendorAdapter;
+    private readonly NpcSaleExecutionStateMachine _npcSaleStateMachine;
     private readonly RuleSettings _ruleSettings = new();
     private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
@@ -58,6 +62,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly GuidedExecutionWindow _guidedWindow;
     private readonly DryRunSimulatorWindow _dryRunWindow;
     private readonly AutomatedExecutionWindow _automatedWindow;
+    private readonly NpcSaleWindow _npcSaleWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -65,8 +70,10 @@ public sealed class Plugin : IDalamudPlugin
     private OwnershipAnalysisResult? _latestOwnership;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
     private IReadOnlyDictionary<string, DispositionDecision> _latestDispositions = new Dictionary<string, DispositionDecision>();
+    private IReadOnlyDictionary<uint, UserItemOverride> _latestOverrides = new Dictionary<uint, UserItemOverride>();
     private ReorganizationPlan? _latestPlan;
     private ExecutionRunRecord? _activeGuidedRun;
+    private NpcSaleSession? _npcSaleSession;
     private int _priceFetchRunning;
 
     public Plugin(
@@ -107,7 +114,7 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.7.0"));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.8.0"));
         var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
 
@@ -121,6 +128,13 @@ public sealed class Plugin : IDalamudPlugin
             _repository,
             _metadataService,
             _automatedSettings,
+            logSink);
+
+        _vendorAdapter = new DalamudVendorAdapter(condition, _playerState, gameGui, _discoveryAdapter, logSink);
+        _npcSaleStateMachine = new NpcSaleExecutionStateMachine(
+            _vendorAdapter,
+            _repository,
+            _npcSaleSettings,
             logSink);
 
         _dashboardWindow = new DashboardWindow(
@@ -142,7 +156,8 @@ public sealed class Plugin : IDalamudPlugin
             ExcludeFromNpcSale,
             StartDryRunSimulation,
             StartGuidedMode,
-            OpenAutomatedWindow);
+            OpenAutomatedWindow,
+            OpenNpcSaleWindow);
 
         _guidedWindow = new GuidedExecutionWindow(
             _metadataService,
@@ -164,17 +179,27 @@ public sealed class Plugin : IDalamudPlugin
             EmergencyStopAutomatedExecution,
             ReconcileAutomatedExecution);
 
+        _npcSaleWindow = new NpcSaleWindow(
+            _npcSaleSettings,
+            RebuildNpcSaleCandidates,
+            ExcludeFromNpcSale,
+            StartNpcSales,
+            ResumeNpcSales,
+            EmergencyStopNpcSales,
+            () => _vendorAdapter.GetVendorStatus());
+
         _windowSystem.AddWindow(_dashboardWindow);
         _windowSystem.AddWindow(_plannerWindow);
         _windowSystem.AddWindow(_guidedWindow);
         _windowSystem.AddWindow(_dryRunWindow);
         _windowSystem.AddWindow(_automatedWindow);
+        _windowSystem.AddWindow(_npcSaleWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid dryrun', '/rmaid guided', '/rmaid auto').",
+            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid dryrun', '/rmaid guided', '/rmaid auto', '/rmaid sell').",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -197,6 +222,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         _disposeCts.Cancel();
         _automatedStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
+        _npcSaleStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
 
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
@@ -242,6 +268,12 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (string.Equals(arg, "sell", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenNpcSaleWindow();
+            return;
+        }
+
         ToggleDashboard();
     }
 
@@ -282,6 +314,20 @@ public sealed class Plugin : IDalamudPlugin
         RefreshAutomatedWindowView();
     }
 
+    private void OpenNpcSaleWindow()
+    {
+        _npcSaleWindow.IsOpen = true;
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+        else if (!_npcSaleStateMachine.IsActive)
+        {
+            RebuildNpcSaleCandidates();
+        }
+        RefreshNpcSaleWindowView();
+    }
+
     private void DrawUi()
     {
         _windowSystem.Draw();
@@ -289,19 +335,33 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        if (!_automatedStateMachine.IsActive)
+        var now = DateTimeOffset.UtcNow;
+
+        if (_automatedStateMachine.IsActive)
         {
-            return;
+            var prevState = _automatedStateMachine.State;
+            _automatedStateMachine.Tick(now);
+            RefreshAutomatedWindowView();
+
+            if (prevState != _automatedStateMachine.State
+                && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
+            {
+                _scanDebouncer.Debounce();
+            }
         }
 
-        var prevState = _automatedStateMachine.State;
-        _automatedStateMachine.Tick(DateTimeOffset.UtcNow);
-        RefreshAutomatedWindowView();
-
-        if (prevState != _automatedStateMachine.State
-            && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
+        if (_npcSaleStateMachine.IsActive)
         {
-            _scanDebouncer.Debounce();
+            var prevSaleState = _npcSaleStateMachine.State;
+            _npcSaleStateMachine.Tick(now);
+            RefreshNpcSaleWindowView();
+
+            if (prevSaleState != _npcSaleStateMachine.State
+                && _npcSaleStateMachine.State is NpcSaleExecutionState.Completed or NpcSaleExecutionState.EmergencyStopped or NpcSaleExecutionState.HaltedDiverged or NpcSaleExecutionState.HaltedError or NpcSaleExecutionState.HaltedUncertain)
+            {
+                RebuildNpcSaleCandidates();
+                _scanDebouncer.Debounce();
+            }
         }
     }
 
@@ -427,9 +487,71 @@ public sealed class Plugin : IDalamudPlugin
 
         _latestPlan = plan;
         _latestDispositions = dispositions;
+        _latestOverrides = overrides;
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
         _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
         RefreshAutomatedWindowView();
+        if (!_npcSaleStateMachine.IsActive)
+        {
+            RebuildNpcSaleCandidates();
+        }
+    }
+
+    private void RebuildNpcSaleCandidates()
+    {
+        if (_latestState is null)
+        {
+            _npcSaleSession = null;
+            RefreshNpcSaleWindowView();
+            return;
+        }
+
+        _npcSaleSession = _npcSaleCandidateService.BuildSession(
+            _latestState,
+            _metadataService,
+            _latestPrices,
+            _latestDispositions,
+            _latestOwnership,
+            _latestOverrides,
+            _npcSaleSettings);
+        RefreshNpcSaleWindowView();
+    }
+
+    private void StartNpcSales()
+    {
+        if (_latestState is null || _npcSaleSession is null)
+        {
+            return;
+        }
+
+        _npcSaleStateMachine.Start(_latestState.CharacterContentId, _npcSaleSession, _latestDispositions, DateTimeOffset.UtcNow);
+        RefreshNpcSaleWindowView();
+    }
+
+    private void ResumeNpcSales()
+    {
+        _npcSaleStateMachine.ResumePaused(DateTimeOffset.UtcNow);
+        RefreshNpcSaleWindowView();
+    }
+
+    private void EmergencyStopNpcSales()
+    {
+        _npcSaleStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
+        RefreshNpcSaleWindowView();
+    }
+
+    private void RefreshNpcSaleWindowView()
+    {
+        var charId = _latestState?.CharacterContentId ?? _discoveryAdapter.CurrentCharacterContentId;
+        var audit = charId != 0 ? _repository.GetSaleAuditHistory(charId) : [];
+        _npcSaleWindow.UpdateView(
+            _npcSaleSession,
+            _npcSaleStateMachine.State,
+            _npcSaleStateMachine.StatusMessage,
+            _npcSaleStateMachine.CompletedCount,
+            _npcSaleStateMachine.TotalApprovedCount,
+            _npcSaleStateMachine.VerifiedGilEarned,
+            audit);
     }
 
     private void StartAutomatedExecution()
