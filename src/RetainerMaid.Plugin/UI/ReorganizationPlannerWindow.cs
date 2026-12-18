@@ -26,6 +26,7 @@ public sealed class ReorganizationPlannerWindow : Window
     private readonly Action<uint> _onClearPin;
     private readonly Action _onResetAllPins;
     private readonly Action<uint> _onExcludeFromNpcSale;
+    private readonly Action _onStartDryRun;
     private readonly Action _onStartGuidedMode;
 
     private CharacterInventoryState? _state;
@@ -44,6 +45,7 @@ public sealed class ReorganizationPlannerWindow : Window
         Action<uint> onClearPin,
         Action onResetAllPins,
         Action<uint> onExcludeFromNpcSale,
+        Action onStartDryRun,
         Action onStartGuidedMode)
         : base("Retainer Maid — Reorganization Planner (M6)###RetainerMaidPlanner")
     {
@@ -53,6 +55,7 @@ public sealed class ReorganizationPlannerWindow : Window
         _onClearPin = onClearPin ?? throw new ArgumentNullException(nameof(onClearPin));
         _onResetAllPins = onResetAllPins ?? throw new ArgumentNullException(nameof(onResetAllPins));
         _onExcludeFromNpcSale = onExcludeFromNpcSale ?? throw new ArgumentNullException(nameof(onExcludeFromNpcSale));
+        _onStartDryRun = onStartDryRun ?? throw new ArgumentNullException(nameof(onStartDryRun));
         _onStartGuidedMode = onStartGuidedMode ?? throw new ArgumentNullException(nameof(onStartGuidedMode));
 
         Size = new Vector2(1280, 780);
@@ -646,6 +649,11 @@ public sealed class ReorganizationPlannerWindow : Window
         var canStartGuided = validation.IsValid && graph.IsFeasible && graph.Operations.Count > 0;
         using (ImRaii.Disabled(!canStartGuided))
         {
+            if (ImGui.Button("Dry-Run Simulate Plan"))
+            {
+                _onStartDryRun();
+            }
+            ImGui.SameLine();
             if (ImGui.Button("Start Guided Mode"))
             {
                 _onStartGuidedMode();

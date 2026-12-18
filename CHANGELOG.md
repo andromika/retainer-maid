@@ -11,6 +11,8 @@ Status classifications follow: `Implemented`, `Tested`, `Partially implemented`,
 - **Persistent Execution Journal & Recovery** *(Implemented & Tested)*: SQLite schema v4 (`execution_runs`, `execution_journal_entries`), `PlanHasher`, and `ExecutionCoordinator` supporting simulation runs, interruption resumption, emergency stop cancellation, and post-crash state reconciliation (`ReadyToResume`, `Completed`, `StateDiverged_ReplanRequired`).
 - **Guided Manual Execution UI** *(Implemented, Awaiting In-Game Verification)*: `GuidedExecutionWindow` (`/rmaid guided` and `Start Guided Mode` button in `ReorganizationPlannerWindow`) with live verification, step-by-step instructions, skip/cancel controls, and automatic active-run reload from SQLite.
 
+- **Dry-Run Execution Simulator** *(Implemented & Tested)*: Added `DryRunSimulationSession` and `DryRunSimulatorWindow` (`/rmaid dryrun`, `/rmaid sim`, and `Dry-Run Simulate Plan` button in `ReorganizationPlannerWindow`) for step-by-step and full in-memory simulation with per-step `SimulationInvariantChecker` verification and before/after container comparison.
+
 ## [0.5.0-dev] - 2026-12-18
 
 ### Added (M5 — Interactive Reorganization Planner UI & Unified Build Output)

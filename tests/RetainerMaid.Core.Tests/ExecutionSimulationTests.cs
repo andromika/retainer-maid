@@ -168,6 +168,36 @@ public sealed class ExecutionSimulationTests : IDisposable
         Assert.Equal(OperationJournalStatus.Pending, reloaded.Entries[0].Status);
     }
 
+    [Fact]
+    public void DryRunSimulationSession_StepByStepAndReset_VerifiesInvariantsAtEveryStep()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var (state, metadata, dispositions, plan) = BuildRichScenario(now);
+
+        var session = new DryRunSimulationSession(state, plan, metadata, dispositions, now);
+        Assert.False(session.IsFinished);
+        Assert.Empty(session.InvariantViolations);
+
+        // Step 1
+        Assert.True(session.StepNext(now.AddSeconds(1)));
+        Assert.Empty(session.InvariantViolations);
+        Assert.Equal(1, session.Run.Entries.Count(e => e.Status == OperationJournalStatus.VerifiedAfter));
+
+        // Finish remaining steps
+        session.RunAllRemaining(now.AddSeconds(2));
+        Assert.True(session.IsFinished);
+        Assert.Equal(ExecutionRunStatus.Completed, session.Run.Status);
+        Assert.Empty(session.InvariantViolations);
+        Assert.Null(session.SimulatedActiveRetainerId);
+
+        // Reset restores initial state cleanly
+        session.Reset(now.AddSeconds(3));
+        Assert.False(session.IsFinished);
+        Assert.Equal(ExecutionRunStatus.InProgress, session.Run.Status);
+        Assert.All(session.Run.Entries, e => Assert.Equal(OperationJournalStatus.Pending, e.Status));
+        Assert.Empty(SimulationInvariantChecker.CheckInvariants(state, session.CurrentSimulatedState, dispositions));
+    }
+
     private (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)
         BuildRichScenario(DateTimeOffset now)
     {

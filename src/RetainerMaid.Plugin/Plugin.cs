@@ -54,12 +54,14 @@ public sealed class Plugin : IDalamudPlugin
     private readonly DashboardWindow _dashboardWindow;
     private readonly ReorganizationPlannerWindow _plannerWindow;
     private readonly GuidedExecutionWindow _guidedWindow;
+    private readonly DryRunSimulatorWindow _dryRunWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
     private CharacterInventoryState? _latestState;
     private OwnershipAnalysisResult? _latestOwnership;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
+    private IReadOnlyDictionary<string, DispositionDecision> _latestDispositions = new Dictionary<string, DispositionDecision>();
     private ReorganizationPlan? _latestPlan;
     private ExecutionRunRecord? _activeGuidedRun;
     private int _priceFetchRunning;
@@ -124,6 +126,7 @@ public sealed class Plugin : IDalamudPlugin
             ClearPin,
             ResetAllPins,
             ExcludeFromNpcSale,
+            StartDryRunSimulation,
             StartGuidedMode);
 
         _guidedWindow = new GuidedExecutionWindow(
@@ -134,15 +137,20 @@ public sealed class Plugin : IDalamudPlugin
             ReconcileGuidedRun,
             CancelGuidedRun);
 
+        _dryRunWindow = new DryRunSimulatorWindow(
+            _metadataService,
+            StartDryRunSimulation);
+
         _windowSystem.AddWindow(_dashboardWindow);
         _windowSystem.AddWindow(_plannerWindow);
         _windowSystem.AddWindow(_guidedWindow);
+        _windowSystem.AddWindow(_dryRunWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle dashboard ('/rmaid plan' for Planner, '/rmaid guided' for Guided Execution).",
+            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid guided', '/rmaid dryrun').",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -191,6 +199,13 @@ public sealed class Plugin : IDalamudPlugin
         if (string.Equals(arg, "guided", StringComparison.OrdinalIgnoreCase))
         {
             OpenGuidedWindow();
+            return;
+        }
+
+        if (string.Equals(arg, "dryrun", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arg, "sim", StringComparison.OrdinalIgnoreCase))
+        {
+            StartDryRunSimulation();
             return;
         }
 
@@ -349,8 +364,34 @@ public sealed class Plugin : IDalamudPlugin
         };
 
         _latestPlan = plan;
+        _latestDispositions = dispositions;
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
         _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
+    }
+
+    private void StartDryRunSimulation()
+    {
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+
+        if (_latestState is not null && _latestPlan is not null && _latestPlan.Validation.IsValid && _latestPlan.MoveGraph.IsFeasible)
+        {
+            var session = new DryRunSimulationSession(
+                _latestState,
+                _latestPlan,
+                _metadataService,
+                _latestDispositions,
+                DateTimeOffset.UtcNow);
+            _dryRunWindow.SetSession(session);
+        }
+        else
+        {
+            _dryRunWindow.SetSession(null);
+        }
+
+        _dryRunWindow.IsOpen = true;
     }
 
     private void StartGuidedMode()
