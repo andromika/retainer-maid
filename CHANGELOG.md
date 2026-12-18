@@ -4,6 +4,22 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.3.0-dev] - 2026-12-18
+
+### Added (M3 — Business Rules & Disposition Engine)
+- **Rules Configuration & Overrides** *(Implemented & Tested)*: `RuleSettings`, sandboxed `CustomRuleDefinition`, `RuleConfigurationSerializer` (JSON export/import refusing to disable `p0.protected` or `p10.unknown`), `UserItemOverride`, and SQLite schema v3 `item_overrides` table.
+- **Classification Engine** *(Implemented & Tested)*: `IRuleEvaluator`, ordered non-exclusive rules `P0`–`P10` (`ProtectedRuleEvaluator` through `UnknownItemRuleEvaluator`), `CustomRuleEvaluator`, and `ClassificationService` producing tags, confidence, and explanation traces.
+- **Disposition Engine** *(Implemented & Tested)*: `DispositionService` separating classification from disposition, enforcing `P0` protection and `P10` unknown safeguards against NPC sale recommendations.
+- **Dashboard UI** *(Updated)*: Added Disposition summary counts, Disposition column, right-click Off-Limits/Clear Override context menu, and full Rule Trace hover tooltips.
+
+## [0.2.0-dev] - 2026-12-18
+
+### Added (M2 — Metadata, Ownership & Market Intelligence)
+- **Metadata** *(Implemented, Compiles cleanly)*: `ItemMetadata`, `IMetadataService`, and `LuminaMetadataService` enriching items with categories, vendor prices, rarity, tradability, recipe flags, and Armoire (`Cabinet`) eligibility.
+- **Market Data** *(Implemented & Tested)*: `UniversalisClient` (batched up to 100 IDs, client-side rate limiting, exponential backoff retries, zero-price treated as `Missing`), `MarketDataService` (Home World + optional Data Center fallback, velocity-aware 6h/24h TTLs), and SQLite `market_prices` table (schema migration v2).
+- **Ownership & Duplicate Detection** *(Core Implemented & Tested; Probe Awaiting In-Game Verification)*: `OwnershipService` + `DalamudOwnershipProbe` covering equipped items, gearsets (`RaptureGearsetModule`), Armoire (`Cabinet`), Glamour Dresser (`MirageManager` + SQLite `ownership_cache`), collectible unlocks (`UIState` / `PlayerState`), and cross-container duplicate detection including cached/unavailable retainers.
+- **Dashboard UI** *(Updated)*: Added async "Fetch Market Prices" button, probe status indicators, category/vendor/market/velocity/ownership columns, and detailed hover tooltips.
+
 ## [0.1.0-dev] - 2026-12-18
 
 ### Added (M1 — Read-Only Inventory Foundation)

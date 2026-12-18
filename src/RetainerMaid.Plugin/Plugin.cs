@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using Dalamud.Game.Command;
 using Dalamud.Game.Inventory;
 using Dalamud.Game.Inventory.InventoryEventArgTypes;
@@ -5,8 +6,13 @@ using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
+using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Plugin.Services;
 using RetainerMaid.Plugin.UI;
@@ -27,11 +33,24 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IPluginLog _pluginLog;
 
     private readonly SqliteSnapshotRepository _repository;
+    private readonly IMetadataService _metadataService;
     private readonly DalamudInventoryAdapter _discoveryAdapter;
     private readonly InventorySnapshotService _snapshotService;
+    private readonly OwnershipService _ownershipService;
+    private readonly MarketDataService _marketDataService;
+    private readonly DispositionService _dispositionService;
+    private readonly RuleSettings _ruleSettings = new();
+    private readonly HttpClient _httpClient;
+
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardWindow;
     private readonly IDebouncer _scanDebouncer;
+    private readonly CancellationTokenSource _disposeCts = new();
+
+    private CharacterInventoryState? _latestState;
+    private OwnershipAnalysisResult? _latestOwnership;
+    private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
+    private int _priceFetchRunning;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -54,24 +73,41 @@ public sealed class Plugin : IDalamudPlugin
         var dbPath = Path.Combine(_pluginInterface.ConfigDirectory.FullName, "retainer-maid.db");
         var logSink = new DalamudLogSink(_pluginLog);
         var freshnessSettings = new FreshnessSettings();
+        var marketSettings = new MarketDataSettings();
 
         _repository = new SqliteSnapshotRepository(dbPath);
         _repository.Initialize();
 
+        _metadataService = new LuminaMetadataService(dataManager);
         var identityService = new InventoryIdentityService();
-        var itemResolver = new LuminaItemNameResolver(dataManager);
-
-        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, identityService, itemResolver);
+        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, identityService, _metadataService);
         _snapshotService = new InventorySnapshotService(_discoveryAdapter, _repository, freshnessSettings, logSink);
 
-        _dashboardWindow = new DashboardWindow(itemResolver, TriggerScanOnFrameworkThread, TriggerReloadFromDb);
+        var ownershipProbe = new DalamudOwnershipProbe();
+        _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
+
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.3.0"));
+        var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
+        _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
+
+        var classificationService = new ClassificationService();
+        _dispositionService = new DispositionService(classificationService);
+
+        _dashboardWindow = new DashboardWindow(
+            _metadataService,
+            TriggerScanOnFrameworkThread,
+            TriggerReloadFromDb,
+            TriggerPriceFetchAsync,
+            ToggleOffLimits,
+            ClearOverride);
         _windowSystem.AddWindow(_dashboardWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle the Retainer Maid read-only inventory dashboard.",
+            HelpMessage = "Toggle the Retainer Maid inventory & rules dashboard.",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -91,6 +127,8 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        _disposeCts.Cancel();
+
         _clientState.Login -= OnLogin;
         _gameInventory.InventoryChanged -= OnInventoryChanged;
         _pluginInterface.UiBuilder.OpenMainUi -= ToggleDashboard;
@@ -101,7 +139,9 @@ public sealed class Plugin : IDalamudPlugin
 
         _scanDebouncer.Dispose();
         _windowSystem.RemoveAllWindows();
+        _httpClient.Dispose();
         _repository.Dispose();
+        _disposeCts.Dispose();
     }
 
     private void OnCommand(string command, string args)
@@ -151,8 +191,9 @@ public sealed class Plugin : IDalamudPlugin
     {
         try
         {
-            var state = _snapshotService.ScanAndPersist(DateTimeOffset.UtcNow);
-            _dashboardWindow.UpdateState(state);
+            var now = DateTimeOffset.UtcNow;
+            var state = _snapshotService.ScanAndPersist(now);
+            PublishStateAndIntelligence(state, now);
         }
         catch (Exception ex)
         {
@@ -164,16 +205,163 @@ public sealed class Plugin : IDalamudPlugin
     {
         try
         {
+            var now = DateTimeOffset.UtcNow;
             var state = _snapshotService.LoadFromCache(
                 _discoveryAdapter.CurrentCharacterContentId,
                 _discoveryAdapter.CurrentCharacterName,
                 _discoveryAdapter.CurrentHomeWorld,
-                DateTimeOffset.UtcNow);
-            _dashboardWindow.UpdateState(state);
+                _discoveryAdapter.CurrentDataCenter,
+                now);
+            PublishStateAndIntelligence(state, now);
         }
         catch (Exception ex)
         {
             _pluginLog.Error(ex, "Failed to load cached snapshots from SQLite.");
         }
+    }
+
+    private void PublishStateAndIntelligence(CharacterInventoryState state, DateTimeOffset nowUtc)
+    {
+        _latestState = state;
+        _latestOwnership = _ownershipService.AnalyzeInventory(state, _metadataService, nowUtc);
+        var distinctIds = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .Select(i => i.ItemId)
+            .Distinct()
+            .ToList();
+        _latestPrices = _marketDataService.EvaluatePricesBatch(
+            distinctIds,
+            _metadataService,
+            state.HomeWorld,
+            state.DataCenter,
+            nowUtc);
+
+        RecomputeDispositionsAndPublish();
+    }
+
+    private void RecomputeDispositionsAndPublish()
+    {
+        if (_latestState is null)
+        {
+            return;
+        }
+
+        var overrides = _repository.LoadOverrides(_latestState.CharacterContentId);
+        var dispositions = _dispositionService.EvaluateInventory(
+            _latestState,
+            _metadataService,
+            _latestPrices,
+            _latestOwnership,
+            overrides,
+            _ruleSettings);
+
+        _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
+    }
+
+    private void ToggleOffLimits(uint itemId, bool isOffLimits)
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            return;
+        }
+
+        var existing = _repository.LoadOverrides(_latestState.CharacterContentId);
+        existing.TryGetValue(itemId, out var prev);
+
+        _repository.UpsertOverride(_latestState.CharacterContentId, new UserItemOverride
+        {
+            ItemId = itemId,
+            IsOffLimits = isOffLimits,
+            ForcedDisposition = prev?.ForcedDisposition,
+            PinnedContainerId = prev?.PinnedContainerId,
+            CustomTag = prev?.CustomTag,
+            Note = prev?.Note,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        });
+
+        RecomputeDispositionsAndPublish();
+    }
+
+    private void ClearOverride(uint itemId)
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            return;
+        }
+
+        _repository.DeleteOverride(_latestState.CharacterContentId, itemId);
+        RecomputeDispositionsAndPublish();
+    }
+
+    private void TriggerPriceFetchAsync()
+    {
+        var state = _latestState;
+        if (state is null || state.CharacterContentId == 0 || string.IsNullOrWhiteSpace(state.HomeWorld))
+        {
+            _dashboardWindow.SetFetchingStatus(false, "Unavailable (no character/world)");
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _priceFetchRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var distinctIds = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .Select(i => i.ItemId)
+            .Distinct()
+            .ToList();
+
+        _dashboardWindow.SetFetchingStatus(true, $"Fetching {distinctIds.Count} items...");
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                var prices = await _marketDataService.RefreshPricesAsync(
+                    distinctIds,
+                    _metadataService,
+                    state.HomeWorld,
+                    state.DataCenter,
+                    now,
+                    forceRefresh: false,
+                    _disposeCts.Token).ConfigureAwait(false);
+
+                await _framework.RunOnFrameworkThread(() =>
+                {
+                    _latestPrices = prices;
+                    var overrides = _repository.LoadOverrides(state.CharacterContentId);
+                    var dispositions = _dispositionService.EvaluateInventory(
+                        state,
+                        _metadataService,
+                        prices,
+                        _latestOwnership,
+                        overrides,
+                        _ruleSettings);
+                    _dashboardWindow.UpdatePrices(prices, dispositions, false, $"Updated {now:HH:mm:ss} UTC");
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Plugin disposing.
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Error(ex, "Failed to refresh Universalis market prices.");
+                if (!_disposeCts.IsCancellationRequested)
+                {
+                    await _framework.RunOnFrameworkThread(() =>
+                    {
+                        _dashboardWindow.SetFetchingStatus(false, "Fetch failed (see Dalamud log)");
+                    }).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _priceFetchRunning, 0);
+            }
+        });
     }
 }

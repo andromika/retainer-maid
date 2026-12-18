@@ -1,13 +1,15 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
 
 namespace RetainerMaid.Core.Persistence;
 
-public sealed class SqliteSnapshotRepository : ISnapshotRepository
+public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository
 {
-    private const int CurrentSchemaVersion = 1;
+    private const int CurrentSchemaVersion = 3;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -57,6 +59,16 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository
             if (existingVersion < 1)
             {
                 ApplyMigrationV1(conn);
+            }
+
+            if (existingVersion < 2)
+            {
+                ApplyMigrationV2(conn);
+            }
+
+            if (existingVersion < 3)
+            {
+                ApplyMigrationV3(conn);
             }
         }
     }
@@ -339,6 +351,241 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository
         }
     }
 
+    public void UpsertMarketPrices(IEnumerable<MarketPriceRecord> records)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO market_prices (
+                    scope_type, scope_name, item_id,
+                    min_price_nq, min_price_hq, current_average_price,
+                    regular_velocity, nq_velocity, hq_velocity,
+                    last_upload_utc, fetched_at_utc
+                ) VALUES (
+                    $scopeType, $scopeName, $itemId,
+                    $minNq, $minHq, $avgPrice,
+                    $regVel, $nqVel, $hqVel,
+                    $lastUpload, $fetchedAt
+                )
+                ON CONFLICT(scope_type, scope_name, item_id) DO UPDATE SET
+                    min_price_nq = excluded.min_price_nq,
+                    min_price_hq = excluded.min_price_hq,
+                    current_average_price = excluded.current_average_price,
+                    regular_velocity = excluded.regular_velocity,
+                    nq_velocity = excluded.nq_velocity,
+                    hq_velocity = excluded.hq_velocity,
+                    last_upload_utc = excluded.last_upload_utc,
+                    fetched_at_utc = excluded.fetched_at_utc;
+                """;
+
+            var pScopeType = cmd.Parameters.Add("$scopeType", SqliteType.Integer);
+            var pScopeName = cmd.Parameters.Add("$scopeName", SqliteType.Text);
+            var pItemId = cmd.Parameters.Add("$itemId", SqliteType.Integer);
+            var pMinNq = cmd.Parameters.Add("$minNq", SqliteType.Integer);
+            var pMinHq = cmd.Parameters.Add("$minHq", SqliteType.Integer);
+            var pAvgPrice = cmd.Parameters.Add("$avgPrice", SqliteType.Real);
+            var pRegVel = cmd.Parameters.Add("$regVel", SqliteType.Real);
+            var pNqVel = cmd.Parameters.Add("$nqVel", SqliteType.Real);
+            var pHqVel = cmd.Parameters.Add("$hqVel", SqliteType.Real);
+            var pLastUpload = cmd.Parameters.Add("$lastUpload", SqliteType.Text);
+            var pFetchedAt = cmd.Parameters.Add("$fetchedAt", SqliteType.Text);
+
+            foreach (var r in records)
+            {
+                pScopeType.Value = (int)r.Scope;
+                pScopeName.Value = r.ScopeName;
+                pItemId.Value = (long)r.ItemId;
+                pMinNq.Value = r.MinPriceNq.HasValue ? r.MinPriceNq.Value : DBNull.Value;
+                pMinHq.Value = r.MinPriceHq.HasValue ? r.MinPriceHq.Value : DBNull.Value;
+                pAvgPrice.Value = r.CurrentAveragePrice.HasValue ? r.CurrentAveragePrice.Value : DBNull.Value;
+                pRegVel.Value = r.RegularSaleVelocity.HasValue ? r.RegularSaleVelocity.Value : DBNull.Value;
+                pNqVel.Value = r.NqSaleVelocity.HasValue ? r.NqSaleVelocity.Value : DBNull.Value;
+                pHqVel.Value = r.HqSaleVelocity.HasValue ? r.HqSaleVelocity.Value : DBNull.Value;
+                pLastUpload.Value = r.LastUploadTimeUtc.HasValue
+                    ? r.LastUploadTimeUtc.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+                    : DBNull.Value;
+                pFetchedAt.Value = r.FetchedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public MarketPriceRecord? GetMarketPrice(MarketScope scope, string scopeName, uint itemId)
+    {
+        var dict = GetMarketPrices(scope, scopeName, [itemId]);
+        return dict.TryGetValue(itemId, out var record) ? record : null;
+    }
+
+    public IReadOnlyDictionary<uint, MarketPriceRecord> GetMarketPrices(MarketScope scope, string scopeName, IEnumerable<uint> itemIds)
+    {
+        var result = new Dictionary<uint, MarketPriceRecord>();
+        if (scope == MarketScope.None || string.IsNullOrWhiteSpace(scopeName))
+        {
+            return result;
+        }
+
+        var wanted = itemIds.Where(id => id != 0).ToHashSet();
+        if (wanted.Count == 0)
+        {
+            return result;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT item_id, min_price_nq, min_price_hq, current_average_price,
+                       regular_velocity, nq_velocity, hq_velocity, last_upload_utc, fetched_at_utc
+                FROM market_prices
+                WHERE scope_type = $scopeType AND scope_name = $scopeName;
+                """;
+            cmd.Parameters.AddWithValue("$scopeType", (int)scope);
+            cmd.Parameters.AddWithValue("$scopeName", scopeName);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var itemId = (uint)reader.GetInt64(0);
+                if (!wanted.Contains(itemId))
+                {
+                    continue;
+                }
+
+                result[itemId] = new MarketPriceRecord
+                {
+                    ItemId = itemId,
+                    Scope = scope,
+                    ScopeName = scopeName,
+                    MinPriceNq = reader.IsDBNull(1) ? null : reader.GetInt32(1),
+                    MinPriceHq = reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                    CurrentAveragePrice = reader.IsDBNull(3) ? null : reader.GetDouble(3),
+                    RegularSaleVelocity = reader.IsDBNull(4) ? null : reader.GetDouble(4),
+                    NqSaleVelocity = reader.IsDBNull(5) ? null : reader.GetDouble(5),
+                    HqSaleVelocity = reader.IsDBNull(6) ? null : reader.GetDouble(6),
+                    LastUploadTimeUtc = reader.IsDBNull(7)
+                        ? null
+                        : DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    FetchedAtUtc = DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                };
+            }
+
+            return result;
+        }
+    }
+
+    public void SaveOwnedItemSet(ulong characterContentId, string sourceKey, IEnumerable<uint> itemIds, DateTimeOffset capturedAtUtc)
+    {
+        if (characterContentId == 0 || string.IsNullOrWhiteSpace(sourceKey))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var ensureChar = conn.CreateCommand())
+            {
+                ensureChar.Transaction = tx;
+                ensureChar.CommandText = """
+                    INSERT INTO characters (content_id, name, home_world, last_seen_utc)
+                    VALUES ($id, '', '', $seen)
+                    ON CONFLICT(content_id) DO NOTHING;
+                    """;
+                ensureChar.Parameters.AddWithValue("$id", unchecked((long)characterContentId));
+                ensureChar.Parameters.AddWithValue("$seen", capturedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                ensureChar.ExecuteNonQuery();
+            }
+
+            using (var deleteCmd = conn.CreateCommand())
+            {
+                deleteCmd.Transaction = tx;
+                deleteCmd.CommandText = """
+                    DELETE FROM ownership_cache
+                    WHERE character_content_id = $charId AND source_key = $sourceKey;
+                    """;
+                deleteCmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                deleteCmd.Parameters.AddWithValue("$sourceKey", sourceKey);
+                deleteCmd.ExecuteNonQuery();
+            }
+
+            var capturedText = capturedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+            using (var insertCmd = conn.CreateCommand())
+            {
+                insertCmd.Transaction = tx;
+                insertCmd.CommandText = """
+                    INSERT INTO ownership_cache (character_content_id, source_key, item_id, captured_at_utc)
+                    VALUES ($charId, $sourceKey, $itemId, $capturedAt);
+                    """;
+                var pCharId = insertCmd.Parameters.Add("$charId", SqliteType.Integer);
+                var pSource = insertCmd.Parameters.Add("$sourceKey", SqliteType.Text);
+                var pItemId = insertCmd.Parameters.Add("$itemId", SqliteType.Integer);
+                var pCaptured = insertCmd.Parameters.Add("$capturedAt", SqliteType.Text);
+
+                foreach (var itemId in itemIds.Where(id => id != 0).Distinct())
+                {
+                    pCharId.Value = unchecked((long)characterContentId);
+                    pSource.Value = sourceKey;
+                    pItemId.Value = (long)itemId;
+                    pCaptured.Value = capturedText;
+                    insertCmd.ExecuteNonQuery();
+                }
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public (IReadOnlySet<uint> ItemIds, DateTimeOffset? CapturedAtUtc) LoadOwnedItemSet(ulong characterContentId, string sourceKey)
+    {
+        if (characterContentId == 0 || string.IsNullOrWhiteSpace(sourceKey))
+        {
+            return (new HashSet<uint>(), null);
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            var set = new HashSet<uint>();
+            DateTimeOffset? capturedAt = null;
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT item_id, captured_at_utc
+                FROM ownership_cache
+                WHERE character_content_id = $charId AND source_key = $sourceKey;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+            cmd.Parameters.AddWithValue("$sourceKey", sourceKey);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                set.Add((uint)reader.GetInt64(0));
+                capturedAt ??= DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            }
+
+            return (set, capturedAt);
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -439,7 +686,202 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository
         using var markCmd = conn.CreateCommand();
         markCmd.Transaction = tx;
         markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
-        markCmd.Parameters.AddWithValue("$v", CurrentSchemaVersion);
+        markCmd.Parameters.AddWithValue("$v", 1);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    private static void ApplyMigrationV2(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS market_prices (
+                scope_type INTEGER NOT NULL,
+                scope_name TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                min_price_nq INTEGER NULL,
+                min_price_hq INTEGER NULL,
+                current_average_price REAL NULL,
+                regular_velocity REAL NULL,
+                nq_velocity REAL NULL,
+                hq_velocity REAL NULL,
+                last_upload_utc TEXT NULL,
+                fetched_at_utc TEXT NOT NULL,
+                PRIMARY KEY (scope_type, scope_name, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS ownership_cache (
+                character_content_id INTEGER NOT NULL,
+                source_key TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                captured_at_utc TEXT NOT NULL,
+                PRIMARY KEY (character_content_id, source_key, item_id),
+                FOREIGN KEY (character_content_id) REFERENCES characters(content_id) ON DELETE CASCADE
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 2);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void UpsertOverride(ulong characterContentId, UserItemOverride itemOverride)
+    {
+        ArgumentNullException.ThrowIfNull(itemOverride);
+        if (characterContentId == 0 || itemOverride.ItemId == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var ensureChar = conn.CreateCommand())
+            {
+                ensureChar.Transaction = tx;
+                ensureChar.CommandText = """
+                    INSERT INTO characters (content_id, name, home_world, last_seen_utc)
+                    VALUES ($id, '', '', $seen)
+                    ON CONFLICT(content_id) DO NOTHING;
+                    """;
+                ensureChar.Parameters.AddWithValue("$id", unchecked((long)characterContentId));
+                ensureChar.Parameters.AddWithValue("$seen", itemOverride.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                ensureChar.ExecuteNonQuery();
+            }
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO item_overrides (
+                        character_content_id, item_id, is_off_limits, forced_disposition,
+                        pinned_container_id, custom_tag, note, updated_at_utc
+                    ) VALUES (
+                        $charId, $itemId, $offLimits, $forcedDisp,
+                        $pinnedContainer, $customTag, $note, $updatedAt
+                    )
+                    ON CONFLICT(character_content_id, item_id) DO UPDATE SET
+                        is_off_limits = excluded.is_off_limits,
+                        forced_disposition = excluded.forced_disposition,
+                        pinned_container_id = excluded.pinned_container_id,
+                        custom_tag = excluded.custom_tag,
+                        note = excluded.note,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$itemId", (long)itemOverride.ItemId);
+                cmd.Parameters.AddWithValue("$offLimits", itemOverride.IsOffLimits ? 1 : 0);
+                cmd.Parameters.AddWithValue("$forcedDisp", itemOverride.ForcedDisposition.HasValue ? (int)itemOverride.ForcedDisposition.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("$pinnedContainer", (object?)itemOverride.PinnedContainerId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$customTag", (object?)itemOverride.CustomTag ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$note", (object?)itemOverride.Note ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$updatedAt", itemOverride.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public void DeleteOverride(ulong characterContentId, uint itemId)
+    {
+        if (characterContentId == 0 || itemId == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM item_overrides
+                WHERE character_content_id = $charId AND item_id = $itemId;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+            cmd.Parameters.AddWithValue("$itemId", (long)itemId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public IReadOnlyDictionary<uint, UserItemOverride> LoadOverrides(ulong characterContentId)
+    {
+        var result = new Dictionary<uint, UserItemOverride>();
+        if (characterContentId == 0)
+        {
+            return result;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT item_id, is_off_limits, forced_disposition, pinned_container_id,
+                       custom_tag, note, updated_at_utc
+                FROM item_overrides
+                WHERE character_content_id = $charId;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var itemId = (uint)reader.GetInt64(0);
+                result[itemId] = new UserItemOverride
+                {
+                    ItemId = itemId,
+                    IsOffLimits = reader.GetInt32(1) != 0,
+                    ForcedDisposition = reader.IsDBNull(2) ? null : (ItemDisposition)reader.GetInt32(2),
+                    PinnedContainerId = reader.IsDBNull(3) ? null : reader.GetString(3),
+                    CustomTag = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    Note = reader.IsDBNull(5) ? null : reader.GetString(5),
+                    UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                };
+            }
+
+            return result;
+        }
+    }
+
+    private static void ApplyMigrationV3(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS item_overrides (
+                character_content_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                is_off_limits INTEGER NOT NULL,
+                forced_disposition INTEGER NULL,
+                pinned_container_id TEXT NULL,
+                custom_tag TEXT NULL,
+                note TEXT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (character_content_id, item_id),
+                FOREIGN KEY (character_content_id) REFERENCES characters(content_id) ON DELETE CASCADE
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 3);
         markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         markCmd.ExecuteNonQuery();
 

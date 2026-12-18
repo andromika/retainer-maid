@@ -165,6 +165,7 @@ public sealed class InventorySnapshotServiceTests : IDisposable
         public ulong CurrentCharacterContentId { get; set; }
         public string CurrentCharacterName { get; set; } = string.Empty;
         public string CurrentHomeWorld { get; set; } = string.Empty;
+        public string CurrentDataCenter { get; set; } = string.Empty;
         public List<ContainerDescriptor> Descriptors { get; set; } = [];
         public Dictionary<string, Func<DateTimeOffset, ContainerSnapshot?>> LiveSnapshots { get; } = new(StringComparer.Ordinal);
 

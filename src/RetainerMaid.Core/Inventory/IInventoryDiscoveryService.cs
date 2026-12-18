@@ -10,6 +10,7 @@ public interface IInventoryDiscoveryService
     ulong CurrentCharacterContentId { get; }
     string CurrentCharacterName { get; }
     string CurrentHomeWorld { get; }
+    string CurrentDataCenter { get; }
 
     IReadOnlyList<ContainerDescriptor> DiscoverContainers();
     ContainerSnapshot? CaptureLiveSnapshot(string containerId, DateTimeOffset nowUtc);

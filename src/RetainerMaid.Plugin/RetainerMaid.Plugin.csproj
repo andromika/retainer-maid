@@ -4,6 +4,7 @@
     <RootNamespace>RetainerMaid.Plugin</RootNamespace>
     <Version>0.1.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
+    <IconUrl>https://i.imgur.com/qLCLJs2.png</IconUrl>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
   </PropertyGroup>
 

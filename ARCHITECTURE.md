@@ -30,12 +30,12 @@ RetainerMaid.sln
 | Persistence (per-character SQLite snapshots & metadata) | `RetainerMaid.Core/Persistence` | **Implemented & Tested** |
 | Configuration (freshness thresholds) | `RetainerMaid.Core/Configuration` | **Implemented** (base settings; full UI settings in M7+) |
 | Logging (`ILogSink` / `DalamudLogSink`) | `RetainerMaid.Core/Logging` + `Plugin/Services` | **Implemented** |
-| UI (Read-only M1 Dashboard) | `RetainerMaid.Plugin/UI/DashboardWindow` | **Partially implemented** (M1 Dashboard ready; Planner/Diff/Sale Review in M5–M8) |
-| Metadata (full Lumina sheet enrichment) | `Plugin/Services/LuminaItemNameResolver` (partial M1 helper) | **Partially implemented** (name + stack size; full M2 `MetadataService` pending) |
-| Market Data (Universalis v2 client & cache) | — | **Not implemented** (M2) |
-| Ownership (unlocks, Armoire, Glamour Dresser, gearsets) | — | **Not implemented** (M2) |
-| Classification (pluggable rule engine) | — | **Not implemented** (M3) |
-| Disposition (action recommendations & traces) | — | **Not implemented** (M3) |
+| UI (Read-only M3 Rules & Intelligence Dashboard) | `RetainerMaid.Plugin/UI/DashboardWindow` | **Partially implemented** (M3 Dashboard + Off-Limits context menu + Rule Traces ready; Planner/Diff/Sale Review in M5–M8) |
+| Metadata (Lumina sheet enrichment) | `RetainerMaid.Core/Metadata` + `Plugin/Services/LuminaMetadataService` | **Implemented** (Compiles cleanly; awaiting in-game Lumina load check) |
+| Market Data (Universalis v2 client & SQLite cache) | `RetainerMaid.Core/MarketData` + `Persistence` | **Implemented & Tested** (HTTP unit tests + SQLite cache tests; live Universalis network test pending) |
+| Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |
+| Classification (ordered non-exclusive rules P0–P10 + custom rules) | `RetainerMaid.Core/Classification` + `Configuration/RuleSettings` | **Implemented & Tested** |
+| Disposition (explainable recommendations + overrides) | `RetainerMaid.Core/Disposition` + `Persistence/item_overrides` | **Implemented & Tested** |
 | Planning (layout optimizer, MoveGraph, staging) | — | **Not implemented** (M4) |
 | Validation (safety & feasibility checks) | — | **Not implemented** (M4/M6) |
 | Execution (simulation backend, state machine, NPC selling) | — | **Not implemented** (M6–M8) |

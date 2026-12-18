@@ -15,6 +15,7 @@ public sealed class CharacterInventoryState
     public required ulong CharacterContentId { get; init; }
     public required string CharacterName { get; init; }
     public required string HomeWorld { get; init; }
+    public string DataCenter { get; init; } = string.Empty;
     public required DateTimeOffset EvaluatedAtUtc { get; init; }
     public IReadOnlyList<ContainerStateEntry> Containers { get; init; } = [];
 
@@ -26,7 +27,7 @@ public sealed class CharacterInventoryState
 public interface IInventorySnapshotService
 {
     CharacterInventoryState ScanAndPersist(DateTimeOffset nowUtc);
-    CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, DateTimeOffset nowUtc);
+    CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, string dataCenter, DateTimeOffset nowUtc);
 }
 
 public sealed class InventorySnapshotService : IInventorySnapshotService
@@ -65,6 +66,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
         var charId = _discovery.CurrentCharacterContentId;
         var charName = _discovery.CurrentCharacterName;
         var homeWorld = _discovery.CurrentHomeWorld;
+        var dataCenter = _discovery.CurrentDataCenter;
 
         var cachedById = _repository
             .LoadCharacterSnapshots(charId)
@@ -169,12 +171,13 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             CharacterContentId = charId,
             CharacterName = charName,
             HomeWorld = homeWorld,
+            DataCenter = dataCenter,
             EvaluatedAtUtc = nowUtc,
             Containers = entries,
         };
     }
 
-    public CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, DateTimeOffset nowUtc)
+    public CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, string dataCenter, DateTimeOffset nowUtc)
     {
         if (characterContentId == 0)
         {
@@ -183,6 +186,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
                 CharacterContentId = 0,
                 CharacterName = string.Empty,
                 HomeWorld = string.Empty,
+                DataCenter = string.Empty,
                 EvaluatedAtUtc = nowUtc,
                 Containers = [],
             };
@@ -202,6 +206,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             CharacterContentId = characterContentId,
             CharacterName = characterName,
             HomeWorld = homeWorld,
+            DataCenter = dataCenter,
             EvaluatedAtUtc = nowUtc,
             Containers = entries,
         };

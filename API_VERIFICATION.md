@@ -48,11 +48,19 @@ Status Legend:
 | `RetainerManager` | `bool IsReady`, `byte MaxRetainerEntitlement`, `ulong LastSelectedRetainerId`, `byte GetRetainerCount()`, `Retainer* GetRetainerBySortedIndex(uint sortedIndex)`, `Retainer* GetActiveRetainer()` | Verified (SDK + Compile) |
 | `RetainerManager.Retainer` | `ulong RetainerId`, `bool Available`, `byte ClassJob`, `byte Level`, `byte ItemCount`, `uint Gil`, `byte MarketItemCount`, `string NameString` | Verified (SDK + Compile) |
 | `InventoryManager.MoveItemSlot` | `int MoveItemSlot(InventoryType srcContainer, ushort srcSlot, InventoryType dstContainer, ushort dstSlot, bool a6)` | Awaiting In-Game Verification (M7) |
-| `Cabinet`, `MirageManager`, `RaptureGearsetModule` | Types exist in `FFXIVClientStructs.FFXIV.Client.Game.UI` / `Game` / `UI.Misc` | Verified (SDK Only — M2/M4) |
+| `RaptureGearsetModule` | `Instance()`, `Entries` (`Span<GearsetEntry>`), `IsValidGearset(int)`, `GearsetEntry.NameString`, `GearsetEntry.Items` (`GearsetItem.ItemId`) | Verified (SDK + Compile) |
+| `Cabinet` | `UIState.Instance()->Cabinet`, `IsCabinetLoaded()`, `IsItemInCabinet(uint cabinetId)` | Verified (SDK + Compile) |
+| `MirageManager` | `Instance()`, `PrismBoxLoaded`, `PrismBoxItemIds` (`Span<uint>`) | Verified (SDK + Compile) |
+| `UIState` & `PlayerState` | `IsCompanionUnlocked`, `IsTripleTriadCardUnlocked`, `IsUnlockLinkUnlocked`, `IsMountUnlocked`, `IsOrchestrionRollUnlocked`, `IsOrnamentUnlocked`, `IsSecretRecipeBookUnlocked`, `IsFolkloreBookUnlocked`, `IsFramersKitUnlocked`, `IsGlassesStyleUnlocked` | Verified (SDK + Compile) |
+| `ItemAction.Action.RowId` mapping | Numeric action type IDs (`853`, `1322`, `25183`, `3357`, `2633`, `1013`, `20086`, `2136`, `4107`, `29459`, `37312`) | Awaiting In-Game Verification |
 
 ## 4. Lumina Sheets (`Lumina.Excel.dll` 7.5.1.0)
 
 | Sheet | Verified Properties Used | Status |
 |---|---|---|
-| `Lumina.Excel.Sheets.Item` | `RowId`, `Name`, `StackSize`, `PriceLow`, `PriceMid`, `Rarity`, `IsUnique`, `IsUntradable`, `IsIndisposable`, `CanBeHq`, `IsCollectable` | Verified (SDK + Compile) |
-| `Lumina.Excel.Sheets.World` | `RowId`, `Name` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.Item` | `RowId`, `Name`, `Icon`, `StackSize`, `PriceLow`, `PriceMid`, `Rarity`, `IsUnique`, `IsUntradable`, `IsIndisposable`, `CanBeHq`, `IsCollectable`, `AlwaysCollectable`, `LevelEquip`, `LevelItem`, `ItemUICategory`, `ItemSearchCategory`, `ClassJobCategory`, `ItemAction` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.ItemUICategory` / `ItemSearchCategory` / `ClassJobCategory` | `RowId`, `Name` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.Cabinet` | `RowId`, `Item` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.Recipe` | `ItemResult`, `Ingredient` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.ItemAction` | `Action`, `Data` | Verified (SDK + Compile) |
+| `Lumina.Excel.Sheets.World` & `WorldDCGroupType` | `RowId`, `Name`, `DataCenter` | Verified (SDK + Compile) |

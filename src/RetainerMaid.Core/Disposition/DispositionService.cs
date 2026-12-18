@@ -1,0 +1,355 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
+
+namespace RetainerMaid.Core.Disposition;
+
+public interface IDispositionService
+{
+    DispositionDecision Resolve(ItemEvaluationContext context, ClassificationResult classification);
+
+    IReadOnlyDictionary<string, DispositionDecision> EvaluateInventory(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
+        OwnershipAnalysisResult? ownership,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        RuleSettings settings);
+}
+
+public sealed class DispositionService : IDispositionService
+{
+    private readonly IClassificationService _classificationService;
+
+    public DispositionService(IClassificationService classificationService)
+    {
+        _classificationService = classificationService ?? throw new ArgumentNullException(nameof(classificationService));
+    }
+
+    public IReadOnlyDictionary<string, DispositionDecision> EvaluateInventory(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
+        OwnershipAnalysisResult? ownership,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        RuleSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(metadataService);
+        ArgumentNullException.ThrowIfNull(prices);
+        ArgumentNullException.ThrowIfNull(overrides);
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var allStacks = state.Containers
+            .SelectMany(c => c.Snapshot.Items.Select(item => (Entry: c, Item: item)))
+            .ToList();
+
+        var distinctIds = allStacks.Select(x => x.Item.ItemId).Distinct().ToList();
+        var metadataById = metadataService.GetItemMetadataBatch(distinctIds);
+
+        var stackCountByIdentity = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (_, item) in allStacks)
+        {
+            var key = string.IsNullOrEmpty(item.IdentityKey) ? $"item:{item.ItemId}:{(item.IsHq ? 1 : 0)}" : item.IdentityKey;
+            stackCountByIdentity[key] = stackCountByIdentity.GetValueOrDefault(key) + 1;
+        }
+
+        var decisions = new Dictionary<string, DispositionDecision>(allStacks.Count, StringComparer.Ordinal);
+        foreach (var (entry, item) in allStacks)
+        {
+            metadataById.TryGetValue(item.ItemId, out var meta);
+            prices.TryGetValue(item.ItemId, out var priceEval);
+
+            var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
+            OwnershipAssessment? own = null;
+            ownership?.AssessmentsBySlotKey.TryGetValue(slotKey, out own);
+            overrides.TryGetValue(item.ItemId, out var userOverride);
+
+            var idKey = string.IsNullOrEmpty(item.IdentityKey) ? $"item:{item.ItemId}:{(item.IsHq ? 1 : 0)}" : item.IdentityKey;
+            var context = new ItemEvaluationContext
+            {
+                ItemStack = item,
+                Container = entry.Snapshot,
+                Freshness = entry.Freshness,
+                Metadata = meta,
+                MarketPrice = priceEval,
+                Ownership = own,
+                UserOverride = userOverride,
+                Settings = settings,
+                SameIdentityStackCount = stackCountByIdentity.GetValueOrDefault(idKey, 1),
+            };
+
+            var classification = _classificationService.Classify(context);
+            decisions[slotKey] = Resolve(context, classification);
+        }
+
+        return decisions;
+    }
+
+    public DispositionDecision Resolve(ItemEvaluationContext context, ClassificationResult classification)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(classification);
+
+        var rules = classification.Evaluations.Select(e => e.RuleId).Distinct(StringComparer.Ordinal).ToList();
+        var topConfidence = classification.Evaluations.Count > 0
+            ? classification.Evaluations.Max(e => e.Confidence)
+            : 0.5f;
+
+        // 1. Hard P0 Safety: Protected or Off-Limits items cannot enter automated selling or unapproved moves.
+        if (classification.HasTag(ClassificationTags.OffLimits) || classification.HasTag(ClassificationTags.Protected))
+        {
+            var protEval = classification.Evaluations.FirstOrDefault(e => e.RuleId == RuleSettings.ProtectedRuleId);
+            return new DispositionDecision
+            {
+                ItemId = classification.ItemId,
+                IdentityKey = classification.IdentityKey,
+                Action = ItemDisposition.OffLimits,
+                Reason = protEval?.Explanation ?? "Protected by P0 safety rules.",
+                Confidence = 1.0f,
+                SupportingRules = rules,
+                SafetyRestrictions =
+                [
+                    "Protected from automatic movement and NPC selling.",
+                ],
+                SuggestedDestination = context.UserOverride?.PinnedContainerId ?? context.Container.DisplayName,
+                Classification = classification,
+            };
+        }
+
+        // 2. User Forced Disposition (only when not P0 protected; still blocks unsafe NPC sale of Unknown/Indisposable items)
+        if (context.UserOverride?.ForcedDisposition is { } forced)
+        {
+            if (forced == ItemDisposition.PrepareForNpcSale
+                && (classification.HasTag(ClassificationTags.Unknown) || context.Metadata is null || context.Metadata.IsIndisposable))
+            {
+                return new DispositionDecision
+                {
+                    ItemId = classification.ItemId,
+                    IdentityKey = classification.IdentityKey,
+                    Action = ItemDisposition.ReviewManually,
+                    Reason = "Forced NPC sale blocked because item metadata/market status is uncertain or indisposable.",
+                    Confidence = 1.0f,
+                    SupportingRules = rules,
+                    SafetyRestrictions = ["Uncertain items cannot be queued for NPC sale."],
+                    SuggestedDestination = context.UserOverride.PinnedContainerId,
+                    Classification = classification,
+                };
+            }
+
+            return new DispositionDecision
+            {
+                ItemId = classification.ItemId,
+                IdentityKey = classification.IdentityKey,
+                Action = forced,
+                Reason = string.IsNullOrWhiteSpace(context.UserOverride.Note)
+                    ? $"User forced disposition: {forced}."
+                    : $"User override ({context.UserOverride.Note}): {forced}.",
+                Confidence = 1.0f,
+                SupportingRules = [.. rules, "user.forced_disposition"],
+                SafetyRestrictions = forced == ItemDisposition.PrepareForNpcSale
+                    ? ["Requires explicit review and double confirmation (SELL)."]
+                    : [],
+                SuggestedDestination = context.UserOverride.PinnedContainerId,
+                Classification = classification,
+            };
+        }
+
+        // 3. P1 Immediately Useful -> Keep Accessible
+        if (classification.HasTag(ClassificationTags.ImmediatelyUseful))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.KeepAccessible,
+                FindExplanation(classification, "p1.immediately_useful", "Immediately useful consumable/item."),
+                topConfidence,
+                rules,
+                [],
+                "Player Inventory / Saddlebag");
+        }
+
+        // 4. P2 Active Goals -> Keep Accessible
+        if (classification.HasTag(ClassificationTags.ActiveGoal))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.KeepAccessible,
+                FindExplanation(classification, "p2.active_goals", "Active progression/crafting goal item."),
+                topConfidence,
+                rules,
+                [],
+                "Player Inventory / Free Retainer");
+        }
+
+        // 5. P3 Ownership / Redundancy
+        if (classification.HasTag(ClassificationTags.TradableDuplicate))
+        {
+            if (classification.HasTag(ClassificationTags.MarketableNow))
+            {
+                return BuildDecision(
+                    classification,
+                    ItemDisposition.PrepareForMarketBoard,
+                    FindExplanation(classification, "p3.ownership_redundancy", "Tradable duplicate with active market demand."),
+                    topConfidence,
+                    rules,
+                    ["Do not auto-list on Market Board."],
+                    "Free Retainer (Market Staging)");
+            }
+
+            return BuildDecision(
+                classification,
+                ItemDisposition.ReviewOwnership,
+                FindExplanation(classification, "p3.ownership_redundancy", "Tradable duplicate already owned; review before selling/discarding."),
+                topConfidence,
+                rules,
+                ["Verify character ownership before disposal."],
+                null);
+        }
+
+        if (classification.HasTag(ClassificationTags.Redundant))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.ReviewOwnership,
+                FindExplanation(classification, "p3.ownership_redundancy", "Potentially redundant item; review reclaimability."),
+                topConfidence,
+                rules,
+                ["Never assume every duplicate is disposable."],
+                null);
+        }
+
+        // 6. P4 Storage Optimization (Consolidation or Advisory)
+        if (classification.HasTag(ClassificationTags.SplitStack))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.Consolidate,
+                FindExplanation(classification, "p4.storage_optimization", "Partial stack can be consolidated with matching stack."),
+                topConfidence,
+                rules,
+                [],
+                null);
+        }
+
+        if (classification.HasTag(ClassificationTags.ArmoireEligible) || classification.HasTag(ClassificationTags.GlamourDresserDuplicate))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                FindExplanation(classification, "p4.storage_optimization", "Advisory glamour/Armoire storage opportunity."),
+                topConfidence,
+                rules,
+                ["Armoire and Glamour Dresser manipulation is advisory only."],
+                classification.HasTag(ClassificationTags.ArmoireEligible) ? "Armoire" : "Glamour Dresser");
+        }
+
+        // 7. P5 Marketable Now
+        if (classification.HasTag(ClassificationTags.MarketableNow))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.PrepareForMarketBoard,
+                FindExplanation(classification, "p5.marketable_now", "Tradable item meets market price and velocity thresholds."),
+                topConfidence,
+                rules,
+                ["Market prices are advisory; manual listing required."],
+                "Free Retainer (Market Staging)");
+        }
+
+        // 8. P6 Commodities
+        if (classification.HasTag(ClassificationTags.Commodity))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                FindExplanation(classification, "p6.commodities", "Commodity item eligible for Doman Enclave or vendor turn-in."),
+                topConfidence,
+                rules,
+                ["Advisory turn-in recommendation."],
+                "Doman Enclave / Vendor");
+        }
+
+        // 9. P7 NPC Trash Candidate (strictly blocked if Unknown or NeedsReview)
+        if (classification.HasTag(ClassificationTags.NpcTrashCandidate)
+            && !classification.HasTag(ClassificationTags.Unknown)
+            && !classification.HasTag(ClassificationTags.NeedsReview))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.PrepareForNpcSale,
+                FindExplanation(classification, "p7.npc_trash", "Verified low-value item eligible for NPC sale review."),
+                topConfidence,
+                rules,
+                ["Requires explicit review and double confirmation (SELL)."],
+                "NPC Vendor");
+        }
+
+        // 10. P8 Short-Term Useful
+        if (classification.HasTag(ClassificationTags.ShortTermUseful))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.MoveToFreeRetainer,
+                FindExplanation(classification, "p8.short_term", "Short-term useful material/item."),
+                topConfidence,
+                rules,
+                [],
+                "Free Retainer");
+        }
+
+        // 11. P9 Long-Term Storage
+        if (classification.HasTag(ClassificationTags.LongTermStorage))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.MoveToPaidRetainer,
+                FindExplanation(classification, "p9.long_term", "Long-term retainable item."),
+                topConfidence,
+                rules,
+                [],
+                "Paid Retainer (or Free Fallback)");
+        }
+
+        // 12. P10 Unknown / Fallback
+        return BuildDecision(
+            classification,
+            ItemDisposition.Unknown,
+            FindExplanation(classification, RuleSettings.UnknownRuleId, "Insufficient information to recommend movement or sale."),
+            topConfidence,
+            rules,
+            ["Preserve pending clarification; never auto-sell or discard."],
+            null);
+    }
+
+    private static DispositionDecision BuildDecision(
+        ClassificationResult classification,
+        ItemDisposition action,
+        string reason,
+        float confidence,
+        IReadOnlyList<string> supportingRules,
+        IReadOnlyList<string> safetyRestrictions,
+        string? suggestedDestination)
+    {
+        return new DispositionDecision
+        {
+            ItemId = classification.ItemId,
+            IdentityKey = classification.IdentityKey,
+            Action = action,
+            Reason = reason,
+            Confidence = confidence,
+            SupportingRules = supportingRules,
+            SafetyRestrictions = safetyRestrictions,
+            SuggestedDestination = suggestedDestination,
+            Classification = classification,
+        };
+    }
+
+    private static string FindExplanation(ClassificationResult classification, string ruleId, string fallback)
+    {
+        var eval = classification.Evaluations.FirstOrDefault(e => string.Equals(e.RuleId, ruleId, StringComparison.Ordinal));
+        return eval?.Explanation ?? fallback;
+    }
+}

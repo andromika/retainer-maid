@@ -2,8 +2,11 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
-using RetainerMaid.Plugin.Services;
+using RetainerMaid.Core.MarketData;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 
 namespace RetainerMaid.Plugin.UI;
 
@@ -14,37 +17,83 @@ public sealed class DashboardWindow : Window
     private static readonly Vector4 ColorStale = new(0.95f, 0.75f, 0.25f, 1.0f);
     private static readonly Vector4 ColorUnknown = new(0.70f, 0.70f, 0.70f, 1.0f);
     private static readonly Vector4 ColorWarning = new(0.95f, 0.55f, 0.25f, 1.0f);
+    private static readonly Vector4 ColorProtected = new(0.65f, 0.80f, 1.00f, 1.0f);
+    private static readonly Vector4 ColorDuplicate = new(1.00f, 0.80f, 0.35f, 1.0f);
+    private static readonly Vector4 ColorNpcSale = new(1.00f, 0.45f, 0.45f, 1.0f);
 
-    private readonly LuminaItemNameResolver _itemResolver;
+    private readonly IMetadataService _metadataService;
     private readonly Action _onScanRequested;
     private readonly Action _onReloadFromDbRequested;
+    private readonly Action _onFetchPricesRequested;
+    private readonly Action<uint, bool> _onToggleOffLimits;
+    private readonly Action<uint> _onClearOverride;
 
     private CharacterInventoryState? _state;
+    private OwnershipAnalysisResult? _ownership;
+    private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
+    private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
+    private IReadOnlyDictionary<uint, UserItemOverride> _overrides = new Dictionary<uint, UserItemOverride>();
+    private bool _isFetchingPrices;
+    private string _priceFetchStatus = "Not fetched";
+
     private string? _selectedContainerId;
     private string _searchQuery = string.Empty;
 
     public DashboardWindow(
-        LuminaItemNameResolver itemResolver,
+        IMetadataService metadataService,
         Action onScanRequested,
-        Action onReloadFromDbRequested)
-        : base("Retainer Maid — Inventory Dashboard (Read-Only M1)###RetainerMaidDashboard")
+        Action onReloadFromDbRequested,
+        Action onFetchPricesRequested,
+        Action<uint, bool> onToggleOffLimits,
+        Action<uint> onClearOverride)
+        : base("Retainer Maid — Inventory & Rules Dashboard (Read-Only M3)###RetainerMaidDashboard")
     {
-        _itemResolver = itemResolver ?? throw new ArgumentNullException(nameof(itemResolver));
+        _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onScanRequested = onScanRequested ?? throw new ArgumentNullException(nameof(onScanRequested));
         _onReloadFromDbRequested = onReloadFromDbRequested ?? throw new ArgumentNullException(nameof(onReloadFromDbRequested));
+        _onFetchPricesRequested = onFetchPricesRequested ?? throw new ArgumentNullException(nameof(onFetchPricesRequested));
+        _onToggleOffLimits = onToggleOffLimits ?? throw new ArgumentNullException(nameof(onToggleOffLimits));
+        _onClearOverride = onClearOverride ?? throw new ArgumentNullException(nameof(onClearOverride));
 
-        Size = new Vector2(960, 640);
+        Size = new Vector2(1280, 760);
         SizeCondition = ImGuiCond.FirstUseEver;
     }
 
-    public void UpdateState(CharacterInventoryState state)
+    public void UpdateIntelligence(
+        CharacterInventoryState state,
+        OwnershipAnalysisResult? ownership,
+        IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides)
     {
         _state = state;
+        _ownership = ownership;
+        _prices = prices;
+        _dispositions = dispositions;
+        _overrides = overrides;
+    }
+
+    public void UpdatePrices(
+        IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        bool isFetching,
+        string status)
+    {
+        _prices = prices;
+        _dispositions = dispositions;
+        _isFetchingPrices = isFetching;
+        _priceFetchStatus = status;
+    }
+
+    public void SetFetchingStatus(bool isFetching, string status)
+    {
+        _isFetchingPrices = isFetching;
+        _priceFetchStatus = status;
     }
 
     public override void Draw()
     {
-        ImGui.TextColored(ColorCached, "Read-Only Mode (M1): Scanning and SQLite snapshot inspection only. Automated movement and NPC selling are disabled.");
+        ImGui.TextColored(ColorCached, "Read-Only Rules Mode (M3): Classification, Dispositions, and Overrides active (right-click any item row to mark Off-Limits). No automation enabled.");
         ImGui.Separator();
 
         if (_state is null || _state.CharacterContentId == 0)
@@ -68,9 +117,8 @@ public sealed class DashboardWindow : Window
 
     private void DrawHeaderBar(CharacterInventoryState state)
     {
-        ImGui.TextUnformatted($"Character: {state.CharacterName} @ {state.HomeWorld} (ContentId: {state.CharacterContentId})");
-        ImGui.SameLine();
-        ImGui.TextUnformatted($"| Evaluated (UTC): {state.EvaluatedAtUtc:yyyy-MM-dd HH:mm:ss}");
+        var dcLabel = string.IsNullOrWhiteSpace(state.DataCenter) ? "Unknown DC" : state.DataCenter;
+        ImGui.TextUnformatted($"Character: {state.CharacterName} @ {state.HomeWorld} ({dcLabel}) | ContentId: {state.CharacterContentId} | Evaluated (UTC): {state.EvaluatedAtUtc:yyyy-MM-dd HH:mm:ss}");
 
         if (ImGui.Button("Scan Accessible Containers"))
         {
@@ -81,6 +129,17 @@ public sealed class DashboardWindow : Window
         {
             _onReloadFromDbRequested();
         }
+        ImGui.SameLine();
+        using (ImRaii.Disabled(_isFetchingPrices))
+        {
+            if (ImGui.Button(_isFetchingPrices ? "Fetching Prices..." : "Fetch Market Prices"))
+            {
+                _onFetchPricesRequested();
+            }
+        }
+        ImGui.SameLine();
+        ImGui.TextColored(ColorUnknown, $"Market: {_priceFetchStatus}");
+
         if (_selectedContainerId is not null)
         {
             ImGui.SameLine();
@@ -91,7 +150,7 @@ public sealed class DashboardWindow : Window
         }
     }
 
-    private static void DrawSummaryMetrics(CharacterInventoryState state)
+    private void DrawSummaryMetrics(CharacterInventoryState state)
     {
         var fresh = state.Containers.Count(c => c.Freshness == SnapshotFreshness.Fresh);
         var cached = state.Containers.Count(c => c.Freshness == SnapshotFreshness.Cached);
@@ -106,6 +165,43 @@ public sealed class DashboardWindow : Window
         ImGui.TextColored(ColorStale, $"Stale: {stale}");
         ImGui.SameLine();
         ImGui.TextColored(ColorUnknown, $"Unknown/Pending: {unknown}");
+
+        if (_ownership is not null)
+        {
+            ImGui.SameLine();
+            ImGui.TextUnformatted("   |   Probes:");
+            ImGui.SameLine();
+            ImGui.TextColored(_ownership.GearsetsLoaded ? ColorFresh : ColorStale, $"Gearsets={(_ownership.GearsetsLoaded ? "Live" : "Unavail")}");
+            ImGui.SameLine();
+            ImGui.TextColored(_ownership.ArmoireLoaded ? ColorFresh : ColorUnknown, $"Armoire={(_ownership.ArmoireLoaded ? "Live" : "Unloaded")}");
+            ImGui.SameLine();
+            var dresserLabel = _ownership.GlamourDresserLive
+                ? "Live"
+                : (_ownership.GlamourDresserCachedAtUtc.HasValue ? "Cached" : "Unscanned");
+            var dresserColor = _ownership.GlamourDresserLive
+                ? ColorFresh
+                : (_ownership.GlamourDresserCachedAtUtc.HasValue ? ColorCached : ColorUnknown);
+            ImGui.TextColored(dresserColor, $"Dresser={dresserLabel}");
+        }
+
+        if (_dispositions.Count > 0)
+        {
+            var offLimits = _dispositions.Values.Count(d => d.Action == ItemDisposition.OffLimits);
+            var market = _dispositions.Values.Count(d => d.Action == ItemDisposition.PrepareForMarketBoard);
+            var npcSale = _dispositions.Values.Count(d => d.Action == ItemDisposition.PrepareForNpcSale);
+            var consolidate = _dispositions.Values.Count(d => d.Action == ItemDisposition.Consolidate);
+            var unknownDisp = _dispositions.Values.Count(d => d.Action is ItemDisposition.Unknown or ItemDisposition.ReviewOwnership or ItemDisposition.ReviewManually);
+
+            ImGui.TextColored(ColorProtected, $"Protected/Off-Limits: {offLimits}");
+            ImGui.SameLine();
+            ImGui.TextColored(ColorFresh, $"Market Board: {market}");
+            ImGui.SameLine();
+            ImGui.TextColored(ColorNpcSale, $"NPC Sale Review: {npcSale}");
+            ImGui.SameLine();
+            ImGui.TextColored(ColorCached, $"Consolidate: {consolidate}");
+            ImGui.SameLine();
+            ImGui.TextColored(ColorStale, $"Review/Unknown: {unknownDisp}");
+        }
     }
 
     private void DrawContainerTable(CharacterInventoryState state)
@@ -113,7 +209,7 @@ public sealed class DashboardWindow : Window
         ImGui.TextUnformatted("Containers (click a row to filter items):");
 
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY;
-        using var table = ImRaii.Table("##ContainersTable", 6, flags, new Vector2(0, 190));
+        using var table = ImRaii.Table("##ContainersTable", 6, flags, new Vector2(0, 170));
         if (!table)
         {
             return;
@@ -121,7 +217,7 @@ public sealed class DashboardWindow : Window
 
         ImGui.TableSetupColumn("Container", ImGuiTableColumnFlags.WidthStretch);
         ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 130);
-        ImGui.TableSetupColumn("Access", ImGuiTableColumnFlags.WidthFixed, 110);
+        ImGui.TableSetupColumn("Access", ImGuiTableColumnFlags.WidthFixed, 115);
         ImGui.TableSetupColumn("Slots", ImGuiTableColumnFlags.WidthFixed, 90);
         ImGui.TableSetupColumn("Freshness", ImGuiTableColumnFlags.WidthFixed, 85);
         ImGui.TableSetupColumn("Captured (UTC)", ImGuiTableColumnFlags.WidthFixed, 155);
@@ -166,8 +262,8 @@ public sealed class DashboardWindow : Window
 
     private void DrawItemsSection(CharacterInventoryState state)
     {
-        ImGui.SetNextItemWidth(280);
-        ImGui.InputText("Filter items (name or ID)", ref _searchQuery, 128);
+        ImGui.SetNextItemWidth(340);
+        ImGui.InputText("Filter items (name, category, disposition, ownership, or ID)", ref _searchQuery, 128);
 
         var containers = state.Containers
             .Where(c => _selectedContainerId is null || string.Equals(c.Snapshot.ContainerId, _selectedContainerId, StringComparison.Ordinal))
@@ -177,19 +273,22 @@ public sealed class DashboardWindow : Window
         var query = _searchQuery.Trim();
 
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY;
-        using var table = ImRaii.Table("##ItemsTable", 7, flags, new Vector2(0, -1));
+        using var table = ImRaii.Table("##ItemsTable", 10, flags, new Vector2(0, -1));
         if (!table)
         {
             return;
         }
 
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("ID", ImGuiTableColumnFlags.WidthFixed, 65);
-        ImGui.TableSetupColumn("Qty", ImGuiTableColumnFlags.WidthFixed, 55);
-        ImGui.TableSetupColumn("HQ", ImGuiTableColumnFlags.WidthFixed, 35);
-        ImGui.TableSetupColumn("Container", ImGuiTableColumnFlags.WidthFixed, 165);
-        ImGui.TableSetupColumn("Slot", ImGuiTableColumnFlags.WidthFixed, 145);
-        ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 95);
+        ImGui.TableSetupColumn("Category", ImGuiTableColumnFlags.WidthFixed, 110);
+        ImGui.TableSetupColumn("Qty", ImGuiTableColumnFlags.WidthFixed, 42);
+        ImGui.TableSetupColumn("HQ", ImGuiTableColumnFlags.WidthFixed, 30);
+        ImGui.TableSetupColumn("Container", ImGuiTableColumnFlags.WidthFixed, 135);
+        ImGui.TableSetupColumn("Vendor", ImGuiTableColumnFlags.WidthFixed, 64);
+        ImGui.TableSetupColumn("Market (Scope / State)", ImGuiTableColumnFlags.WidthFixed, 165);
+        ImGui.TableSetupColumn("Vel/d", ImGuiTableColumnFlags.WidthFixed, 50);
+        ImGui.TableSetupColumn("Ownership", ImGuiTableColumnFlags.WidthFixed, 145);
+        ImGui.TableSetupColumn("Disposition", ImGuiTableColumnFlags.WidthFixed, 155);
         ImGui.TableHeadersRow();
 
         foreach (var containerEntry in containers)
@@ -197,37 +296,59 @@ public sealed class DashboardWindow : Window
             var snap = containerEntry.Snapshot;
             foreach (var item in snap.Items)
             {
-                var info = _itemResolver.Resolve(item.ItemId);
+                var meta = _metadataService.GetItemMetadata(item.ItemId);
+                var name = meta?.Name ?? $"Item #{item.ItemId}";
+                var category = meta?.UiCategoryName ?? "Unknown";
+
+                var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
+                OwnershipAssessment? ownership = null;
+                _ownership?.AssessmentsBySlotKey.TryGetValue(slotKey, out ownership);
+                _dispositions.TryGetValue(slotKey, out var disposition);
+                _overrides.TryGetValue(item.ItemId, out var userOverride);
+
                 if (query.Length > 0
-                    && !info.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    && !name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    && !category.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    && !(ownership?.Summary.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
+                    && !(disposition?.Action.ToString().Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
                     && !item.ItemId.ToString().Contains(query, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
+                _prices.TryGetValue(item.ItemId, out var priceEval);
+
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(info.Name);
+                ImGui.TextUnformatted(name);
                 if (ImGui.IsItemHovered())
                 {
-                    using var tip = ImRaii.Tooltip();
-                    if (tip.Alive)
+                    DrawItemTooltip(item, meta, priceEval, ownership, disposition);
+                }
+
+                if (ImGui.BeginPopupContextItem($"ctx_{slotKey}"))
+                {
+                    try
                     {
-                        ImGui.TextUnformatted($"IdentityKey: {item.IdentityKey}");
-                        ImGui.TextUnformatted($"Captured UTC: {item.CapturedAtUtc:yyyy-MM-dd HH:mm:ss}");
-                        if (item.GlamourId != 0)
+                        var isOffLimits = userOverride?.IsOffLimits == true;
+                        if (ImGui.MenuItem(isOffLimits ? "Remove Off-Limits" : "Mark Off-Limits"))
                         {
-                            ImGui.TextUnformatted($"Glamour Item ID: {item.GlamourId}");
+                            _onToggleOffLimits(item.ItemId, !isOffLimits);
                         }
-                        if (item.MateriaIds.Any(m => m != 0))
+
+                        if (userOverride is not null && ImGui.MenuItem("Clear User Override"))
                         {
-                            ImGui.TextUnformatted($"Materia slots melded: {item.MateriaIds.Count(m => m != 0)}");
+                            _onClearOverride(item.ItemId);
                         }
+                    }
+                    finally
+                    {
+                        ImGui.EndPopup();
                     }
                 }
 
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.ItemId.ToString());
+                ImGui.TextUnformatted(category);
 
                 ImGui.TableNextColumn();
                 ImGui.TextUnformatted(item.Quantity.ToString());
@@ -240,15 +361,168 @@ public sealed class DashboardWindow : Window
                 ImGui.TextColored(GetFreshnessColor(fresh), snap.DisplayName);
 
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted($"{item.SubContainerKey}:{item.SlotIndex}");
+                ImGui.TextUnformatted(meta is not null ? $"{meta.VendorSellPrice:N0}g" : "?");
 
                 ImGui.TableNextColumn();
-                var materiaCount = item.MateriaIds.Count(m => m != 0);
-                var stainCount = item.StainIds.Count(s => s != 0);
-                var stateNote = materiaCount > 0 || stainCount > 0 || item.GlamourId != 0
-                    ? $"M:{materiaCount} D:{stainCount}"
-                    : (item.Flags.HasFlag(ItemFlags.Collectable) ? "Collectable" : "-");
-                ImGui.TextUnformatted(stateNote);
+                DrawMarketCell(item, priceEval);
+
+                ImGui.TableNextColumn();
+                var vel = priceEval?.Record?.EffectiveVelocity;
+                ImGui.TextUnformatted(vel.HasValue ? $"{vel.Value:0.0}" : "-");
+
+                ImGui.TableNextColumn();
+                DrawOwnershipCell(ownership);
+
+                ImGui.TableNextColumn();
+                DrawDispositionCell(disposition);
+            }
+        }
+    }
+
+    private static void DrawMarketCell(ItemStack item, MarketPriceEvaluation? priceEval)
+    {
+        if (priceEval is null)
+        {
+            ImGui.TextColored(ColorUnknown, "Missing (Not Fetched)");
+            return;
+        }
+
+        if (priceEval.Reliability == MarketDataReliability.NonTradable)
+        {
+            ImGui.TextColored(ColorUnknown, "Untradable");
+            return;
+        }
+
+        if (priceEval.Reliability == MarketDataReliability.Missing || priceEval.Record is null)
+        {
+            ImGui.TextColored(ColorStale, "Missing");
+            return;
+        }
+
+        var unitPrice = priceEval.Record.GetPreferredUnitPrice(item.IsHq);
+        if (!unitPrice.HasValue)
+        {
+            ImGui.TextColored(ColorStale, "Missing");
+            return;
+        }
+
+        var scopeShort = priceEval.Scope == MarketScope.HomeWorld ? "World" : "DC";
+        var color = priceEval.Reliability switch
+        {
+            MarketDataReliability.Fresh => ColorFresh,
+            MarketDataReliability.Cached => ColorCached,
+            MarketDataReliability.Stale => ColorStale,
+            _ => ColorUnknown,
+        };
+
+        ImGui.TextColored(color, $"{unitPrice.Value:N0}g ({scopeShort}/{priceEval.Reliability})");
+    }
+
+    private static void DrawOwnershipCell(OwnershipAssessment? ownership)
+    {
+        if (ownership is null)
+        {
+            ImGui.TextColored(ColorUnknown, "Unverified");
+            return;
+        }
+
+        var color = ownership.Flags.HasFlag(OwnershipFlags.Protected)
+            ? ColorProtected
+            : (ownership.Flags.HasFlag(OwnershipFlags.Redundant)
+                ? ColorDuplicate
+                : (ownership.OverallStatus == OwnershipStatus.Unknown ? ColorUnknown : ColorFresh));
+
+        ImGui.TextColored(color, ownership.Summary);
+    }
+
+    private static void DrawDispositionCell(DispositionDecision? disposition)
+    {
+        if (disposition is null)
+        {
+            ImGui.TextColored(ColorUnknown, "Pending");
+            return;
+        }
+
+        var color = disposition.Action switch
+        {
+            ItemDisposition.OffLimits => ColorProtected,
+            ItemDisposition.Keep or ItemDisposition.KeepAccessible => ColorFresh,
+            ItemDisposition.PrepareForMarketBoard => ColorFresh,
+            ItemDisposition.PrepareForNpcSale => ColorNpcSale,
+            ItemDisposition.Consolidate or ItemDisposition.MoveToFreeRetainer or ItemDisposition.MoveToPaidRetainer or ItemDisposition.MoveToSaddlebag => ColorCached,
+            ItemDisposition.ReviewOwnership or ItemDisposition.ReviewManually or ItemDisposition.Unknown => ColorStale,
+            _ => ColorUnknown,
+        };
+
+        ImGui.TextColored(color, disposition.Action.ToString());
+    }
+
+    private static void DrawItemTooltip(
+        ItemStack item,
+        ItemMetadata? meta,
+        MarketPriceEvaluation? priceEval,
+        OwnershipAssessment? ownership,
+        DispositionDecision? disposition)
+    {
+        using var tip = ImRaii.Tooltip();
+        if (!tip.Alive)
+        {
+            return;
+        }
+
+        ImGui.TextUnformatted($"Item ID: {item.ItemId} | Slot: {item.SubContainerKey}:{item.SlotIndex}");
+        ImGui.TextUnformatted($"IdentityKey: {item.IdentityKey}");
+        ImGui.TextUnformatted($"Captured UTC: {item.CapturedAtUtc:yyyy-MM-dd HH:mm:ss}");
+
+        if (meta is not null)
+        {
+            ImGui.Separator();
+            ImGui.TextUnformatted($"iLvl: {meta.ItemLevel} | Equip Lv: {meta.EquipLevel} | Rarity: {meta.Rarity} | Stack: {meta.StackSize}");
+            ImGui.TextUnformatted($"Unique: {meta.IsUnique} | Untradable: {meta.IsUntradable} | CraftIng: {meta.IsCraftingIngredient} | ArmoireElig: {meta.IsArmoireEligible}");
+        }
+
+        if (priceEval is not null)
+        {
+            ImGui.Separator();
+            ImGui.TextUnformatted($"Market: {priceEval.Reliability} ({priceEval.Reason})");
+            if (priceEval.Record is { } r)
+            {
+                ImGui.TextUnformatted($"Min NQ: {(r.MinPriceNq.HasValue ? $"{r.MinPriceNq.Value:N0}g" : "Missing")} | Min HQ: {(r.MinPriceHq.HasValue ? $"{r.MinPriceHq.Value:N0}g" : "Missing")} | Avg: {(r.CurrentAveragePrice.HasValue ? $"{r.CurrentAveragePrice.Value:N0}g" : "Missing")}");
+                ImGui.TextUnformatted($"Velocity: {r.EffectiveVelocity:0.0}/day | Fetched UTC: {r.FetchedAtUtc:yyyy-MM-dd HH:mm:ss}");
+            }
+        }
+
+        if (ownership is not null && ownership.Evidences.Count > 0)
+        {
+            ImGui.Separator();
+            ImGui.TextUnformatted($"Ownership: {ownership.OverallStatus} (Max Confidence: {ownership.HighestConfidence})");
+            foreach (var ev in ownership.Evidences)
+            {
+                ImGui.TextUnformatted($"  [{ev.Source} | {ev.Confidence}] {ev.Detail}");
+            }
+        }
+
+        if (disposition is not null)
+        {
+            ImGui.Separator();
+            ImGui.TextUnformatted($"Disposition: {disposition.Action} (Conf: {disposition.Confidence:0.00})");
+            ImGui.TextUnformatted($"Reason: {disposition.Reason}");
+            if (!string.IsNullOrWhiteSpace(disposition.SuggestedDestination))
+            {
+                ImGui.TextUnformatted($"Suggested Destination: {disposition.SuggestedDestination}");
+            }
+            foreach (var restriction in disposition.SafetyRestrictions)
+            {
+                ImGui.TextColored(ColorWarning, $"  Safety: {restriction}");
+            }
+
+            if (disposition.Classification.Evaluations.Count > 0)
+            {
+                ImGui.TextUnformatted("Rule Trace:");
+                foreach (var rule in disposition.Classification.Evaluations)
+                {
+                    ImGui.TextUnformatted($"  [{rule.RuleId} | P{rule.Priority} | {rule.Confidence:0.00}] [{string.Join(", ", rule.Tags)}] {rule.Explanation}");
+                }
             }
         }
     }

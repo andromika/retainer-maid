@@ -1,6 +1,7 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
 using CoreItemFlags = RetainerMaid.Core.Inventory.ItemFlags;
 
 namespace RetainerMaid.Plugin.Services;
@@ -67,18 +68,18 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
     private readonly IClientState _clientState;
     private readonly IPlayerState _playerState;
     private readonly IInventoryIdentityService _identityService;
-    private readonly LuminaItemNameResolver _itemResolver;
+    private readonly IMetadataService _metadataService;
 
     public DalamudInventoryAdapter(
         IClientState clientState,
         IPlayerState playerState,
         IInventoryIdentityService identityService,
-        LuminaItemNameResolver itemResolver)
+        IMetadataService metadataService)
     {
         _clientState = clientState ?? throw new ArgumentNullException(nameof(clientState));
         _playerState = playerState ?? throw new ArgumentNullException(nameof(playerState));
         _identityService = identityService ?? throw new ArgumentNullException(nameof(identityService));
-        _itemResolver = itemResolver ?? throw new ArgumentNullException(nameof(itemResolver));
+        _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
     }
 
     public bool IsCharacterLoaded => _clientState.IsLoggedIn && _playerState.IsLoaded && _playerState.ContentId != 0;
@@ -90,6 +91,13 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
     public string CurrentHomeWorld =>
         _playerState.IsLoaded && _playerState.HomeWorld.IsValid
             ? _playerState.HomeWorld.Value.Name.ExtractText()
+            : string.Empty;
+
+    public string CurrentDataCenter =>
+        _playerState.IsLoaded
+        && _playerState.HomeWorld.IsValid
+        && _playerState.HomeWorld.Value.DataCenter.IsValid
+            ? _playerState.HomeWorld.Value.DataCenter.Value.Name.ExtractText()
             : string.Empty;
 
     public IReadOnlyList<ContainerDescriptor> DiscoverContainers()
@@ -236,7 +244,8 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
                     continue;
                 }
 
-                var itemInfo = _itemResolver.Resolve(slot->ItemId);
+                var itemMeta = _metadataService.GetItemMetadata(slot->ItemId);
+                var maxStackSize = itemMeta?.StackSize ?? 1;
                 var materiaIds = slot->Materia.ToArray();
                 var materiaGrades = slot->MateriaGrades.ToArray();
                 var stainIds = slot->Stains.ToArray();
@@ -260,7 +269,7 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
                     CapturedAtUtc = nowUtc,
                 };
 
-                var identityKey = _identityService.ComputeIdentityKey(stack, itemInfo.MaxStackSize);
+                var identityKey = _identityService.ComputeIdentityKey(stack, maxStackSize);
                 items.Add(new ItemStack
                 {
                     ContainerId = stack.ContainerId,
