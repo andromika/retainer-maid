@@ -30,7 +30,7 @@ RetainerMaid.sln
 | Persistence (per-character SQLite snapshots & metadata) | `RetainerMaid.Core/Persistence` | **Implemented & Tested** |
 | Configuration (freshness thresholds) | `RetainerMaid.Core/Configuration` | **Implemented** (base settings; full UI settings in M7+) |
 | Logging (`ILogSink` / `DalamudLogSink`) | `RetainerMaid.Core/Logging` + `Plugin/Services` | **Implemented** |
-| UI (Read-only M3 Rules & Intelligence Dashboard) | `RetainerMaid.Plugin/UI/DashboardWindow` | **Partially implemented** (M3 Dashboard + Off-Limits context menu + Rule Traces ready; Planner/Diff/Sale Review in M5–M8) |
+| UI (Dashboard + Interactive Reorganization Planner) | `Plugin/UI/DashboardWindow` & `ReorganizationPlannerWindow` | **Implemented (M5)** (Guided/Automated execution controls disabled pending M6–M8) |
 | Metadata (Lumina sheet enrichment) | `RetainerMaid.Core/Metadata` + `Plugin/Services/LuminaMetadataService` | **Implemented** (Compiles cleanly; awaiting in-game Lumina load check) |
 | Market Data (Universalis v2 client & SQLite cache) | `RetainerMaid.Core/MarketData` + `Persistence` | **Implemented & Tested** (HTTP unit tests + SQLite cache tests; live Universalis network test pending) |
 | Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |

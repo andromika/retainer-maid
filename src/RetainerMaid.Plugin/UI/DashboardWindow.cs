@@ -25,6 +25,7 @@ public sealed class DashboardWindow : Window
     private readonly Action _onScanRequested;
     private readonly Action _onReloadFromDbRequested;
     private readonly Action _onFetchPricesRequested;
+    private readonly Action _onOpenPlannerRequested;
     private readonly Action<uint, bool> _onToggleOffLimits;
     private readonly Action<uint> _onClearOverride;
 
@@ -44,14 +45,16 @@ public sealed class DashboardWindow : Window
         Action onScanRequested,
         Action onReloadFromDbRequested,
         Action onFetchPricesRequested,
+        Action onOpenPlannerRequested,
         Action<uint, bool> onToggleOffLimits,
         Action<uint> onClearOverride)
-        : base("Retainer Maid — Inventory & Rules Dashboard (Read-Only M3)###RetainerMaidDashboard")
+        : base("Retainer Maid — Inventory & Planner Dashboard (M5)###RetainerMaidDashboard")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onScanRequested = onScanRequested ?? throw new ArgumentNullException(nameof(onScanRequested));
         _onReloadFromDbRequested = onReloadFromDbRequested ?? throw new ArgumentNullException(nameof(onReloadFromDbRequested));
         _onFetchPricesRequested = onFetchPricesRequested ?? throw new ArgumentNullException(nameof(onFetchPricesRequested));
+        _onOpenPlannerRequested = onOpenPlannerRequested ?? throw new ArgumentNullException(nameof(onOpenPlannerRequested));
         _onToggleOffLimits = onToggleOffLimits ?? throw new ArgumentNullException(nameof(onToggleOffLimits));
         _onClearOverride = onClearOverride ?? throw new ArgumentNullException(nameof(onClearOverride));
 
@@ -93,7 +96,7 @@ public sealed class DashboardWindow : Window
 
     public override void Draw()
     {
-        ImGui.TextColored(ColorCached, "Read-Only Rules Mode (M3): Classification, Dispositions, and Overrides active (right-click any item row to mark Off-Limits). No automation enabled.");
+        ImGui.TextColored(ColorCached, "Read-Only Planning Mode (M5): Rules, Dispositions, and Interactive Reorganization Planner active (`/rmaid plan`). No automation enabled.");
         ImGui.Separator();
 
         if (_state is null || _state.CharacterContentId == 0)
@@ -136,6 +139,11 @@ public sealed class DashboardWindow : Window
             {
                 _onFetchPricesRequested();
             }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Open Reorganization Planner"))
+        {
+            _onOpenPlannerRequested();
         }
         ImGui.SameLine();
         ImGui.TextColored(ColorUnknown, $"Market: {_priceFetchStatus}");

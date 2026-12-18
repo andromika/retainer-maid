@@ -150,6 +150,54 @@ public sealed class LayoutOptimizationServiceTests
         Assert.Contains(layout.Warnings, w => w.Contains("No capacity available", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void PinnedContainerOverride_RedirectsItemAndUpdatesCapacities_AndClearingRestoresDefault()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [500] = new() { ItemId = 500, Name = "Rare Dye", StackSize = 999 },
+            [501] = new() { ItemId = 501, Name = "Locked Relic", StackSize = 1, IsUnique = true },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 500, 10),
+                MakeStack("player:inventory", "Inventory1", 1, 501, 1, identityKey: "inst:501:0"),
+            ]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+        ]);
+
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(500, "stack:500:0", ItemDisposition.MoveToFreeRetainer),
+            ["player:inventory|Inventory1|1"] = MakeDecision(501, "inst:501:0", ItemDisposition.OffLimits, isProtected: true),
+        };
+
+        var pinnedOverrides = new Dictionary<uint, UserItemOverride>
+        {
+            [500] = new() { ItemId = 500, PinnedContainerId = "retainer:2", UpdatedAtUtc = now },
+            [501] = new() { ItemId = 501, IsOffLimits = true, PinnedContainerId = "retainer:2", UpdatedAtUtc = now },
+        };
+
+        var pinnedLayout = _planner.GenerateLayout(state, metadata, dispositions, pinnedOverrides, new PlanningSettings(), now);
+        Assert.Equal("retainer:2", pinnedLayout.Placements.Single(p => p.OriginalStack.ItemId == 500).TargetContainerId);
+        // Protected item cannot be moved even if PinnedContainerId is set
+        Assert.Equal("player:inventory", pinnedLayout.Placements.Single(p => p.OriginalStack.ItemId == 501).TargetContainerId);
+        Assert.Equal(1, pinnedLayout.Containers.Single(c => c.ContainerId == "retainer:2").PlannedOccupiedSlots);
+
+        // Clearing pin restores default (retainer:1) while preserving OffLimits protection on 501
+        var resetOverrides = new Dictionary<uint, UserItemOverride>
+        {
+            [501] = new() { ItemId = 501, IsOffLimits = true, PinnedContainerId = null, UpdatedAtUtc = now },
+        };
+
+        var resetLayout = _planner.GenerateLayout(state, metadata, dispositions, resetOverrides, new PlanningSettings(), now);
+        Assert.Equal("retainer:1", resetLayout.Placements.Single(p => p.OriginalStack.ItemId == 500).TargetContainerId);
+        Assert.Equal("player:inventory", resetLayout.Placements.Single(p => p.OriginalStack.ItemId == 501).TargetContainerId);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, string idKey, ItemDisposition action, bool isProtected = false) => new()
     {
         ItemId = itemId,

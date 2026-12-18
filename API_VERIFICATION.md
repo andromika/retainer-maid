@@ -32,7 +32,7 @@ Status Legend:
 | `Dalamud.Interface.Windowing.WindowSystem` | `AddWindow(IWindow)`, `RemoveAllWindows()`, `Draw()` | Verified (SDK + Compile) |
 | `Dalamud.Interface.Windowing.Window` | `IsOpen`, `Size`, `SizeCondition`, `Flags`, `Toggle()`, `Draw()` | Verified (SDK + Compile) |
 | `Dalamud.Interface.Utility.Raii.ImRaii` | `Table(...)`, `Child(...)`, `PushColor(...)`, `Disabled(...)`, `Tooltip()` | Verified (SDK + Compile) |
-| `Dalamud.Bindings.ImGui.ImGui` | `TextUnformatted`, `TextColored`, `Button`, `SmallButton`, `InputText`, `Selectable`, `BeginTable`/`EndTable`, `TableSetupColumn`, `TableHeadersRow`, `TableNextRow`, `TableNextColumn`, `SameLine`, `Separator`, `IsItemHovered`, `SetTooltip` | Verified (SDK + Compile) |
+| `Dalamud.Bindings.ImGui.ImGui` | `TextUnformatted`, `TextColored`, `Button`, `SmallButton`, `InputText`, `Selectable`, `BeginTable`/`EndTable`, `TableSetupColumn`, `TableHeadersRow`, `TableNextRow`, `TableNextColumn`, `SameLine`, `Separator`, `IsItemHovered`, `SetTooltip`, `BeginPopupContextItem`/`EndPopup`, `MenuItem`, `CollapsingHeader`, `ProgressBar`, `BeginDragDropSource`/`EndDragDropSource`, `SetDragDropPayload`, `BeginDragDropTarget`/`EndDragDropTarget`, `AcceptDragDropPayload` | Verified (SDK + Compile) |
 
 ## 3. FFXIVClientStructs (`FFXIVClientStructs.dll` 7.58.1.9564)
 

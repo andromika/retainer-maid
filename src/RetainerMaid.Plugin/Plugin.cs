@@ -14,6 +14,8 @@ using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
+using RetainerMaid.Core.Planning;
+using RetainerMaid.Core.Validation;
 using RetainerMaid.Plugin.Services;
 using RetainerMaid.Plugin.UI;
 
@@ -39,11 +41,16 @@ public sealed class Plugin : IDalamudPlugin
     private readonly OwnershipService _ownershipService;
     private readonly MarketDataService _marketDataService;
     private readonly DispositionService _dispositionService;
+    private readonly LayoutOptimizationService _layoutOptimizer = new();
+    private readonly MoveGraphService _moveGraphService = new();
+    private readonly PlanValidationService _planValidator = new();
     private readonly RuleSettings _ruleSettings = new();
+    private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
 
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardWindow;
+    private readonly ReorganizationPlannerWindow _plannerWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -87,7 +94,7 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.3.0"));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.5.0"));
         var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
 
@@ -99,15 +106,26 @@ public sealed class Plugin : IDalamudPlugin
             TriggerScanOnFrameworkThread,
             TriggerReloadFromDb,
             TriggerPriceFetchAsync,
+            OpenPlannerWindow,
             ToggleOffLimits,
             ClearOverride);
+
+        _plannerWindow = new ReorganizationPlannerWindow(
+            _metadataService,
+            RecomputePlanFromCurrentState,
+            PinItemToContainer,
+            ClearPin,
+            ResetAllPins,
+            ExcludeFromNpcSale);
+
         _windowSystem.AddWindow(_dashboardWindow);
+        _windowSystem.AddWindow(_plannerWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle the Retainer Maid inventory & rules dashboard.",
+            HelpMessage = "Toggle the Retainer Maid dashboard (use '/rmaid plan' for Reorganization Planner).",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -146,6 +164,12 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnCommand(string command, string args)
     {
+        if (string.Equals(args.Trim(), "plan", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenPlannerWindow();
+            return;
+        }
+
         ToggleDashboard();
     }
 
@@ -153,6 +177,15 @@ public sealed class Plugin : IDalamudPlugin
     {
         _dashboardWindow.Toggle();
         if (_dashboardWindow.IsOpen && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+    }
+
+    private void OpenPlannerWindow()
+    {
+        _plannerWindow.IsOpen = true;
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
         {
             TriggerScanOnFrameworkThread();
         }
@@ -236,10 +269,15 @@ public sealed class Plugin : IDalamudPlugin
             state.DataCenter,
             nowUtc);
 
-        RecomputeDispositionsAndPublish();
+        RecomputeDispositionsAndPlan(nowUtc);
     }
 
-    private void RecomputeDispositionsAndPublish()
+    private void RecomputePlanFromCurrentState()
+    {
+        RecomputeDispositionsAndPlan(DateTimeOffset.UtcNow);
+    }
+
+    private void RecomputeDispositionsAndPlan(DateTimeOffset nowUtc)
     {
         if (_latestState is null)
         {
@@ -255,7 +293,24 @@ public sealed class Plugin : IDalamudPlugin
             overrides,
             _ruleSettings);
 
+        var layout = _layoutOptimizer.GenerateLayout(
+            _latestState,
+            _metadataService,
+            dispositions,
+            overrides,
+            _planningSettings,
+            nowUtc);
+        var moveGraph = _moveGraphService.BuildMoveGraph(_latestState, layout);
+        var validation = _planValidator.Validate(_latestState, layout, moveGraph, dispositions);
+        var plan = new ReorganizationPlan
+        {
+            Layout = layout,
+            MoveGraph = moveGraph,
+            Validation = validation,
+        };
+
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
+        _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
     }
 
     private void ToggleOffLimits(uint itemId, bool isOffLimits)
@@ -279,7 +334,102 @@ public sealed class Plugin : IDalamudPlugin
             UpdatedAtUtc = DateTimeOffset.UtcNow,
         });
 
-        RecomputeDispositionsAndPublish();
+        RecomputePlanFromCurrentState();
+    }
+
+    private void ExcludeFromNpcSale(uint itemId)
+    {
+        ToggleOffLimits(itemId, true);
+    }
+
+    private void PinItemToContainer(uint itemId, string containerId)
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0 || string.IsNullOrWhiteSpace(containerId))
+        {
+            return;
+        }
+
+        var existing = _repository.LoadOverrides(_latestState.CharacterContentId);
+        existing.TryGetValue(itemId, out var prev);
+
+        _repository.UpsertOverride(_latestState.CharacterContentId, new UserItemOverride
+        {
+            ItemId = itemId,
+            IsOffLimits = prev?.IsOffLimits ?? false,
+            ForcedDisposition = prev?.ForcedDisposition,
+            PinnedContainerId = containerId,
+            CustomTag = prev?.CustomTag,
+            Note = prev?.Note,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        });
+
+        RecomputePlanFromCurrentState();
+    }
+
+    private void ClearPin(uint itemId)
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            return;
+        }
+
+        var existing = _repository.LoadOverrides(_latestState.CharacterContentId);
+        if (!existing.TryGetValue(itemId, out var prev))
+        {
+            return;
+        }
+
+        if (!prev.IsOffLimits && prev.ForcedDisposition is null && string.IsNullOrWhiteSpace(prev.CustomTag) && string.IsNullOrWhiteSpace(prev.Note))
+        {
+            _repository.DeleteOverride(_latestState.CharacterContentId, itemId);
+        }
+        else
+        {
+            _repository.UpsertOverride(_latestState.CharacterContentId, new UserItemOverride
+            {
+                ItemId = itemId,
+                IsOffLimits = prev.IsOffLimits,
+                ForcedDisposition = prev.ForcedDisposition,
+                PinnedContainerId = null,
+                CustomTag = prev.CustomTag,
+                Note = prev.Note,
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+            });
+        }
+
+        RecomputePlanFromCurrentState();
+    }
+
+    private void ResetAllPins()
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            return;
+        }
+
+        var existing = _repository.LoadOverrides(_latestState.CharacterContentId);
+        foreach (var prev in existing.Values.Where(v => !string.IsNullOrWhiteSpace(v.PinnedContainerId)))
+        {
+            if (!prev.IsOffLimits && prev.ForcedDisposition is null && string.IsNullOrWhiteSpace(prev.CustomTag) && string.IsNullOrWhiteSpace(prev.Note))
+            {
+                _repository.DeleteOverride(_latestState.CharacterContentId, prev.ItemId);
+            }
+            else
+            {
+                _repository.UpsertOverride(_latestState.CharacterContentId, new UserItemOverride
+                {
+                    ItemId = prev.ItemId,
+                    IsOffLimits = prev.IsOffLimits,
+                    ForcedDisposition = prev.ForcedDisposition,
+                    PinnedContainerId = null,
+                    CustomTag = prev.CustomTag,
+                    Note = prev.Note,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                });
+            }
+        }
+
+        RecomputePlanFromCurrentState();
     }
 
     private void ClearOverride(uint itemId)
@@ -290,7 +440,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         _repository.DeleteOverride(_latestState.CharacterContentId, itemId);
-        RecomputeDispositionsAndPublish();
+        RecomputePlanFromCurrentState();
     }
 
     private void TriggerPriceFetchAsync()
@@ -332,15 +482,8 @@ public sealed class Plugin : IDalamudPlugin
                 await _framework.RunOnFrameworkThread(() =>
                 {
                     _latestPrices = prices;
-                    var overrides = _repository.LoadOverrides(state.CharacterContentId);
-                    var dispositions = _dispositionService.EvaluateInventory(
-                        state,
-                        _metadataService,
-                        prices,
-                        _latestOwnership,
-                        overrides,
-                        _ruleSettings);
-                    _dashboardWindow.UpdatePrices(prices, dispositions, false, $"Updated {now:HH:mm:ss} UTC");
+                    RecomputeDispositionsAndPlan(now);
+                    _dashboardWindow.SetFetchingStatus(false, $"Updated {now:HH:mm:ss} UTC");
                 }).ConfigureAwait(false);
             }
             catch (OperationCanceledException)

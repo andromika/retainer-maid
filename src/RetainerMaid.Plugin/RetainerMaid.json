@@ -2,10 +2,9 @@
   "Author": "Retainer Maid Contributors",
   "Name": "Retainer Maid",
   "InternalName": "RetainerMaid",
-  "AssemblyVersion": "0.1.0.0",
-  "Description": "Read-only FFXIV inventory scanner and organizer foundation with per-character SQLite snapshots, freshness tracking, and Lumina item enrichment.",
+  "AssemblyVersion": "0.5.0.0",
+  "Description": "FFXIV inventory intelligence, business rules, layout optimizer, and interactive reorganization planner (Dalamud API 15).",
   "ApplicableVersion": "any",
-  "IconUrl": "https://i.imgur.com/qLCLJs2.png",
   "DalamudApiLevel": 15,
   "Tags": [
     "inventory",
@@ -13,5 +12,5 @@
     "organizer",
     "utility"
   ],
-  "Punchline": "Read-only FFXIV inventory scanner and organizer foundation."
+  "Punchline": "Inventory intelligence and interactive reorganization planner."
 }

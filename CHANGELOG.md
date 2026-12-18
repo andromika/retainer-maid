@@ -4,6 +4,19 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.5.0-dev] - 2026-12-18
+
+### Added (M5 — Interactive Reorganization Planner UI & Unified Build Output)
+- **Unified Plugin Output**: Updated `RetainerMaid.Plugin.csproj` (`<OutputPath>bin\$(Configuration)\</OutputPath>`, version `0.5.0`) so both solution and project builds update `src\RetainerMaid.Plugin\bin\Debug\RetainerMaid.dll`.
+- **Reorganization Planner UI (`ReorganizationPlannerWindow`)** *(Implemented, Awaiting In-Game Verification)*:
+  - Tab 1 — **Planned Layout**: container capacity progress bars, search filter, `[LOCKED]`/`[PIN]` indicators, drag-and-drop pinning onto container headers, and right-click pin/clear-pin menu.
+  - Tab 2 — **Original Layout**: read-only color-coded initial snapshot.
+  - Tab 3 — **Diff**: container capacity deltas and item movement/consolidation diffs.
+  - Tab 4 — **NPC Sale Review**: read-only sale candidate review with `Exclude` action (execution disabled pending M8).
+  - Tab 5 — **Advisory Actions**: Armoire, Glamour Dresser, Commodities, and Ownership review items separated from automated operations.
+  - Tab 6 — **Execution Summary**: inline validation errors/warnings, MoveGraph wave operations preview, and Recalculate/Reset Pins controls.
+- **Commands & Navigation**: Added `"Open Reorganization Planner"` button to `DashboardWindow` and `/rmaid plan` command shortcut.
+
 ## [0.4.0-dev] - 2026-12-18
 
 ### Added (M4 — Layout Optimization, MoveGraph & Feasibility Validation)
