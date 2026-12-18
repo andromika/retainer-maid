@@ -39,6 +39,7 @@ public interface ILiveMovementDriver
     ExecutionPreconditionResult CheckPreconditions();
     ulong? GetActiveRetainerId();
     RetainerNavigationResult EnsureRetainerOpen(ulong retainerId, DateTimeOffset nowUtc);
+    RetainerNavigationResult EnsureContainerWindowOpen(string containerId, DateTimeOffset nowUtc);
     ContainerSnapshot? ReadLiveContainer(string containerId, DateTimeOffset nowUtc);
     MovementCommand? ResolveLiveSlotMove(
         ExecutionJournalEntry entry,

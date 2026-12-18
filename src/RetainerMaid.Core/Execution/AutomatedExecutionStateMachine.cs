@@ -276,31 +276,24 @@ public sealed class AutomatedExecutionStateMachine
         if (next.RequiredRetainerId.HasValue)
         {
             var nav = _driver.EnsureRetainerOpen(next.RequiredRetainerId.Value, nowUtc);
-            if (nav.Status == RetainerNavigationStatus.Blocked)
+            if (!HandleNavigationResult(next, nav, next.RequiredRetainerId.Value, $"opening Retainer {next.RequiredRetainerId.Value}", nowUtc))
             {
-                _retainerWaitDeadlineUtc = null;
-                WaitingForRetainerId = next.RequiredRetainerId.Value;
-                ActiveRun.Status = ExecutionRunStatus.Paused;
-                ActiveRun.UpdatedAtUtc = nowUtc;
-                _journalRepository.UpdateRunStatus(ActiveRun.ExecutionId, ExecutionRunStatus.Paused, nowUtc);
-                State = AutomatedExecutionState.Paused;
-                StatusMessage = nav.Message;
                 return;
             }
+        }
 
-            if (nav.Status == RetainerNavigationStatus.InProgress)
+        // 7b. Ensure required container windows (e.g., Player Inventory, Chocobo Saddlebag) are open before interacting.
+        var srcWin = _driver.EnsureContainerWindowOpen(next.SourceContainerId, nowUtc);
+        if (!HandleNavigationResult(next, srcWin, next.RequiredRetainerId, $"opening {next.SourceContainerId}", nowUtc))
+        {
+            return;
+        }
+
+        if (!string.Equals(next.DestinationContainerId, next.SourceContainerId, StringComparison.Ordinal))
+        {
+            var dstWin = _driver.EnsureContainerWindowOpen(next.DestinationContainerId, nowUtc);
+            if (!HandleNavigationResult(next, dstWin, next.RequiredRetainerId, $"opening {next.DestinationContainerId}", nowUtc))
             {
-                _retainerWaitDeadlineUtc ??= nowUtc + _settings.RetainerSwitchTimeout;
-                if (nowUtc >= _retainerWaitDeadlineUtc.Value)
-                {
-                    _retainerWaitDeadlineUtc = null;
-                    HaltWithError(next, $"Timed out opening Retainer {next.RequiredRetainerId.Value}: {nav.Message}", nowUtc);
-                    return;
-                }
-
-                WaitingForRetainerId = next.RequiredRetainerId.Value;
-                State = AutomatedExecutionState.WaitingForRetainer;
-                StatusMessage = nav.Message;
                 return;
             }
         }
@@ -430,6 +423,44 @@ public sealed class AutomatedExecutionStateMachine
             StatusMessage = $"HALTED (Uncertain): {entry.OperationId} timed out waiting for server confirmation. Do not retry blindly — reconcile first.";
             _log.Warning(StatusMessage);
         }
+    }
+
+    private bool HandleNavigationResult(
+        ExecutionJournalEntry next,
+        RetainerNavigationResult nav,
+        ulong? retainerId,
+        string actionDescription,
+        DateTimeOffset nowUtc)
+    {
+        if (nav.Status == RetainerNavigationStatus.Blocked)
+        {
+            _retainerWaitDeadlineUtc = null;
+            WaitingForRetainerId = retainerId;
+            ActiveRun!.Status = ExecutionRunStatus.Paused;
+            ActiveRun.UpdatedAtUtc = nowUtc;
+            _journalRepository.UpdateRunStatus(ActiveRun.ExecutionId, ExecutionRunStatus.Paused, nowUtc);
+            State = AutomatedExecutionState.Paused;
+            StatusMessage = nav.Message;
+            return false;
+        }
+
+        if (nav.Status == RetainerNavigationStatus.InProgress)
+        {
+            _retainerWaitDeadlineUtc ??= nowUtc + _settings.RetainerSwitchTimeout;
+            if (nowUtc >= _retainerWaitDeadlineUtc.Value)
+            {
+                _retainerWaitDeadlineUtc = null;
+                HaltWithError(next, $"Timed out {actionDescription}: {nav.Message}", nowUtc);
+                return false;
+            }
+
+            WaitingForRetainerId = retainerId;
+            State = AutomatedExecutionState.WaitingForRetainer;
+            StatusMessage = nav.Message;
+            return false;
+        }
+
+        return true;
     }
 
     private void HaltWithError(ExecutionJournalEntry entry, string error, DateTimeOffset nowUtc)

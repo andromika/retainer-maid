@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
@@ -226,7 +227,17 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, $"Opening '{retainerName}'...");
         }
 
-        // 7. No bell UI open yet: interact with nearest Summoning Bell within range
+        // 7. Close Chocobo Saddlebag if open before interacting with Summoning Bell
+        var openSaddlebag = GetOpenSaddlebagAddon();
+        if (openSaddlebag != null)
+        {
+            _log.Info("[Nav] Closing Chocobo Saddlebag before interacting with Summoning Bell.");
+            openSaddlebag->Close(true);
+            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing Chocobo Saddlebag...");
+        }
+
+        // 8. No bell UI open yet: interact with nearest Summoning Bell within range
         var localPlayer = _objectTable.LocalPlayer;
         if (localPlayer is null)
         {
@@ -258,6 +269,113 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         targetSystem->InteractWithObject((FFXIVGameObject*)bell.Address, false);
         _nextUiActionUtc = nowUtc + UiActionThrottle;
         return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Interacting with Summoning Bell...");
+    }
+
+    public RetainerNavigationResult EnsureContainerWindowOpen(string containerId, DateTimeOffset nowUtc)
+    {
+        var invManager = InventoryManager.Instance();
+        if (invManager == null)
+        {
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for InventoryManager...");
+        }
+
+        if (string.Equals(containerId, DalamudInventoryAdapter.PlayerInventoryId, StringComparison.Ordinal))
+        {
+            if (IsPlayerInventoryWindowOpen())
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Player Inventory window is open.");
+            }
+
+            if (nowUtc < _nextUiActionUtc)
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Player Inventory...");
+            }
+
+            var agentModule = AgentModule.Instance();
+            var invAgent = agentModule != null ? agentModule->GetAgentByInternalId(AgentId.Inventory) : null;
+            if (invAgent == null)
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.Blocked, "Inventory agent unavailable.");
+            }
+
+            _log.Info("[Nav] Opening Player Inventory window.");
+            invAgent->Show();
+            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Player Inventory...");
+        }
+
+        if (string.Equals(containerId, DalamudInventoryAdapter.PlayerSaddlebagId, StringComparison.Ordinal)
+            || string.Equals(containerId, DalamudInventoryAdapter.PlayerPremiumSaddlebagId, StringComparison.Ordinal))
+        {
+            var bags = string.Equals(containerId, DalamudInventoryAdapter.PlayerPremiumSaddlebagId, StringComparison.Ordinal)
+                ? PremiumSaddlebagBags
+                : SaddlebagBags;
+
+            if (GetOpenSaddlebagAddon() != null && AreBagsLoaded(invManager, bags))
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Chocobo Saddlebag window is open.");
+            }
+
+            if (nowUtc < _nextUiActionUtc)
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Chocobo Saddlebag...");
+            }
+
+            // Close any retainer/bell UI before opening Saddlebag
+            var talk = GetReadyVisibleAddon("Talk");
+            if (talk != null)
+            {
+                _log.Info("[Nav] Advancing retainer Talk dialog before opening Chocobo Saddlebag.");
+                talk->FireCallbackInt(0);
+                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer dialogue...");
+            }
+
+            var invRetainer = GetReadyVisibleAddon("InventoryRetainer");
+            if (invRetainer == null)
+            {
+                invRetainer = GetReadyVisibleAddon("InventoryRetainerLarge");
+            }
+            if (invRetainer != null)
+            {
+                _log.Info("[Nav] Closing Retainer Inventory before opening Chocobo Saddlebag.");
+                invRetainer->Close(true);
+                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer inventory...");
+            }
+
+            var selectString = GetReadyVisibleAddon("SelectString");
+            if (selectString != null)
+            {
+                _log.Info("[Nav] Exiting SelectString before opening Chocobo Saddlebag.");
+                selectString->FireCallbackInt(-1);
+                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Exiting retainer menu...");
+            }
+
+            var retainerList = GetReadyVisibleAddon("RetainerList");
+            if (retainerList != null)
+            {
+                _log.Info("[Nav] Closing RetainerList before opening Chocobo Saddlebag.");
+                retainerList->Close(true);
+                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer list...");
+            }
+
+            var agentModule = AgentModule.Instance();
+            var buddyAgent = agentModule != null ? agentModule->GetAgentByInternalId(AgentId.InventoryBuddy) : null;
+            if (buddyAgent == null)
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.Blocked, "Chocobo Saddlebag agent unavailable.");
+            }
+
+            _log.Info("[Nav] Opening Chocobo Saddlebag window.");
+            buddyAgent->Show();
+            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Chocobo Saddlebag...");
+        }
+
+        return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Container window ready.");
     }
 
     public ContainerSnapshot? ReadLiveContainer(string containerId, DateTimeOffset nowUtc)
@@ -417,6 +535,31 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
+        if ((IsInBags(srcType, PlayerBags) || IsInBags(dstType, PlayerBags)) && !IsPlayerInventoryWindowOpen())
+        {
+            errorMessage = "Player Inventory window must be open to move items.";
+            _log.Warning(errorMessage);
+            return false;
+        }
+
+        if ((IsInBags(srcType, SaddlebagBags) || IsInBags(dstType, SaddlebagBags)
+             || IsInBags(srcType, PremiumSaddlebagBags) || IsInBags(dstType, PremiumSaddlebagBags))
+            && GetOpenSaddlebagAddon() == null)
+        {
+            errorMessage = "Chocobo Saddlebag window must be open to move items.";
+            _log.Warning(errorMessage);
+            return false;
+        }
+
+        if ((IsInBags(srcType, RetainerBags) || IsInBags(dstType, RetainerBags))
+            && GetReadyVisibleAddon("InventoryRetainer") == null
+            && GetReadyVisibleAddon("InventoryRetainerLarge") == null)
+        {
+            errorMessage = "Retainer Inventory window must be open to move items.";
+            _log.Warning(errorMessage);
+            return false;
+        }
+
         var result = invManager->MoveItemSlot(
             srcType,
             (ushort)command.SourceSlotIndex,
@@ -447,9 +590,37 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         return addon;
     }
 
-    private static bool AreRetainerPagesLoaded(InventoryManager* invManager)
+    private bool IsPlayerInventoryWindowOpen()
+        => GetReadyVisibleAddon("Inventory") != null
+           || GetReadyVisibleAddon("InventoryExpansion") != null
+           || GetReadyVisibleAddon("InventoryLarge") != null;
+
+    private AtkUnitBase* GetOpenSaddlebagAddon()
     {
-        foreach (var page in RetainerBags)
+        var addon = GetReadyVisibleAddon("InventoryBuddy");
+        if (addon == null)
+        {
+            addon = GetReadyVisibleAddon("InventoryBuddy2");
+        }
+
+        return addon;
+    }
+
+    private static bool IsInBags(InventoryType type, InventoryType[] bags)
+    {
+        foreach (var b in bags)
+        {
+            if (b == type)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AreBagsLoaded(InventoryManager* invManager, InventoryType[] bags)
+    {
+        foreach (var page in bags)
         {
             var c = invManager->GetInventoryContainer(page);
             if (c == null || !c->IsLoaded)
@@ -459,6 +630,9 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         }
         return true;
     }
+
+    private static bool AreRetainerPagesLoaded(InventoryManager* invManager)
+        => AreBagsLoaded(invManager, RetainerBags);
 
     private static int FindRetainerSortedIndex(RetainerManager* rm, ulong retainerId, out bool available, out string name)
     {

@@ -364,6 +364,104 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Empty(driver.IssuedMoves);
     }
 
+    [Fact]
+    public void PlayerAndSaddlebagMove_WaitsForBothContainerWindowsToOpen_BeforeIssuingMove()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [20] = new() { ItemId = 20, Name = "Saddlebag Potion", StackSize = 999 },
+        });
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "player:inventory",
+                        SubContainerKey = "Inventory1",
+                        SlotIndex = 0,
+                        ItemId = 20,
+                        Quantity = 4,
+                        CapturedAtUtc = now,
+                        IdentityKey = "stack:20:0",
+                    },
+                ]),
+                MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, true, now, []),
+            ],
+        };
+
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = new()
+            {
+                ItemId = 20,
+                IdentityKey = "stack:20:0",
+                Action = ItemDisposition.PrepareForMarketBoard,
+                Reason = "Test",
+                Confidence = 1.0f,
+                Classification = new ClassificationResult { ItemId = 20, IdentityKey = "stack:20:0", Tags = new HashSet<string>(), Evaluations = [] },
+            },
+        };
+
+        var overrides = new Dictionary<uint, UserItemOverride>
+        {
+            [20] = new() { ItemId = 20, PinnedContainerId = "player:saddlebag", UpdatedAtUtc = now },
+        };
+
+        var layout = new LayoutOptimizationService().GenerateLayout(
+            state, metadata, dispositions, overrides,
+            new PlanningSettings { PlayerInventoryFreeSlotReserve = 5, DefaultMaxUtilization = 1.0 }, now);
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout);
+        var validation = new PlanValidationService().Validate(state, layout, graph, dispositions);
+        var plan = new ReorganizationPlan { Layout = layout, MoveGraph = graph, Validation = validation };
+
+        var driver = new FakeLiveMovementDriver(state)
+        {
+            OpenWindowOverrides = new Dictionary<string, bool>(StringComparer.Ordinal)
+            {
+                ["player:inventory"] = false,
+                ["player:saddlebag"] = false,
+            },
+        };
+
+        var machine = new AutomatedExecutionStateMachine(
+            driver,
+            _repository,
+            metadata,
+            new AutomatedExecutionSettings { EnableAutomatedMode = true, OperationCooldown = TimeSpan.FromMilliseconds(100) });
+
+        Assert.True(machine.Start(state, plan, dispositions, now));
+
+        // Tick 1: opens player:inventory (not ready yet) -> no move issued
+        machine.Tick(now);
+        Assert.Equal(AutomatedExecutionState.WaitingForRetainer, machine.State);
+        Assert.Empty(driver.IssuedMoves);
+
+        // Tick 2: player:inventory ready, opens player:saddlebag -> still no move issued
+        machine.Tick(now.AddSeconds(1));
+        Assert.Equal(AutomatedExecutionState.WaitingForRetainer, machine.State);
+        Assert.Empty(driver.IssuedMoves);
+
+        // Tick 3: both windows open -> issues move!
+        machine.Tick(now.AddSeconds(2));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        Assert.Single(driver.IssuedMoves);
+        Assert.Contains("player:inventory", driver.OpenedContainerWindows);
+        Assert.Contains("player:saddlebag", driver.OpenedContainerWindows);
+
+        driver.CommitPendingMove();
+        machine.Tick(now.AddSeconds(2).AddMilliseconds(50));
+        machine.Tick(now.AddSeconds(3));
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+    }
+
     private static (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)
         BuildTwoStepCrossRetainerPlan(DateTimeOffset now)
     {
@@ -482,8 +580,10 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         public ulong? ActiveRetainerId { get; set; }
         public bool BellInRange { get; set; } = true;
         public bool SimulateFullLivePlayerBag { get; set; }
+        public Dictionary<string, bool> OpenWindowOverrides { get; set; } = new(StringComparer.Ordinal);
         public List<MovementCommand> IssuedMoves { get; } = [];
         public List<ulong> OpenedRetainerSequence { get; } = [];
+        public List<string> OpenedContainerWindows { get; } = [];
 
         public FakeLiveMovementDriver(CharacterInventoryState initialState)
         {
@@ -493,6 +593,18 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         public ExecutionPreconditionResult CheckPreconditions() => Preconditions;
 
         public ulong? GetActiveRetainerId() => ActiveRetainerId;
+
+        public RetainerNavigationResult EnsureContainerWindowOpen(string containerId, DateTimeOffset nowUtc)
+        {
+            if (OpenWindowOverrides.TryGetValue(containerId, out var isOpen) && !isOpen)
+            {
+                OpenWindowOverrides[containerId] = true;
+                OpenedContainerWindows.Add(containerId);
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, $"Opening {containerId}...");
+            }
+
+            return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Ready");
+        }
 
         public RetainerNavigationResult EnsureRetainerOpen(ulong retainerId, DateTimeOffset nowUtc)
         {
@@ -578,7 +690,12 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
                 SourceSubContainerKey = src.SubContainerKey,
                 SourceSlotIndex = src.SlotIndex,
                 DestinationContainerId = liveDest.ContainerId,
-                DestinationSubContainerKey = liveDest.Type == ContainerType.PlayerInventory ? "Inventory1" : "RetainerPage1",
+                DestinationSubContainerKey = liveDest.Type switch
+                {
+                    ContainerType.PlayerInventory => "Inventory1",
+                    ContainerType.Saddlebag => "SaddleBag1",
+                    _ => "RetainerPage1",
+                },
                 DestinationSlotIndex = liveDest.Items.Count,
                 ExpectedItemId = entry.ItemId,
                 ExpectedIdentityKey = entry.IdentityKey,
