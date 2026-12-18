@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using CoreItemFlags = RetainerMaid.Core.Inventory.ItemFlags;
@@ -308,6 +309,145 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
             Items = items,
         };
     }
+
+    public ContainerSnapshot? CaptureGameCachedSnapshot(string containerId, DateTimeOffset nowUtc)
+    {
+        if (!IsCharacterLoaded)
+        {
+            return null;
+        }
+
+        var finder = ItemFinderModule.Instance();
+        if (finder == null)
+        {
+            return null;
+        }
+
+        var descriptor = DiscoverContainers().FirstOrDefault(c => string.Equals(c.ContainerId, containerId, StringComparison.Ordinal));
+        if (descriptor is null)
+        {
+            return null;
+        }
+
+        if (containerId == PlayerSaddlebagId && finder->IsSaddleBagCached)
+        {
+            var items = ReadItemFinderSlots(containerId, finder->SaddleBagItemIds, finder->SaddleBagItemCount, "SaddleBag", 35, nowUtc);
+            return BuildGameCachedSnapshot(descriptor, nowUtc, items);
+        }
+
+        if (containerId == PlayerPremiumSaddlebagId && finder->IsSaddleBagCached)
+        {
+            var items = ReadItemFinderSlots(containerId, finder->PremiumSaddleBagItemIds, finder->PremiumSaddleBagItemCount, "PremiumSaddleBag", 35, nowUtc);
+            if (items.Count == 0)
+            {
+                return null;
+            }
+            return BuildGameCachedSnapshot(descriptor, nowUtc, items);
+        }
+
+        if (descriptor.Type == ContainerType.Retainer && descriptor.RetainerId.HasValue && finder->IsRetainerManagerReady)
+        {
+            if (finder->RetainerInventories.TryGetValue(descriptor.RetainerId.Value, out var ptr, false) && ptr.Value != null)
+            {
+                var items = ReadItemFinderSlots(containerId, ptr.Value->ItemIds, ptr.Value->ItemCount, "RetainerPage", 25, nowUtc);
+                return BuildGameCachedSnapshot(descriptor, nowUtc, items);
+            }
+        }
+
+        return null;
+    }
+
+    private List<ItemStack> ReadItemFinderSlots(
+        string containerId,
+        Span<uint> rawIds,
+        Span<ushort> counts,
+        string subKeyPrefix,
+        int pageSize,
+        DateTimeOffset nowUtc)
+    {
+        var len = Math.Min(rawIds.Length, counts.Length);
+        var items = new List<ItemStack>();
+
+        for (var i = 0; i < len; i++)
+        {
+            var rawId = rawIds[i];
+            var qty = counts[i];
+            if (rawId == 0 || qty == 0)
+            {
+                continue;
+            }
+
+            var isHq = rawId >= 1_000_000;
+            var isCollectable = !isHq && rawId >= 500_000;
+            var baseId = isHq
+                ? rawId % 1_000_000
+                : (isCollectable ? rawId % 500_000 : rawId);
+
+            if (baseId == 0)
+            {
+                continue;
+            }
+
+            var flags = CoreItemFlags.None;
+            if (isHq)
+            {
+                flags |= CoreItemFlags.HighQuality;
+            }
+            if (isCollectable)
+            {
+                flags |= CoreItemFlags.Collectable;
+            }
+
+            var page = 1 + (i / pageSize);
+            var slot = i % pageSize;
+            var meta = _metadataService.GetItemMetadata(baseId);
+            var maxStack = meta?.StackSize ?? 1;
+
+            var draft = new ItemStack
+            {
+                ContainerId = containerId,
+                SubContainerKey = $"{subKeyPrefix}{page}",
+                SlotIndex = slot,
+                ItemId = baseId,
+                Quantity = qty,
+                IsHq = isHq,
+                Flags = flags,
+                CapturedAtUtc = nowUtc,
+            };
+
+            var idKey = _identityService.ComputeIdentityKey(draft, maxStack);
+            items.Add(new ItemStack
+            {
+                ContainerId = draft.ContainerId,
+                SubContainerKey = draft.SubContainerKey,
+                SlotIndex = draft.SlotIndex,
+                ItemId = draft.ItemId,
+                Quantity = draft.Quantity,
+                IsHq = draft.IsHq,
+                Flags = draft.Flags,
+                CapturedAtUtc = draft.CapturedAtUtc,
+                IdentityKey = idKey,
+            });
+        }
+
+        return items;
+    }
+
+    private static ContainerSnapshot BuildGameCachedSnapshot(ContainerDescriptor descriptor, DateTimeOffset nowUtc, List<ItemStack> items) => new()
+    {
+        ContainerId = descriptor.ContainerId,
+        DisplayName = descriptor.DisplayName,
+        Type = descriptor.Type,
+        Capacity = descriptor.Capacity,
+        IsAvailable = descriptor.IsAvailable,
+        Access = ContainerAccess.Cached,
+        Capabilities = descriptor.Capabilities,
+        RetainerId = descriptor.RetainerId,
+        IsPaidRetainer = descriptor.IsPaidRetainer,
+        CapturedAtUtc = nowUtc,
+        IsLiveCapture = false,
+        Items = items,
+    };
 
     private static void DiscoverRetainers(InventoryManager* invManager, List<ContainerDescriptor> result)
     {

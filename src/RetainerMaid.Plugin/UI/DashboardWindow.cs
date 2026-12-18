@@ -50,7 +50,7 @@ public sealed class DashboardWindow : Window
         Action onOpenGuidedRequested,
         Action<uint, bool> onToggleOffLimits,
         Action<uint> onClearOverride)
-        : base("Retainer Maid — Inventory & Planner Dashboard (M6)###RetainerMaidDashboard")
+        : base("Retainer Maid — Inventory & Execution Dashboard (M7)###RetainerMaidDashboard")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onScanRequested = onScanRequested ?? throw new ArgumentNullException(nameof(onScanRequested));
@@ -99,7 +99,7 @@ public sealed class DashboardWindow : Window
 
     public override void Draw()
     {
-        ImGui.TextColored(ColorCached, "Guided Planning Mode (M6): Rules, Reorganization Planner (`/rmaid plan`), and Guided Execution (`/rmaid guided`). Automated execution pending M7.");
+        ImGui.TextColored(ColorCached, "M7 Ready: Rules, Planner (`/rmaid plan`), Dry-Run (`/rmaid dryrun`), Guided (`/rmaid guided`), and Verified Auto (`/rmaid auto`). NPC selling pending M8.");
         ImGui.Separator();
 
         if (_state is null || _state.CharacterContentId == 0)

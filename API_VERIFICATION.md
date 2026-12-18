@@ -22,6 +22,9 @@ Status Legend:
 | `Dalamud.Plugin.Services.IGameInventory` | `InventoryChanged`, `ItemAdded`, `ItemRemoved`, `ItemChanged`, `ItemMoved`, `ItemSplit`, `ItemMerged`, `GetInventoryItems(GameInventoryType)` | Verified (SDK Only) |
 | `Dalamud.Plugin.Services.IDataManager` | `GetExcelSheet<T>(ClientLanguage? language = null, string? name = null)` | Verified (SDK + Compile) |
 | `Dalamud.Plugin.Services.IFramework` | `Update`, `IsInFrameworkUpdateThread`, `RunOnFrameworkThread(...)`, `CreateDebouncer(TimeSpan, Action)` | Verified (SDK + Compile) |
+| `Dalamud.Plugin.Services.ICondition` | Indexer `this[ConditionFlag]` (`InCombat`, `Crafting`, `Gathering`, `BoundByDuty*`, `WatchingCutscene*`, `TradeOpen`, `BetweenAreas*`, `OccupiedSummoningBell`) | Verified (SDK + Compile) |
+| `Dalamud.Plugin.Services.IGameGui` | `GetAddonByName<AtkUnitBase>(string, int)` | Verified (SDK + Compile) |
+| `Dalamud.Plugin.Services.IObjectTable` | `LocalPlayer`, `IGameObject.BaseId`, `IsTargetable`, `Position`, `Address` | Verified (SDK + Compile) |
 | `Dalamud.Plugin.Services.ICommandManager` | `AddHandler(string, CommandInfo)`, `RemoveHandler(string)` | Verified (SDK + Compile) |
 | `Dalamud.Plugin.Services.IPluginLog` | `Debug(...)`, `Info(...)`, `Warning(...)`, `Error(...)` | Verified (SDK + Compile) |
 
@@ -48,6 +51,8 @@ Status Legend:
 | `RetainerManager` | `bool IsReady`, `byte MaxRetainerEntitlement`, `ulong LastSelectedRetainerId`, `byte GetRetainerCount()`, `Retainer* GetRetainerBySortedIndex(uint sortedIndex)`, `Retainer* GetActiveRetainer()` | Verified (SDK + Compile) |
 | `RetainerManager.Retainer` | `ulong RetainerId`, `bool Available`, `byte ClassJob`, `byte Level`, `byte ItemCount`, `uint Gil`, `byte MarketItemCount`, `string NameString` | Verified (SDK + Compile) |
 | `InventoryManager.MoveItemSlot` | `int MoveItemSlot(InventoryType srcContainer, ushort srcSlot, InventoryType dstContainer, ushort dstSlot, bool a6)` | Awaiting In-Game Verification (M7) |
+| `ItemFinderModule` | `Instance()`, `IsRetainerManagerReady`, `RetainerInventories`, `IsSaddleBagCached`, `SaddleBagItemIds`, `SaddleBagItemCount`, `PremiumSaddleBagItemIds`, `PremiumSaddleBagItemCount`, `IsGlamourDresserCached`, `GlamourDresserItemIds` | Verified (SDK + Compile) |
+| `AtkUnitBase`, `AtkValue`, `TargetSystem` | `IsReady`, `IsVisible`, `FireCallbackInt`, `FireCallback`, `Close`, `AtkValue.SetInt`, `TargetSystem.Instance()->InteractWithObject` | Verified (SDK + Compile; Summoning Bell callbacks awaiting live test) |
 | `RaptureGearsetModule` | `Instance()`, `Entries` (`Span<GearsetEntry>`), `IsValidGearset(int)`, `GearsetEntry.NameString`, `GearsetEntry.Items` (`GearsetItem.ItemId`) | Verified (SDK + Compile) |
 | `Cabinet` | `UIState.Instance()->Cabinet`, `IsCabinetLoaded()`, `IsItemInCabinet(uint cabinetId)` | Verified (SDK + Compile) |
 | `MirageManager` | `Instance()`, `PrismBoxLoaded`, `PrismBoxItemIds` (`Span<uint>`) | Verified (SDK + Compile) |

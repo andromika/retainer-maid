@@ -46,6 +46,8 @@ public sealed class Plugin : IDalamudPlugin
     private readonly MoveGraphService _moveGraphService = new();
     private readonly PlanValidationService _planValidator = new();
     private readonly ExecutionCoordinator _executionCoordinator;
+    private readonly AutomatedExecutionSettings _automatedSettings = new();
+    private readonly AutomatedExecutionStateMachine _automatedStateMachine;
     private readonly RuleSettings _ruleSettings = new();
     private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
@@ -55,6 +57,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ReorganizationPlannerWindow _plannerWindow;
     private readonly GuidedExecutionWindow _guidedWindow;
     private readonly DryRunSimulatorWindow _dryRunWindow;
+    private readonly AutomatedExecutionWindow _automatedWindow;
     private readonly IDebouncer _scanDebouncer;
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -71,8 +74,11 @@ public sealed class Plugin : IDalamudPlugin
         ICommandManager commandManager,
         IClientState clientState,
         IPlayerState playerState,
+        ICondition condition,
         IDataManager dataManager,
         IGameInventory gameInventory,
+        IGameGui gameGui,
+        IObjectTable objectTable,
         IFramework framework,
         IPluginLog pluginLog)
     {
@@ -101,13 +107,21 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.6.0"));
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "0.7.0"));
         var universalisClient = new UniversalisClient(_httpClient, marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, marketSettings, logSink);
 
         var classificationService = new ClassificationService();
         _dispositionService = new DispositionService(classificationService);
         _executionCoordinator = new ExecutionCoordinator(_repository, logSink);
+
+        var movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, _discoveryAdapter, logSink);
+        _automatedStateMachine = new AutomatedExecutionStateMachine(
+            movementAdapter,
+            _repository,
+            _metadataService,
+            _automatedSettings,
+            logSink);
 
         _dashboardWindow = new DashboardWindow(
             _metadataService,
@@ -127,7 +141,8 @@ public sealed class Plugin : IDalamudPlugin
             ResetAllPins,
             ExcludeFromNpcSale,
             StartDryRunSimulation,
-            StartGuidedMode);
+            StartGuidedMode,
+            OpenAutomatedWindow);
 
         _guidedWindow = new GuidedExecutionWindow(
             _metadataService,
@@ -141,16 +156,25 @@ public sealed class Plugin : IDalamudPlugin
             _metadataService,
             StartDryRunSimulation);
 
+        _automatedWindow = new AutomatedExecutionWindow(
+            _metadataService,
+            _automatedSettings,
+            StartAutomatedExecution,
+            ResumeAutomatedExecution,
+            EmergencyStopAutomatedExecution,
+            ReconcileAutomatedExecution);
+
         _windowSystem.AddWindow(_dashboardWindow);
         _windowSystem.AddWindow(_plannerWindow);
         _windowSystem.AddWindow(_guidedWindow);
         _windowSystem.AddWindow(_dryRunWindow);
+        _windowSystem.AddWindow(_automatedWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid guided', '/rmaid dryrun').",
+            HelpMessage = "Toggle dashboard ('/rmaid plan', '/rmaid dryrun', '/rmaid guided', '/rmaid auto').",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -161,6 +185,7 @@ public sealed class Plugin : IDalamudPlugin
         _pluginInterface.UiBuilder.OpenMainUi += ToggleDashboard;
         _gameInventory.InventoryChanged += OnInventoryChanged;
         _clientState.Login += OnLogin;
+        _framework.Update += OnFrameworkUpdate;
 
         if (_discoveryAdapter.IsCharacterLoaded)
         {
@@ -171,7 +196,9 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         _disposeCts.Cancel();
+        _automatedStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
 
+        _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
         _gameInventory.InventoryChanged -= OnInventoryChanged;
         _pluginInterface.UiBuilder.OpenMainUi -= ToggleDashboard;
@@ -209,6 +236,12 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        if (string.Equals(arg, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenAutomatedWindow();
+            return;
+        }
+
         ToggleDashboard();
     }
 
@@ -239,9 +272,37 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private void OpenAutomatedWindow()
+    {
+        _automatedWindow.IsOpen = true;
+        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
+        {
+            TriggerScanOnFrameworkThread();
+        }
+        RefreshAutomatedWindowView();
+    }
+
     private void DrawUi()
     {
         _windowSystem.Draw();
+    }
+
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        if (!_automatedStateMachine.IsActive)
+        {
+            return;
+        }
+
+        var prevState = _automatedStateMachine.State;
+        _automatedStateMachine.Tick(DateTimeOffset.UtcNow);
+        RefreshAutomatedWindowView();
+
+        if (prevState != _automatedStateMachine.State
+            && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
+        {
+            _scanDebouncer.Debounce();
+        }
     }
 
     private void OnLogin()
@@ -324,6 +385,7 @@ public sealed class Plugin : IDalamudPlugin
 
         RecomputeDispositionsAndPlan(nowUtc);
         _guidedWindow.UpdateSession(_latestState, _activeGuidedRun);
+        RefreshAutomatedWindowView();
     }
 
     private void RecomputePlanFromCurrentState()
@@ -367,6 +429,63 @@ public sealed class Plugin : IDalamudPlugin
         _latestDispositions = dispositions;
         _dashboardWindow.UpdateIntelligence(_latestState, _latestOwnership, _latestPrices, dispositions, overrides);
         _plannerWindow.UpdatePlan(_latestState, _latestPrices, dispositions, overrides, plan);
+        RefreshAutomatedWindowView();
+    }
+
+    private void StartAutomatedExecution()
+    {
+        if (_latestState is null || _latestPlan is null)
+        {
+            return;
+        }
+
+        _automatedStateMachine.Start(_latestState, _latestPlan, _latestDispositions, DateTimeOffset.UtcNow);
+        RefreshAutomatedWindowView();
+    }
+
+    private void ResumeAutomatedExecution()
+    {
+        _automatedStateMachine.ResumePaused(DateTimeOffset.UtcNow);
+        RefreshAutomatedWindowView();
+    }
+
+    private void EmergencyStopAutomatedExecution()
+    {
+        _automatedStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
+        RefreshAutomatedWindowView();
+    }
+
+    private void ReconcileAutomatedExecution()
+    {
+        if (_automatedStateMachine.ActiveRun is null)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var currentState = _snapshotService.ScanAndPersist(now);
+        PublishStateAndIntelligence(currentState, now);
+
+        var report = _executionCoordinator.ReconcileRun(_automatedStateMachine.ActiveRun, currentState, now);
+        _automatedWindow.UpdateView(
+            currentState,
+            _latestPlan,
+            _automatedStateMachine.State,
+            report.UpdatedRun,
+            _automatedStateMachine.StatusMessage,
+            _automatedStateMachine.WaitingForRetainerId,
+            report);
+    }
+
+    private void RefreshAutomatedWindowView()
+    {
+        _automatedWindow.UpdateView(
+            _latestState,
+            _latestPlan,
+            _automatedStateMachine.State,
+            _automatedStateMachine.ActiveRun,
+            _automatedStateMachine.StatusMessage,
+            _automatedStateMachine.WaitingForRetainerId);
     }
 
     private void StartDryRunSimulation()

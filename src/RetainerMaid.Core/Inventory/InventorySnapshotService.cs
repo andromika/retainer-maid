@@ -96,6 +96,38 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
                 }
             }
 
+            var gameCached = _discovery.CaptureGameCachedSnapshot(descriptor.ContainerId, nowUtc);
+            if (gameCached is not null)
+            {
+                var toSave = cachedById.TryGetValue(descriptor.ContainerId, out var existingCached)
+                    && HasSameItemSummary(existingCached.Items, gameCached.Items)
+                    ? new ContainerSnapshot
+                    {
+                        ContainerId = gameCached.ContainerId,
+                        DisplayName = gameCached.DisplayName,
+                        Type = gameCached.Type,
+                        Capacity = gameCached.Capacity,
+                        IsAvailable = gameCached.IsAvailable,
+                        Access = gameCached.Access,
+                        Capabilities = gameCached.Capabilities,
+                        RetainerId = gameCached.RetainerId,
+                        IsPaidRetainer = gameCached.IsPaidRetainer,
+                        CapturedAtUtc = nowUtc,
+                        IsLiveCapture = false,
+                        Items = existingCached.Items,
+                    }
+                    : gameCached;
+
+                _repository.SaveContainerSnapshot(charId, charName, homeWorld, toSave);
+                cachedById[descriptor.ContainerId] = toSave;
+                entries.Add(new ContainerStateEntry
+                {
+                    Snapshot = toSave,
+                    Freshness = SnapshotFreshnessCalculator.ComputeFreshness(toSave, nowUtc, _freshnessSettings),
+                });
+                continue;
+            }
+
             // CRITICAL INVARIANT: Never wipe cached items for closed, unloaded, or lapsed containers.
             _repository.UpdateContainerAvailability(charId, charName, homeWorld, descriptor);
 
@@ -210,5 +242,20 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             EvaluatedAtUtc = nowUtc,
             Containers = entries,
         };
+    }
+
+    private static bool HasSameItemSummary(IReadOnlyList<ItemStack> a, IReadOnlyList<ItemStack> b)
+    {
+        if (a.Count != b.Count)
+        {
+            return false;
+        }
+
+        var mapA = a.GroupBy(i => (i.ItemId, i.IsHq))
+            .ToDictionary(g => g.Key, g => g.Sum(x => x.Quantity));
+        var mapB = b.GroupBy(i => (i.ItemId, i.IsHq))
+            .ToDictionary(g => g.Key, g => g.Sum(x => x.Quantity));
+
+        return mapA.Count == mapB.Count && mapA.All(kvp => mapB.TryGetValue(kvp.Key, out var qty) && qty == kvp.Value);
     }
 }

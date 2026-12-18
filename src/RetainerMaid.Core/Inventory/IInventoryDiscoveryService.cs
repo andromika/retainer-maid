@@ -14,4 +14,5 @@ public interface IInventoryDiscoveryService
 
     IReadOnlyList<ContainerDescriptor> DiscoverContainers();
     ContainerSnapshot? CaptureLiveSnapshot(string containerId, DateTimeOffset nowUtc);
+    ContainerSnapshot? CaptureGameCachedSnapshot(string containerId, DateTimeOffset nowUtc) => null;
 }

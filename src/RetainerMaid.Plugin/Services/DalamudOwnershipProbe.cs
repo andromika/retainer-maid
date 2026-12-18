@@ -95,33 +95,57 @@ public sealed unsafe class DalamudOwnershipProbe : IGameOwnershipProbe
         get
         {
             var mirage = MirageManager.Instance();
-            return mirage != null && mirage->PrismBoxLoaded;
+            if (mirage != null && mirage->PrismBoxLoaded)
+            {
+                return true;
+            }
+
+            var finder = ItemFinderModule.Instance();
+            return finder != null && finder->IsGlamourDresserCached;
         }
     }
 
     public IReadOnlySet<uint>? CaptureGlamourDresserItemIds()
     {
         var mirage = MirageManager.Instance();
-        if (mirage == null || !mirage->PrismBoxLoaded)
+        if (mirage != null && mirage->PrismBoxLoaded)
         {
-            return null;
-        }
-
-        var set = new HashSet<uint>();
-        var ids = mirage->PrismBoxItemIds;
-        for (var i = 0; i < ids.Length; i++)
-        {
-            var rawId = ids[i];
-            if (rawId == 0)
+            var set = new HashSet<uint>();
+            var ids = mirage->PrismBoxItemIds;
+            for (var i = 0; i < ids.Length; i++)
             {
-                continue;
-            }
+                var rawId = ids[i];
+                if (rawId == 0)
+                {
+                    continue;
+                }
 
-            var baseId = rawId >= HqOffset ? rawId % HqOffset : rawId;
-            set.Add(baseId);
+                var baseId = rawId >= HqOffset ? rawId % HqOffset : rawId;
+                set.Add(baseId);
+            }
+            return set;
         }
 
-        return set;
+        var finder = ItemFinderModule.Instance();
+        if (finder != null && finder->IsGlamourDresserCached)
+        {
+            var set = new HashSet<uint>();
+            var ids = finder->GlamourDresserItemIds;
+            for (var i = 0; i < ids.Length; i++)
+            {
+                var rawId = ids[i];
+                if (rawId == 0)
+                {
+                    continue;
+                }
+
+                var baseId = rawId >= HqOffset ? rawId % HqOffset : rawId;
+                set.Add(baseId);
+            }
+            return set;
+        }
+
+        return null;
     }
 
     public (OwnershipStatus Status, OwnershipConfidence Confidence, string Detail) CheckCollectibleUnlock(ItemMetadata metadata)

@@ -4,6 +4,18 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.7.0-dev] - 2026-12-18
+
+### Added (M7 — Automated Movement Execution State Machine)
+- **Execution State Machine** *(Implemented & Tested)*: `ILiveMovementDriver`, `AutomatedExecutionSettings`, and `AutomatedExecutionStateMachine` enforcing explicit opt-in, per-operation preconditions, protected-item guards, Summoning Bell retainer wait states, pre/post live inventory verification, acknowledgement timeouts halting to `HaltedUncertain` without blind retries, SQLite journaling, and emergency stop.
+- **Dalamud Movement Adapter** *(Implemented, Awaiting In-Game Verification)*: `DalamudMovementAdapter` isolating `ICondition` safety checks and `InventoryManager.MoveItemSlot` calls behind `ILiveMovementDriver`.
+- **Automated Execution UI** *(Implemented, Awaiting In-Game Verification)*: `AutomatedExecutionWindow` (`/rmaid auto` and `Open Automated Mode` in `ReorganizationPlannerWindow`) with opt-in checkbox, red Emergency Stop button, reconciliation trigger, and live journal table.
+
+- **Automated Retainer Opening & Game-Native Cache** *(Implemented & Tested in Core; Adapter Updated — Awaiting Live Retest)*:
+  - Added `ItemFinderModule` cached inventory reading (`RetainerInventories`, `SaddleBagItemIds`, `PremiumSaddleBagItemIds`, `GlamourDresserItemIds`) to `DalamudInventoryAdapter`, `InventorySnapshotService`, and `DalamudOwnershipProbe` so unopened retainers, saddlebags, and glamour dresser items populate immediately while preserving richer SQLite attributes when unchanged.
+  - Added `ILiveMovementDriver.EnsureRetainerOpen` and automated Summoning Bell navigation (`TargetSystem.InteractWithObject` -> `RetainerList` -> `Talk` -> `SelectString` -> `InventoryRetainer` / `InventoryRetainerLarge` -> close/switch) in `DalamudMovementAdapter` and `AutomatedExecutionStateMachine` so automated execution opens and switches retainers on its own.
+  - Fixed `DalamudMovementAdapter.EnsureRetainerOpen` to wait for `InventoryRetainer` or `InventoryRetainerLarge` to be ready/visible (and click `"Entrust or withdraw items"` via `SelectString.FireCallbackInt(0)`) before returning `Ready`, added live player bag free-space verification (`GetEmptySlotsInBag()` + capacity guard before retrieving from retainers), checked and logged `MoveItemSlot` return codes, and increased default `RetainerSwitchTimeout` to 20s.
+
 ## [0.6.0-dev] - 2026-12-18
 
 ### Added (M6 — Simulation Backend, Execution Journal & Guided Manual Execution)

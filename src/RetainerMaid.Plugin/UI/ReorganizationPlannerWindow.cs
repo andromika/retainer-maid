@@ -28,6 +28,7 @@ public sealed class ReorganizationPlannerWindow : Window
     private readonly Action<uint> _onExcludeFromNpcSale;
     private readonly Action _onStartDryRun;
     private readonly Action _onStartGuidedMode;
+    private readonly Action _onStartAutomatedMode;
 
     private CharacterInventoryState? _state;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
@@ -46,8 +47,9 @@ public sealed class ReorganizationPlannerWindow : Window
         Action onResetAllPins,
         Action<uint> onExcludeFromNpcSale,
         Action onStartDryRun,
-        Action onStartGuidedMode)
-        : base("Retainer Maid — Reorganization Planner (M6)###RetainerMaidPlanner")
+        Action onStartGuidedMode,
+        Action onStartAutomatedMode)
+        : base("Retainer Maid — Reorganization Planner (M7)###RetainerMaidPlanner")
     {
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _onRecalculatePlan = onRecalculatePlan ?? throw new ArgumentNullException(nameof(onRecalculatePlan));
@@ -57,6 +59,7 @@ public sealed class ReorganizationPlannerWindow : Window
         _onExcludeFromNpcSale = onExcludeFromNpcSale ?? throw new ArgumentNullException(nameof(onExcludeFromNpcSale));
         _onStartDryRun = onStartDryRun ?? throw new ArgumentNullException(nameof(onStartDryRun));
         _onStartGuidedMode = onStartGuidedMode ?? throw new ArgumentNullException(nameof(onStartGuidedMode));
+        _onStartAutomatedMode = onStartAutomatedMode ?? throw new ArgumentNullException(nameof(onStartAutomatedMode));
 
         Size = new Vector2(1280, 780);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -658,11 +661,11 @@ public sealed class ReorganizationPlannerWindow : Window
             {
                 _onStartGuidedMode();
             }
-        }
-        ImGui.SameLine();
-        using (ImRaii.Disabled(true))
-        {
-            ImGui.Button("Start Automated Mode (Pending M7)");
+            ImGui.SameLine();
+            if (ImGui.Button("Open Automated Mode"))
+            {
+                _onStartAutomatedMode();
+            }
         }
 
         ImGui.Separator();

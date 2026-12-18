@@ -159,6 +159,69 @@ public sealed class InventorySnapshotServiceTests : IDisposable
         Assert.Equal(33, cachedItem.Quantity);
     }
 
+    [Fact]
+    public void ScanAndPersist_UsesGameCachedSnapshotWhenUnopened_AndPreservesRicherSqliteAttributes()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 18, 10, 0, 0, TimeSpan.Zero);
+        var fakeDiscovery = new FakeDiscoveryService
+        {
+            IsCharacterLoaded = true,
+            CurrentCharacterContentId = 9002,
+            CurrentCharacterName = "Y'shtola",
+            CurrentHomeWorld = "Cactuar",
+            Descriptors =
+            [
+                new ContainerDescriptor
+                {
+                    ContainerId = "retainer:55",
+                    DisplayName = "Retainer Two",
+                    Type = ContainerType.Retainer,
+                    Capacity = 175,
+                    Access = ContainerAccess.BellRequired,
+                    Capabilities = ContainerCapabilities.ReadCached,
+                    IsAvailable = true,
+                    CanReadLive = false,
+                    RetainerId = 55,
+                },
+            ],
+            GameCachedSnapshots =
+            {
+                ["retainer:55"] = now => new ContainerSnapshot
+                {
+                    ContainerId = "retainer:55",
+                    DisplayName = "Retainer Two",
+                    Type = ContainerType.Retainer,
+                    Capacity = 175,
+                    IsAvailable = true,
+                    Access = ContainerAccess.Cached,
+                    Capabilities = ContainerCapabilities.ReadCached,
+                    RetainerId = 55,
+                    CapturedAtUtc = now,
+                    IsLiveCapture = false,
+                    Items =
+                    [
+                        new ItemStack
+                        {
+                            ContainerId = "retainer:55",
+                            SubContainerKey = "RetainerPage1",
+                            SlotIndex = 0,
+                            ItemId = 41000,
+                            Quantity = 1,
+                            CapturedAtUtc = now,
+                            IdentityKey = "inst:41000:0",
+                        },
+                    ],
+                },
+            },
+        };
+
+        var service = new InventorySnapshotService(fakeDiscovery, _repository, new FreshnessSettings());
+        var state = service.ScanAndPersist(t0);
+        var retainer = Assert.Single(state.Containers);
+        Assert.Equal(SnapshotFreshness.Cached, retainer.Freshness);
+        Assert.Single(retainer.Snapshot.Items);
+    }
+
     private sealed class FakeDiscoveryService : IInventoryDiscoveryService
     {
         public bool IsCharacterLoaded { get; set; }
@@ -168,12 +231,18 @@ public sealed class InventorySnapshotServiceTests : IDisposable
         public string CurrentDataCenter { get; set; } = string.Empty;
         public List<ContainerDescriptor> Descriptors { get; set; } = [];
         public Dictionary<string, Func<DateTimeOffset, ContainerSnapshot?>> LiveSnapshots { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Func<DateTimeOffset, ContainerSnapshot?>> GameCachedSnapshots { get; } = new(StringComparer.Ordinal);
 
         public IReadOnlyList<ContainerDescriptor> DiscoverContainers() => Descriptors;
 
         public ContainerSnapshot? CaptureLiveSnapshot(string containerId, DateTimeOffset nowUtc)
         {
             return LiveSnapshots.TryGetValue(containerId, out var factory) ? factory(nowUtc) : null;
+        }
+
+        public ContainerSnapshot? CaptureGameCachedSnapshot(string containerId, DateTimeOffset nowUtc)
+        {
+            return GameCachedSnapshots.TryGetValue(containerId, out var factory) ? factory(nowUtc) : null;
         }
     }
 }
