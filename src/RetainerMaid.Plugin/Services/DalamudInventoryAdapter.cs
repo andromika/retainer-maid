@@ -1,0 +1,425 @@
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using RetainerMaid.Core.Inventory;
+using CoreItemFlags = RetainerMaid.Core.Inventory.ItemFlags;
+
+namespace RetainerMaid.Plugin.Services;
+
+/// <summary>
+/// Read-only Dalamud / FFXIVClientStructs inventory adapter.
+/// Isolates all unsafe game memory reads behind IInventoryDiscoveryService.
+/// </summary>
+public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
+{
+    public const string PlayerInventoryId = "player:inventory";
+    public const string PlayerArmouryId = "player:armoury";
+    public const string PlayerEquippedId = "player:equipped";
+    public const string PlayerSaddlebagId = "player:saddlebag";
+    public const string PlayerPremiumSaddlebagId = "player:premium_saddlebag";
+
+    private static readonly InventoryType[] PlayerBags =
+    [
+        InventoryType.Inventory1,
+        InventoryType.Inventory2,
+        InventoryType.Inventory3,
+        InventoryType.Inventory4,
+    ];
+
+    private static readonly InventoryType[] ArmouryBags =
+    [
+        InventoryType.ArmoryMainHand,
+        InventoryType.ArmoryOffHand,
+        InventoryType.ArmoryHead,
+        InventoryType.ArmoryBody,
+        InventoryType.ArmoryHands,
+        InventoryType.ArmoryLegs,
+        InventoryType.ArmoryFeets,
+        InventoryType.ArmoryEar,
+        InventoryType.ArmoryNeck,
+        InventoryType.ArmoryWrist,
+        InventoryType.ArmoryRings,
+        InventoryType.ArmorySoulCrystal,
+    ];
+
+    private static readonly InventoryType[] SaddlebagBags =
+    [
+        InventoryType.SaddleBag1,
+        InventoryType.SaddleBag2,
+    ];
+
+    private static readonly InventoryType[] PremiumSaddlebagBags =
+    [
+        InventoryType.PremiumSaddleBag1,
+        InventoryType.PremiumSaddleBag2,
+    ];
+
+    private static readonly InventoryType[] RetainerBags =
+    [
+        InventoryType.RetainerPage1,
+        InventoryType.RetainerPage2,
+        InventoryType.RetainerPage3,
+        InventoryType.RetainerPage4,
+        InventoryType.RetainerPage5,
+        InventoryType.RetainerPage6,
+        InventoryType.RetainerPage7,
+    ];
+
+    private readonly IClientState _clientState;
+    private readonly IPlayerState _playerState;
+    private readonly IInventoryIdentityService _identityService;
+    private readonly LuminaItemNameResolver _itemResolver;
+
+    public DalamudInventoryAdapter(
+        IClientState clientState,
+        IPlayerState playerState,
+        IInventoryIdentityService identityService,
+        LuminaItemNameResolver itemResolver)
+    {
+        _clientState = clientState ?? throw new ArgumentNullException(nameof(clientState));
+        _playerState = playerState ?? throw new ArgumentNullException(nameof(playerState));
+        _identityService = identityService ?? throw new ArgumentNullException(nameof(identityService));
+        _itemResolver = itemResolver ?? throw new ArgumentNullException(nameof(itemResolver));
+    }
+
+    public bool IsCharacterLoaded => _clientState.IsLoggedIn && _playerState.IsLoaded && _playerState.ContentId != 0;
+
+    public ulong CurrentCharacterContentId => _playerState.IsLoaded ? _playerState.ContentId : 0;
+
+    public string CurrentCharacterName => _playerState.IsLoaded ? _playerState.CharacterName : string.Empty;
+
+    public string CurrentHomeWorld =>
+        _playerState.IsLoaded && _playerState.HomeWorld.IsValid
+            ? _playerState.HomeWorld.Value.Name.ExtractText()
+            : string.Empty;
+
+    public IReadOnlyList<ContainerDescriptor> DiscoverContainers()
+    {
+        if (!IsCharacterLoaded)
+        {
+            return [];
+        }
+
+        var invManager = InventoryManager.Instance();
+        if (invManager == null)
+        {
+            return [];
+        }
+
+        var result = new List<ContainerDescriptor>();
+
+        var playerLoaded = AreAllLoaded(invManager, PlayerBags);
+        result.Add(new ContainerDescriptor
+        {
+            ContainerId = PlayerInventoryId,
+            DisplayName = "Player Inventory",
+            Type = ContainerType.PlayerInventory,
+            Capacity = MeasureCapacity(invManager, PlayerBags, fallback: 140),
+            Access = playerLoaded ? ContainerAccess.Live : ContainerAccess.Unknown,
+            Capabilities = playerLoaded ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached : ContainerCapabilities.ReadCached,
+            IsAvailable = true,
+            CanReadLive = playerLoaded,
+        });
+
+        var armouryLoaded = AreAllLoaded(invManager, ArmouryBags);
+        result.Add(new ContainerDescriptor
+        {
+            ContainerId = PlayerArmouryId,
+            DisplayName = "Armoury Chest",
+            Type = ContainerType.ArmouryChest,
+            Capacity = MeasureCapacity(invManager, ArmouryBags, fallback: 420),
+            Access = armouryLoaded ? ContainerAccess.Live : ContainerAccess.Unknown,
+            Capabilities = armouryLoaded ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached : ContainerCapabilities.ReadCached,
+            IsAvailable = true,
+            CanReadLive = armouryLoaded,
+        });
+
+        var equippedLoaded = IsContainerLoaded(invManager, InventoryType.EquippedItems);
+        result.Add(new ContainerDescriptor
+        {
+            ContainerId = PlayerEquippedId,
+            DisplayName = "Equipped Gear",
+            Type = ContainerType.Equipped,
+            Capacity = MeasureCapacity(invManager, [InventoryType.EquippedItems], fallback: 14),
+            Access = equippedLoaded ? ContainerAccess.Live : ContainerAccess.Unknown,
+            Capabilities = equippedLoaded ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached : ContainerCapabilities.ReadCached,
+            IsAvailable = true,
+            CanReadLive = equippedLoaded,
+        });
+
+        var saddlebagLoaded = AreAllLoaded(invManager, SaddlebagBags);
+        result.Add(new ContainerDescriptor
+        {
+            ContainerId = PlayerSaddlebagId,
+            DisplayName = "Chocobo Saddlebag",
+            Type = ContainerType.Saddlebag,
+            Capacity = MeasureCapacity(invManager, SaddlebagBags, fallback: 70),
+            Access = saddlebagLoaded ? ContainerAccess.Live : ContainerAccess.Cached,
+            Capabilities = saddlebagLoaded ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached : ContainerCapabilities.ReadCached,
+            IsAvailable = true,
+            CanReadLive = saddlebagLoaded,
+        });
+
+        var premiumLoaded = AreAllLoaded(invManager, PremiumSaddlebagBags);
+        result.Add(new ContainerDescriptor
+        {
+            ContainerId = PlayerPremiumSaddlebagId,
+            DisplayName = "Premium Saddlebag",
+            Type = ContainerType.PremiumSaddlebag,
+            Capacity = MeasureCapacity(invManager, PremiumSaddlebagBags, fallback: 70),
+            Access = premiumLoaded ? ContainerAccess.Live : ContainerAccess.Cached,
+            Capabilities = premiumLoaded ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached : ContainerCapabilities.ReadCached,
+            IsAvailable = true,
+            CanReadLive = premiumLoaded,
+        });
+
+        DiscoverRetainers(invManager, result);
+
+        // Explicitly surface unsupported M1 storage systems so unknowns stay transparent.
+        result.Add(CreateUnsupportedDescriptor("unsupported:glamour_dresser", "Glamour Dresser (Pending M2)", ContainerType.GlamourDresser, 800));
+        result.Add(CreateUnsupportedDescriptor("unsupported:armoire", "Armoire (Pending M2)", ContainerType.Armoire, 0));
+        result.Add(CreateUnsupportedDescriptor("unsupported:fc_chest", "Free Company Chest (Awareness Pending)", ContainerType.FreeCompanyChest, 0, ContainerCapabilities.SharedOwnership | ContainerCapabilities.PermissionRestricted));
+        result.Add(CreateUnsupportedDescriptor("unsupported:housing", "Housing Storage (Awareness Pending)", ContainerType.HousingStorage, 0));
+
+        return result;
+    }
+
+    public ContainerSnapshot? CaptureLiveSnapshot(string containerId, DateTimeOffset nowUtc)
+    {
+        if (!IsCharacterLoaded)
+        {
+            return null;
+        }
+
+        var invManager = InventoryManager.Instance();
+        if (invManager == null)
+        {
+            return null;
+        }
+
+        var descriptor = DiscoverContainers().FirstOrDefault(c => string.Equals(c.ContainerId, containerId, StringComparison.Ordinal));
+        if (descriptor is null || !descriptor.CanReadLive)
+        {
+            return null;
+        }
+
+        InventoryType[]? subContainers = containerId switch
+        {
+            PlayerInventoryId => PlayerBags,
+            PlayerArmouryId => ArmouryBags,
+            PlayerEquippedId => [InventoryType.EquippedItems],
+            PlayerSaddlebagId => SaddlebagBags,
+            PlayerPremiumSaddlebagId => PremiumSaddlebagBags,
+            _ when containerId.StartsWith("retainer:", StringComparison.Ordinal) => RetainerBags,
+            _ when containerId.StartsWith("retainer_market:", StringComparison.Ordinal) => [InventoryType.RetainerMarket],
+            _ => null,
+        };
+
+        if (subContainers is null || !AreAllLoaded(invManager, subContainers))
+        {
+            return null;
+        }
+
+        var items = new List<ItemStack>();
+        foreach (var invType in subContainers)
+        {
+            var container = invManager->GetInventoryContainer(invType);
+            if (container == null || !container->IsLoaded)
+            {
+                return null;
+            }
+
+            for (var slotIndex = 0; slotIndex < container->Size; slotIndex++)
+            {
+                var slot = container->GetInventorySlot(slotIndex);
+                if (slot == null || slot->IsEmpty() || slot->ItemId == 0 || slot->Quantity <= 0)
+                {
+                    continue;
+                }
+
+                var itemInfo = _itemResolver.Resolve(slot->ItemId);
+                var materiaIds = slot->Materia.ToArray();
+                var materiaGrades = slot->MateriaGrades.ToArray();
+                var stainIds = slot->Stains.ToArray();
+
+                var stack = new ItemStack
+                {
+                    ContainerId = containerId,
+                    SubContainerKey = invType.ToString(),
+                    SlotIndex = slotIndex,
+                    ItemId = slot->ItemId,
+                    Quantity = slot->Quantity,
+                    IsHq = slot->IsHighQuality(),
+                    SpiritbondOrCollectability = slot->SpiritbondOrCollectability,
+                    Condition = slot->Condition,
+                    MateriaIds = materiaIds,
+                    MateriaGrades = materiaGrades,
+                    StainIds = stainIds,
+                    GlamourId = slot->GlamourId,
+                    CrafterContentId = slot->CrafterContentId,
+                    Flags = (CoreItemFlags)(int)slot->Flags,
+                    CapturedAtUtc = nowUtc,
+                };
+
+                var identityKey = _identityService.ComputeIdentityKey(stack, itemInfo.MaxStackSize);
+                items.Add(new ItemStack
+                {
+                    ContainerId = stack.ContainerId,
+                    SubContainerKey = stack.SubContainerKey,
+                    SlotIndex = stack.SlotIndex,
+                    ItemId = stack.ItemId,
+                    Quantity = stack.Quantity,
+                    IsHq = stack.IsHq,
+                    SpiritbondOrCollectability = stack.SpiritbondOrCollectability,
+                    Condition = stack.Condition,
+                    MateriaIds = stack.MateriaIds,
+                    MateriaGrades = stack.MateriaGrades,
+                    StainIds = stack.StainIds,
+                    GlamourId = stack.GlamourId,
+                    CrafterContentId = stack.CrafterContentId,
+                    Flags = stack.Flags,
+                    CapturedAtUtc = stack.CapturedAtUtc,
+                    IdentityKey = identityKey,
+                });
+            }
+        }
+
+        return new ContainerSnapshot
+        {
+            ContainerId = descriptor.ContainerId,
+            DisplayName = descriptor.DisplayName,
+            Type = descriptor.Type,
+            Capacity = descriptor.Capacity,
+            IsAvailable = descriptor.IsAvailable,
+            Access = ContainerAccess.Live,
+            Capabilities = descriptor.Capabilities,
+            RetainerId = descriptor.RetainerId,
+            IsPaidRetainer = descriptor.IsPaidRetainer,
+            CapturedAtUtc = nowUtc,
+            IsLiveCapture = true,
+            Items = items,
+        };
+    }
+
+    private static void DiscoverRetainers(InventoryManager* invManager, List<ContainerDescriptor> result)
+    {
+        var retainerManager = RetainerManager.Instance();
+        if (retainerManager == null || !retainerManager->IsReady)
+        {
+            return;
+        }
+
+        var activeRetainer = retainerManager->GetActiveRetainer();
+        var activeRetainerId = activeRetainer != null ? activeRetainer->RetainerId : 0UL;
+        var count = retainerManager->GetRetainerCount();
+
+        for (uint i = 0; i < count; i++)
+        {
+            var retainer = retainerManager->GetRetainerBySortedIndex(i);
+            if (retainer == null || retainer->RetainerId == 0)
+            {
+                continue;
+            }
+
+            var retainerId = retainer->RetainerId;
+            var name = string.IsNullOrWhiteSpace(retainer->NameString)
+                ? $"Retainer {i + 1}"
+                : retainer->NameString;
+
+            var isCurrentActive = activeRetainerId == retainerId;
+            var pagesLoaded = isCurrentActive && AreAllLoaded(invManager, RetainerBags);
+            var canReadInv = retainer->Available && pagesLoaded;
+
+            result.Add(new ContainerDescriptor
+            {
+                ContainerId = $"retainer:{retainerId}",
+                DisplayName = name,
+                Type = ContainerType.Retainer,
+                Capacity = pagesLoaded ? MeasureCapacity(invManager, RetainerBags, fallback: 175) : 175,
+                Access = !retainer->Available
+                    ? ContainerAccess.Inaccessible
+                    : (canReadInv ? ContainerAccess.Live : ContainerAccess.BellRequired),
+                Capabilities = canReadInv
+                    ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached
+                    : ContainerCapabilities.ReadCached,
+                IsAvailable = retainer->Available,
+                CanReadLive = canReadInv,
+                RetainerId = retainerId,
+                IsPaidRetainer = null,
+            });
+
+            var marketLoaded = isCurrentActive && IsContainerLoaded(invManager, InventoryType.RetainerMarket);
+            var canReadMarket = retainer->Available && marketLoaded;
+
+            result.Add(new ContainerDescriptor
+            {
+                ContainerId = $"retainer_market:{retainerId}",
+                DisplayName = $"{name} (Market Listings)",
+                Type = ContainerType.RetainerMarket,
+                Capacity = 20,
+                Access = !retainer->Available
+                    ? ContainerAccess.Inaccessible
+                    : (canReadMarket ? ContainerAccess.Live : ContainerAccess.BellRequired),
+                Capabilities = canReadMarket
+                    ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached
+                    : ContainerCapabilities.ReadCached,
+                IsAvailable = retainer->Available,
+                CanReadLive = canReadMarket,
+                RetainerId = retainerId,
+                IsPaidRetainer = null,
+            });
+        }
+    }
+
+    private static ContainerDescriptor CreateUnsupportedDescriptor(
+        string id,
+        string name,
+        ContainerType type,
+        int capacity,
+        ContainerCapabilities extraCaps = ContainerCapabilities.None)
+    {
+        return new ContainerDescriptor
+        {
+            ContainerId = id,
+            DisplayName = name,
+            Type = type,
+            Capacity = capacity,
+            Access = ContainerAccess.Unknown,
+            Capabilities = extraCaps,
+            IsAvailable = false,
+            CanReadLive = false,
+        };
+    }
+
+    private static bool AreAllLoaded(InventoryManager* invManager, InventoryType[] types)
+    {
+        foreach (var type in types)
+        {
+            if (!IsContainerLoaded(invManager, type))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsContainerLoaded(InventoryManager* invManager, InventoryType type)
+    {
+        var container = invManager->GetInventoryContainer(type);
+        return container != null && container->IsLoaded;
+    }
+
+    private static int MeasureCapacity(InventoryManager* invManager, InventoryType[] types, int fallback)
+    {
+        var total = 0;
+        foreach (var type in types)
+        {
+            var container = invManager->GetInventoryContainer(type);
+            if (container == null || !container->IsLoaded)
+            {
+                return fallback;
+            }
+            total += container->Size;
+        }
+        return total > 0 ? total : fallback;
+    }
+}

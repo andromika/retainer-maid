@@ -1,0 +1,11 @@
+# Build artifacts
+bin/
+obj/
+out/
+.vs/
+*.user
+*.suo
+*.db
+*.db-shm
+*.db-wal
+packages.lock.json

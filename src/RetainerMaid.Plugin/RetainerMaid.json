@@ -1,0 +1,16 @@
+{
+  "Author": "Retainer Maid Contributors",
+  "Name": "Retainer Maid",
+  "InternalName": "RetainerMaid",
+  "AssemblyVersion": "0.1.0.0",
+  "Description": "Read-only FFXIV inventory scanner and organizer foundation with per-character SQLite snapshots, freshness tracking, and Lumina item enrichment.",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "Tags": [
+    "inventory",
+    "retainer",
+    "organizer",
+    "utility"
+  ],
+  "Punchline": "Read-only FFXIV inventory scanner and organizer foundation."
+}

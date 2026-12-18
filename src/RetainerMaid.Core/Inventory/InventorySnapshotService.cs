@@ -1,0 +1,209 @@
+using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Logging;
+using RetainerMaid.Core.Persistence;
+
+namespace RetainerMaid.Core.Inventory;
+
+public sealed class ContainerStateEntry
+{
+    public required ContainerSnapshot Snapshot { get; init; }
+    public required SnapshotFreshness Freshness { get; init; }
+}
+
+public sealed class CharacterInventoryState
+{
+    public required ulong CharacterContentId { get; init; }
+    public required string CharacterName { get; init; }
+    public required string HomeWorld { get; init; }
+    public required DateTimeOffset EvaluatedAtUtc { get; init; }
+    public IReadOnlyList<ContainerStateEntry> Containers { get; init; } = [];
+
+    public int TotalIndexedStacks => Containers.Sum(c => c.Snapshot.Items.Count);
+    public int TotalItemQuantity => Containers.Sum(c => c.Snapshot.Items.Sum(i => i.Quantity));
+    public int TotalKnownCapacity => Containers.Where(c => c.Snapshot.Capacity > 0).Sum(c => c.Snapshot.Capacity);
+}
+
+public interface IInventorySnapshotService
+{
+    CharacterInventoryState ScanAndPersist(DateTimeOffset nowUtc);
+    CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, DateTimeOffset nowUtc);
+}
+
+public sealed class InventorySnapshotService : IInventorySnapshotService
+{
+    private readonly IInventoryDiscoveryService _discovery;
+    private readonly ISnapshotRepository _repository;
+    private readonly FreshnessSettings _freshnessSettings;
+    private readonly ILogSink _log;
+
+    public InventorySnapshotService(
+        IInventoryDiscoveryService discovery,
+        ISnapshotRepository repository,
+        FreshnessSettings freshnessSettings,
+        ILogSink? log = null)
+    {
+        _discovery = discovery ?? throw new ArgumentNullException(nameof(discovery));
+        _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+        _freshnessSettings = freshnessSettings ?? throw new ArgumentNullException(nameof(freshnessSettings));
+        _log = log ?? NullLogSink.Instance;
+    }
+
+    public CharacterInventoryState ScanAndPersist(DateTimeOffset nowUtc)
+    {
+        if (!_discovery.IsCharacterLoaded || _discovery.CurrentCharacterContentId == 0)
+        {
+            return new CharacterInventoryState
+            {
+                CharacterContentId = 0,
+                CharacterName = string.Empty,
+                HomeWorld = string.Empty,
+                EvaluatedAtUtc = nowUtc,
+                Containers = [],
+            };
+        }
+
+        var charId = _discovery.CurrentCharacterContentId;
+        var charName = _discovery.CurrentCharacterName;
+        var homeWorld = _discovery.CurrentHomeWorld;
+
+        var cachedById = _repository
+            .LoadCharacterSnapshots(charId)
+            .ToDictionary(s => s.ContainerId, StringComparer.Ordinal);
+
+        var discovered = _discovery.DiscoverContainers();
+        var liveIds = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new List<ContainerStateEntry>(discovered.Count);
+
+        foreach (var descriptor in discovered)
+        {
+            liveIds.Add(descriptor.ContainerId);
+
+            if (descriptor.CanReadLive)
+            {
+                var liveSnapshot = _discovery.CaptureLiveSnapshot(descriptor.ContainerId, nowUtc);
+                if (liveSnapshot is not null)
+                {
+                    _repository.SaveContainerSnapshot(charId, charName, homeWorld, liveSnapshot);
+                    cachedById[descriptor.ContainerId] = liveSnapshot;
+                    entries.Add(new ContainerStateEntry
+                    {
+                        Snapshot = liveSnapshot,
+                        Freshness = SnapshotFreshnessCalculator.ComputeFreshness(liveSnapshot, nowUtc, _freshnessSettings),
+                    });
+                    continue;
+                }
+            }
+
+            // CRITICAL INVARIANT: Never wipe cached items for closed, unloaded, or lapsed containers.
+            _repository.UpdateContainerAvailability(charId, charName, homeWorld, descriptor);
+
+            if (cachedById.TryGetValue(descriptor.ContainerId, out var cached))
+            {
+                var merged = new ContainerSnapshot
+                {
+                    ContainerId = descriptor.ContainerId,
+                    DisplayName = descriptor.DisplayName,
+                    Type = descriptor.Type,
+                    Capacity = descriptor.Capacity,
+                    IsAvailable = descriptor.IsAvailable,
+                    Access = descriptor.Access,
+                    Capabilities = descriptor.Capabilities,
+                    RetainerId = descriptor.RetainerId,
+                    IsPaidRetainer = descriptor.IsPaidRetainer,
+                    CapturedAtUtc = cached.CapturedAtUtc,
+                    IsLiveCapture = false,
+                    Items = cached.Items,
+                };
+
+                entries.Add(new ContainerStateEntry
+                {
+                    Snapshot = merged,
+                    Freshness = SnapshotFreshnessCalculator.ComputeFreshness(merged, nowUtc, _freshnessSettings),
+                });
+            }
+            else
+            {
+                var placeholder = new ContainerSnapshot
+                {
+                    ContainerId = descriptor.ContainerId,
+                    DisplayName = descriptor.DisplayName,
+                    Type = descriptor.Type,
+                    Capacity = descriptor.Capacity,
+                    IsAvailable = descriptor.IsAvailable,
+                    Access = descriptor.Access,
+                    Capabilities = descriptor.Capabilities,
+                    RetainerId = descriptor.RetainerId,
+                    IsPaidRetainer = descriptor.IsPaidRetainer,
+                    CapturedAtUtc = null,
+                    IsLiveCapture = false,
+                    Items = [],
+                };
+
+                entries.Add(new ContainerStateEntry
+                {
+                    Snapshot = placeholder,
+                    Freshness = SnapshotFreshness.Unknown,
+                });
+            }
+        }
+
+        // Preserve any previously persisted containers (e.g. historical retainers not returned by discovery)
+        foreach (var leftover in cachedById.Values)
+        {
+            if (liveIds.Contains(leftover.ContainerId))
+            {
+                continue;
+            }
+
+            entries.Add(new ContainerStateEntry
+            {
+                Snapshot = leftover,
+                Freshness = SnapshotFreshnessCalculator.ComputeFreshness(leftover, nowUtc, _freshnessSettings),
+            });
+        }
+
+        _log.Debug($"Scanned character {charName}@{homeWorld} ({charId}): {entries.Count} containers.");
+
+        return new CharacterInventoryState
+        {
+            CharacterContentId = charId,
+            CharacterName = charName,
+            HomeWorld = homeWorld,
+            EvaluatedAtUtc = nowUtc,
+            Containers = entries,
+        };
+    }
+
+    public CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, DateTimeOffset nowUtc)
+    {
+        if (characterContentId == 0)
+        {
+            return new CharacterInventoryState
+            {
+                CharacterContentId = 0,
+                CharacterName = string.Empty,
+                HomeWorld = string.Empty,
+                EvaluatedAtUtc = nowUtc,
+                Containers = [],
+            };
+        }
+
+        var cached = _repository.LoadCharacterSnapshots(characterContentId);
+        var entries = cached
+            .Select(s => new ContainerStateEntry
+            {
+                Snapshot = s,
+                Freshness = SnapshotFreshnessCalculator.ComputeFreshness(s, nowUtc, _freshnessSettings),
+            })
+            .ToList();
+
+        return new CharacterInventoryState
+        {
+            CharacterContentId = characterContentId,
+            CharacterName = characterName,
+            HomeWorld = homeWorld,
+            EvaluatedAtUtc = nowUtc,
+            Containers = entries,
+        };
+    }
+}

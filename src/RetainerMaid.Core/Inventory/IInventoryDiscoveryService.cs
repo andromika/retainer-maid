@@ -1,0 +1,16 @@
+namespace RetainerMaid.Core.Inventory;
+
+/// <summary>
+/// Game-side inventory discovery and live read-only snapshot capture abstraction.
+/// Implemented by DalamudInventoryAdapter in the Plugin assembly.
+/// </summary>
+public interface IInventoryDiscoveryService
+{
+    bool IsCharacterLoaded { get; }
+    ulong CurrentCharacterContentId { get; }
+    string CurrentCharacterName { get; }
+    string CurrentHomeWorld { get; }
+
+    IReadOnlyList<ContainerDescriptor> DiscoverContainers();
+    ContainerSnapshot? CaptureLiveSnapshot(string containerId, DateTimeOffset nowUtc);
+}
