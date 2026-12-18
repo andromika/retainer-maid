@@ -1,0 +1,133 @@
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Validation;
+
+namespace RetainerMaid.Core.Planning;
+
+public enum StorageTier
+{
+    Excluded = 0,
+    Tier0_PlayerInventory = 1,
+    Tier0_5_Saddlebag = 2,
+    Tier1_FreeRetainer = 3,
+    Tier2_PaidRetainer = 4,
+}
+
+public sealed class RetainerRoleConfig
+{
+    public required string ContainerId { get; init; }
+    public required string RoleName { get; init; }
+    public StorageTier Tier { get; init; } = StorageTier.Tier1_FreeRetainer;
+    public int Priority { get; init; } = 100;
+    public bool ExcludedFromPlanning { get; init; }
+    public double MaxUtilization { get; init; } = 0.95;
+    public HashSet<ItemDisposition> PreferredDispositions { get; init; } = [];
+    public HashSet<string> PreferredUiCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class PlanningSettings
+{
+    public int PlayerInventoryFreeSlotReserve { get; set; } = 35;
+    public double DefaultMaxUtilization { get; set; } = 0.95;
+    public bool AllowPaidRetainerFallbackToFree { get; set; } = true;
+    public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
+
+    public double WeightMove { get; set; } = 1.0;
+    public double WeightRetainerVisit { get; set; } = 3.0;
+    public double WeightStaging { get; set; } = 0.5;
+}
+
+public enum PlannedChangeKind
+{
+    Unchanged = 0,
+    Protected = 1,
+    Moved = 2,
+    Consolidated = 3,
+    PlannedNpcSale = 4,
+}
+
+public sealed class PlannedItemPlacement
+{
+    public required ItemStack OriginalStack { get; init; }
+    public required string SourceContainerId { get; init; }
+    public required string TargetContainerId { get; init; }
+    public int PlannedQuantity { get; init; }
+    public PlannedChangeKind ChangeKind { get; init; }
+    public ItemDisposition Disposition { get; init; }
+    public string Reason { get; init; } = string.Empty;
+    public bool IsProtected { get; init; }
+    public string? ConsolidateIntoSlotKey { get; init; }
+}
+
+public sealed class PlannedContainerSummary
+{
+    public required string ContainerId { get; init; }
+    public required string DisplayName { get; init; }
+    public required ContainerType Type { get; init; }
+    public required StorageTier Tier { get; init; }
+    public required bool IsAvailable { get; init; }
+    public required int Capacity { get; init; }
+    public required int EffectiveCapacity { get; init; }
+    public required int OriginalOccupiedSlots { get; init; }
+    public required int PlannedOccupiedSlots { get; init; }
+    public required int IncomingCount { get; init; }
+    public required int OutgoingCount { get; init; }
+    public required SnapshotFreshness Freshness { get; init; }
+}
+
+public sealed class ProposedLayout
+{
+    public required ulong CharacterContentId { get; init; }
+    public required DateTimeOffset GeneratedAtUtc { get; init; }
+    public IReadOnlyList<PlannedContainerSummary> Containers { get; init; } = [];
+    public IReadOnlyList<PlannedItemPlacement> Placements { get; init; } = [];
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public int PhysicalMoveCount { get; init; }
+    public int ConsolidationCount { get; init; }
+    public int SlotsFreedByConsolidation { get; init; }
+    public int PlannedNpcSaleCount { get; init; }
+    public int RetainerVisitCount { get; init; }
+}
+
+public enum MoveOperationKind
+{
+    DirectMove = 0,
+    ConsolidateMerge = 1,
+    StageToPlayer = 2,
+    DepositFromPlayer = 3,
+}
+
+public sealed class MoveOperation
+{
+    public required string OperationId { get; init; }
+    public required MoveOperationKind Kind { get; init; }
+    public required uint ItemId { get; init; }
+    public required string IdentityKey { get; init; }
+    public required int Quantity { get; init; }
+    public required string SourceContainerId { get; init; }
+    public required string SourceSubContainerKey { get; init; }
+    public required int SourceSlotIndex { get; init; }
+    public required string DestinationContainerId { get; init; }
+    public ulong? RequiredRetainerId { get; init; }
+    public IReadOnlyList<string> DependsOnOperationIds { get; init; } = [];
+    public int WaveIndex { get; init; }
+    public string Reason { get; init; } = string.Empty;
+}
+
+public sealed class MoveGraph
+{
+    public IReadOnlyList<MoveOperation> Operations { get; init; } = [];
+    public IReadOnlyList<ulong> RetainersToVisit { get; init; } = [];
+    public int InitialFreePlayerSlots { get; init; }
+    public int PeakStagingSlotsUsed { get; init; }
+    public bool IsFeasible { get; init; }
+    public string? InfeasibilityReason { get; init; }
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+}
+
+public sealed class ReorganizationPlan
+{
+    public required ProposedLayout Layout { get; init; }
+    public required MoveGraph MoveGraph { get; init; }
+    public required PlanValidationResult Validation { get; init; }
+}

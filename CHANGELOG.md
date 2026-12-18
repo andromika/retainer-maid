@@ -4,6 +4,14 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.4.0-dev] - 2026-12-18
+
+### Added (M4 — Layout Optimization, MoveGraph & Feasibility Validation)
+- **Planning** *(Implemented & Tested)*: `PlanningSettings`, `RetainerRoleConfig`, storage tiers (`Tier0`..`Tier2`), `LayoutOptimizationService` (inertia-weighted assignment, stack consolidation, paid-to-free retainer fallback, unavailable retainer exclusion, capacity enforcement).
+- **MoveGraph** *(Implemented & Tested)*: `MoveGraphService` with wave-ordered scheduling, `PlayerInventory` staging-space decomposition (`StageToPlayer` -> `DepositFromPlayer`), retainer visit tracking, peak staging calculation, and deadlock/insufficient-staging detection.
+- **Validation** *(Implemented & Tested)*: `PlanValidationService` independently verifying protected items, container availability/mutability, DAG acyclicity, intermediate and final capacities, quantity conservation, and freshness warnings.
+- **Synthetic Fixtures & Tests**: 8 new tests covering inertia, consolidation, lapsed retainers, full containers, cross-retainer staging, wave-0 staging relief, infeasible full-inventory plans, and validator rejection of malformed/cyclic graphs.
+
 ## [0.3.0-dev] - 2026-12-18
 
 ### Added (M3 — Business Rules & Disposition Engine)

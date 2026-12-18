@@ -36,8 +36,8 @@ RetainerMaid.sln
 | Ownership (unlocks, Armoire, Glamour Dresser, gearsets, duplicates) | `RetainerMaid.Core/Ownership` + `Plugin/Services/DalamudOwnershipProbe` | **Implemented & Tested** (Core logic & cache tests) / **Awaiting In-Game Verification** (Probe) |
 | Classification (ordered non-exclusive rules P0–P10 + custom rules) | `RetainerMaid.Core/Classification` + `Configuration/RuleSettings` | **Implemented & Tested** |
 | Disposition (explainable recommendations + overrides) | `RetainerMaid.Core/Disposition` + `Persistence/item_overrides` | **Implemented & Tested** |
-| Planning (layout optimizer, MoveGraph, staging) | — | **Not implemented** (M4) |
-| Validation (safety & feasibility checks) | — | **Not implemented** (M4/M6) |
+| Planning (layout optimizer, MoveGraph, staging) | `RetainerMaid.Core/Planning` | **Implemented & Tested** (UI Planner integration pending M5) |
+| Validation (safety & feasibility checks) | `RetainerMaid.Core/Validation` | **Implemented & Tested** |
 | Execution (simulation backend, state machine, NPC selling) | — | **Not implemented** (M6–M8) |
 
 ## 3. Architectural Boundaries

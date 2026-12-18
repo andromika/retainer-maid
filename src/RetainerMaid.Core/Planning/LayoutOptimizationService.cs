@@ -1,0 +1,552 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+
+namespace RetainerMaid.Core.Planning;
+
+public interface ILayoutOptimizationService
+{
+    ProposedLayout GenerateLayout(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        PlanningSettings settings,
+        DateTimeOffset nowUtc);
+}
+
+public sealed class LayoutOptimizationService : ILayoutOptimizationService
+{
+    public ProposedLayout GenerateLayout(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        PlanningSettings settings,
+        DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(metadataService);
+        ArgumentNullException.ThrowIfNull(dispositions);
+        ArgumentNullException.ThrowIfNull(overrides);
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var warnings = new List<string>();
+        var containerMeta = ClassifyContainers(state, settings, warnings);
+
+        var allSlots = state.Containers
+            .SelectMany(c => c.Snapshot.Items.Select(item => new SlotEntry(
+                c,
+                item,
+                Core.Ownership.OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex))))
+            .ToList();
+
+        var distinctIds = allSlots.Select(s => s.Item.ItemId).Distinct().ToList();
+        var metadataById = metadataService.GetItemMetadataBatch(distinctIds);
+
+        var placements = new Dictionary<string, PlannedItemPlacement>(allSlots.Count, StringComparer.Ordinal);
+        var plannedSlotsUsed = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
+        var movableSlots = new List<MovableSlot>();
+
+        // Step 1: Lock fixed, protected, NPC sale, and non-movable items in place.
+        foreach (var slot in allSlots)
+        {
+            var cInfo = containerMeta[slot.Entry.Snapshot.ContainerId];
+            dispositions.TryGetValue(slot.SlotKey, out var decision);
+            overrides.TryGetValue(slot.Item.ItemId, out var userOverride);
+            metadataById.TryGetValue(slot.Item.ItemId, out var itemMeta);
+
+            var dispAction = decision?.Action ?? ItemDisposition.Unknown;
+            var isProtected = dispAction == ItemDisposition.OffLimits
+                || (decision?.Classification.HasTag(ClassificationTags.Protected) == true);
+
+            if (cInfo.Tier == StorageTier.Excluded || isProtected)
+            {
+                placements[slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = slot.Item,
+                    SourceContainerId = cInfo.ContainerId,
+                    TargetContainerId = cInfo.ContainerId,
+                    PlannedQuantity = slot.Item.Quantity,
+                    ChangeKind = isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
+                    Disposition = dispAction,
+                    Reason = isProtected ? "Protected item locked in current location." : "Container is excluded/unavailable.",
+                    IsProtected = isProtected,
+                };
+                plannedSlotsUsed[cInfo.ContainerId]++;
+                continue;
+            }
+
+            if (dispAction == ItemDisposition.PrepareForNpcSale)
+            {
+                placements[slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = slot.Item,
+                    SourceContainerId = cInfo.ContainerId,
+                    TargetContainerId = cInfo.ContainerId,
+                    PlannedQuantity = slot.Item.Quantity,
+                    ChangeKind = PlannedChangeKind.PlannedNpcSale,
+                    Disposition = dispAction,
+                    Reason = decision?.Reason ?? "Queued for NPC sale review.",
+                    IsProtected = false,
+                };
+                plannedSlotsUsed[cInfo.ContainerId]++;
+                continue;
+            }
+
+            var hasValidPin = !string.IsNullOrWhiteSpace(userOverride?.PinnedContainerId)
+                && containerMeta.TryGetValue(userOverride.PinnedContainerId, out var pinnedMeta)
+                && pinnedMeta.Tier != StorageTier.Excluded;
+
+            var isStaticDisposition = dispAction is ItemDisposition.Unknown
+                or ItemDisposition.ReviewOwnership
+                or ItemDisposition.ReviewManually
+                or ItemDisposition.AdvisoryOnly
+                or ItemDisposition.Keep;
+
+            if (isStaticDisposition && !hasValidPin)
+            {
+                placements[slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = slot.Item,
+                    SourceContainerId = cInfo.ContainerId,
+                    TargetContainerId = cInfo.ContainerId,
+                    PlannedQuantity = slot.Item.Quantity,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                    Disposition = dispAction,
+                    Reason = decision?.Reason ?? "Preserved in current container.",
+                    IsProtected = false,
+                };
+                plannedSlotsUsed[cInfo.ContainerId]++;
+                continue;
+            }
+
+            movableSlots.Add(new MovableSlot(
+                slot,
+                cInfo,
+                itemMeta,
+                decision,
+                hasValidPin ? userOverride!.PinnedContainerId : null));
+        }
+
+        var slotsFreedByConsolidation = 0;
+        var remainingMovable = new List<MovableSlot>();
+
+        // Step 2: Stack Consolidation Analysis (for stackable movable items)
+        var identityGroups = movableSlots
+            .GroupBy(m => string.IsNullOrEmpty(m.Slot.Item.IdentityKey)
+                ? $"item:{m.Slot.Item.ItemId}:{(m.Slot.Item.IsHq ? 1 : 0)}"
+                : m.Slot.Item.IdentityKey, StringComparer.Ordinal)
+            .ToList();
+
+        foreach (var group in identityGroups)
+        {
+            var members = group.ToList();
+            var maxStack = members[0].Metadata?.StackSize ?? 1;
+            var isPlainStackable = maxStack > 1
+                && members[0].Slot.Item.IdentityKey.StartsWith("stack:", StringComparison.Ordinal);
+
+            if (!isPlainStackable || members.Count <= 1)
+            {
+                remainingMovable.AddRange(members);
+                continue;
+            }
+
+            var totalQty = members.Sum(m => m.Slot.Item.Quantity);
+            var neededSlots = (totalQty + maxStack - 1) / maxStack;
+            if (neededSlots >= members.Count)
+            {
+                remainingMovable.AddRange(members);
+                continue;
+            }
+
+            // Pick target container for consolidation using inertia (prefer container holding largest qty)
+            var primary = members[0];
+            var candidateIds = BuildCandidateContainerIds(primary, containerMeta, settings);
+            var targetId = ChooseConsolidationTarget(members, candidateIds, containerMeta, plannedSlotsUsed, neededSlots);
+
+            if (targetId is null)
+            {
+                remainingMovable.AddRange(members);
+                continue;
+            }
+
+            var anchorSlotKey = members
+                .Where(m => string.Equals(m.Container.ContainerId, targetId, StringComparison.Ordinal))
+                .OrderByDescending(m => m.Slot.Item.Quantity)
+                .Select(m => m.Slot.SlotKey)
+                .FirstOrDefault() ?? members[0].Slot.SlotKey;
+
+            plannedSlotsUsed[targetId] += neededSlots;
+            slotsFreedByConsolidation += members.Count - neededSlots;
+
+            foreach (var member in members)
+            {
+                var sameContainer = string.Equals(member.Container.ContainerId, targetId, StringComparison.Ordinal);
+                var isAnchor = string.Equals(member.Slot.SlotKey, anchorSlotKey, StringComparison.Ordinal);
+
+                var changeKind = (sameContainer && isAnchor)
+                    ? PlannedChangeKind.Unchanged
+                    : PlannedChangeKind.Consolidated;
+
+                placements[member.Slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = member.Slot.Item,
+                    SourceContainerId = member.Container.ContainerId,
+                    TargetContainerId = targetId,
+                    PlannedQuantity = member.Slot.Item.Quantity,
+                    ChangeKind = changeKind,
+                    Disposition = member.Decision?.Action ?? ItemDisposition.Consolidate,
+                    Reason = isAnchor && sameContainer
+                        ? $"Consolidation anchor in {containerMeta[targetId].DisplayName}."
+                        : $"Consolidate stack into {containerMeta[targetId].DisplayName} ({members.Count} -> {neededSlots} slot(s)).",
+                    IsProtected = false,
+                    ConsolidateIntoSlotKey = isAnchor ? null : anchorSlotKey,
+                };
+            }
+        }
+
+        // Step 3: Inertia Pass — keep items already in an acceptable target container.
+        var needsRelocation = new List<MovableSlot>();
+        foreach (var item in remainingMovable)
+        {
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
+            if (candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta))
+            {
+                plannedSlotsUsed[item.Container.ContainerId]++;
+                placements[item.Slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = item.Slot.Item,
+                    SourceContainerId = item.Container.ContainerId,
+                    TargetContainerId = item.Container.ContainerId,
+                    PlannedQuantity = item.Slot.Item.Quantity,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                    Disposition = item.Decision?.Action ?? ItemDisposition.Keep,
+                    Reason = "Already in optimal storage tier (inertia preserved).",
+                    IsProtected = false,
+                };
+            }
+            else
+            {
+                needsRelocation.Add(item);
+            }
+        }
+
+        // Track pending outgoing counts so we never over-commit a container whose own item might fail to relocate.
+        var pendingOutgoingByContainer = needsRelocation
+            .GroupBy(m => m.Container.ContainerId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+        // Step 4: Relocate remaining items where capacity allows.
+        foreach (var item in needsRelocation)
+        {
+            var sourceId = item.Container.ContainerId;
+            pendingOutgoingByContainer[sourceId]--;
+
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
+            string? chosenTarget = null;
+
+            foreach (var candidateId in candidates)
+            {
+                if (string.Equals(candidateId, sourceId, StringComparison.Ordinal))
+                {
+                    chosenTarget = sourceId;
+                    break;
+                }
+
+                var targetMeta = containerMeta[candidateId];
+                var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
+                var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
+
+                if (projectedInTarget < targetMeta.EffectiveCapacity && projectedInTarget < targetMeta.Capacity)
+                {
+                    chosenTarget = candidateId;
+                    break;
+                }
+            }
+
+            if (chosenTarget is null)
+            {
+                chosenTarget = sourceId;
+                warnings.Add($"No capacity available in target tier for item #{item.Slot.Item.ItemId}; kept in {item.Container.DisplayName}.");
+            }
+
+            plannedSlotsUsed[chosenTarget]++;
+            var moved = !string.Equals(chosenTarget, sourceId, StringComparison.Ordinal);
+
+            placements[item.Slot.SlotKey] = new PlannedItemPlacement
+            {
+                OriginalStack = item.Slot.Item,
+                SourceContainerId = sourceId,
+                TargetContainerId = chosenTarget,
+                PlannedQuantity = item.Slot.Item.Quantity,
+                ChangeKind = moved ? PlannedChangeKind.Moved : PlannedChangeKind.Unchanged,
+                Disposition = item.Decision?.Action ?? ItemDisposition.Keep,
+                Reason = moved
+                    ? $"Relocate from {item.Container.DisplayName} to {containerMeta[chosenTarget].DisplayName} ({item.Decision?.Action})."
+                    : $"Retained in {item.Container.DisplayName} (no target capacity).",
+                IsProtected = false,
+            };
+        }
+
+        // Step 5: Build Summaries & Metrics
+        var orderedPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
+
+        var containerSummaries = state.Containers.Select(entry =>
+        {
+            var meta = containerMeta[entry.Snapshot.ContainerId];
+            var incoming = orderedPlacements.Count(p =>
+                string.Equals(p.TargetContainerId, meta.ContainerId, StringComparison.Ordinal)
+                && !string.Equals(p.SourceContainerId, meta.ContainerId, StringComparison.Ordinal));
+            var outgoing = orderedPlacements.Count(p =>
+                string.Equals(p.SourceContainerId, meta.ContainerId, StringComparison.Ordinal)
+                && !string.Equals(p.TargetContainerId, meta.ContainerId, StringComparison.Ordinal));
+
+            return new PlannedContainerSummary
+            {
+                ContainerId = meta.ContainerId,
+                DisplayName = meta.DisplayName,
+                Type = meta.Type,
+                Tier = meta.Tier,
+                IsAvailable = meta.IsAvailable,
+                Capacity = meta.Capacity,
+                EffectiveCapacity = meta.EffectiveCapacity,
+                OriginalOccupiedSlots = entry.Snapshot.Items.Count,
+                PlannedOccupiedSlots = plannedSlotsUsed[meta.ContainerId],
+                IncomingCount = incoming,
+                OutgoingCount = outgoing,
+                Freshness = entry.Freshness,
+            };
+        }).ToList();
+
+        var physicalMoves = orderedPlacements.Count(p =>
+            p.ChangeKind == PlannedChangeKind.Moved
+            || (p.ChangeKind == PlannedChangeKind.Consolidated && !string.Equals(p.SourceContainerId, p.TargetContainerId, StringComparison.Ordinal)));
+
+        var consolidationOps = orderedPlacements.Count(p => p.ChangeKind == PlannedChangeKind.Consolidated);
+        var npcSales = orderedPlacements.Count(p => p.ChangeKind == PlannedChangeKind.PlannedNpcSale);
+
+        var touchedRetainerIds = orderedPlacements
+            .Where(p => p.ChangeKind is PlannedChangeKind.Moved or PlannedChangeKind.Consolidated)
+            .SelectMany(p => new[] { p.SourceContainerId, p.TargetContainerId })
+            .Distinct(StringComparer.Ordinal)
+            .Count(id => containerMeta.TryGetValue(id, out var m) && m.Type == ContainerType.Retainer);
+
+        return new ProposedLayout
+        {
+            CharacterContentId = state.CharacterContentId,
+            GeneratedAtUtc = nowUtc,
+            Containers = containerSummaries,
+            Placements = orderedPlacements,
+            Warnings = warnings.Distinct(StringComparer.Ordinal).ToList(),
+            PhysicalMoveCount = physicalMoves,
+            ConsolidationCount = consolidationOps,
+            SlotsFreedByConsolidation = slotsFreedByConsolidation,
+            PlannedNpcSaleCount = npcSales,
+            RetainerVisitCount = touchedRetainerIds,
+        };
+    }
+
+    private static Dictionary<string, ContainerMeta> ClassifyContainers(
+        CharacterInventoryState state,
+        PlanningSettings settings,
+        List<string> warnings)
+    {
+        var map = new Dictionary<string, ContainerMeta>(StringComparer.Ordinal);
+        var availableRetainerIndex = 0;
+
+        foreach (var entry in state.Containers)
+        {
+            var snap = entry.Snapshot;
+            var id = snap.ContainerId;
+
+            if (snap.Type == ContainerType.PlayerInventory)
+            {
+                var eff = Math.Max(0, snap.Capacity - Math.Max(0, settings.PlayerInventoryFreeSlotReserve));
+                map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, StorageTier.Tier0_PlayerInventory, snap.IsAvailable, snap.Capacity, eff, 0, null);
+                continue;
+            }
+
+            if (snap.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
+            {
+                var plannable = snap.IsAvailable && snap.CapturedAtUtc.HasValue && snap.Capacity > 0;
+                if (!plannable && snap.Items.Count > 0)
+                {
+                    warnings.Add($"{snap.DisplayName} has no verified snapshot; excluded from planning.");
+                }
+
+                var eff = plannable ? Math.Min(snap.Capacity, (int)Math.Floor(snap.Capacity * settings.DefaultMaxUtilization)) : 0;
+                map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, plannable ? StorageTier.Tier0_5_Saddlebag : StorageTier.Excluded, snap.IsAvailable, snap.Capacity, eff, 50, null);
+                continue;
+            }
+
+            if (snap.Type == ContainerType.Retainer)
+            {
+                settings.RetainerRoles.TryGetValue(id, out var role);
+                var isExcluded = role?.ExcludedFromPlanning == true || !snap.IsAvailable || !snap.CapturedAtUtc.HasValue;
+
+                if (!snap.IsAvailable && snap.Items.Count > 0)
+                {
+                    warnings.Add($"Unavailable retainer '{snap.DisplayName}' holds {snap.Items.Count} cached stack(s); excluded from incoming/outgoing moves.");
+                }
+                else if (snap.IsAvailable && !snap.CapturedAtUtc.HasValue)
+                {
+                    warnings.Add($"Retainer '{snap.DisplayName}' has never been scanned at a Summoning Bell; excluded until scanned.");
+                }
+                else if (snap.IsAvailable && entry.Freshness is SnapshotFreshness.Cached or SnapshotFreshness.Stale)
+                {
+                    warnings.Add($"Retainer '{snap.DisplayName}' snapshot is {entry.Freshness}; live verification required before execution.");
+                }
+
+                if (isExcluded)
+                {
+                    map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, StorageTier.Excluded, snap.IsAvailable, snap.Capacity, 0, int.MaxValue, role);
+                    continue;
+                }
+
+                var tier = role?.Tier ?? (availableRetainerIndex < 2 ? StorageTier.Tier1_FreeRetainer : StorageTier.Tier2_PaidRetainer);
+                var prio = role?.Priority ?? (100 + availableRetainerIndex);
+                var maxUtil = role?.MaxUtilization ?? settings.DefaultMaxUtilization;
+                var eff = Math.Min(snap.Capacity, Math.Max(0, (int)Math.Floor(snap.Capacity * maxUtil)));
+
+                availableRetainerIndex++;
+                map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, tier, snap.IsAvailable, snap.Capacity, eff, prio, role);
+                continue;
+            }
+
+            map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, StorageTier.Excluded, snap.IsAvailable, snap.Capacity, 0, int.MaxValue, null);
+        }
+
+        return map;
+    }
+
+    private static List<string> BuildCandidateContainerIds(
+        MovableSlot slot,
+        Dictionary<string, ContainerMeta> containers,
+        PlanningSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(slot.PinnedContainerId)
+            && containers.TryGetValue(slot.PinnedContainerId, out var pinned)
+            && pinned.Tier != StorageTier.Excluded)
+        {
+            return [pinned.ContainerId];
+        }
+
+        var disp = slot.Decision?.Action ?? ItemDisposition.Keep;
+        var uiCat = slot.Metadata?.UiCategoryName ?? string.Empty;
+
+        var preferredTiers = disp switch
+        {
+            ItemDisposition.KeepAccessible => new[] { StorageTier.Tier0_PlayerInventory, StorageTier.Tier0_5_Saddlebag, StorageTier.Tier1_FreeRetainer },
+            ItemDisposition.MoveToSaddlebag => new[] { StorageTier.Tier0_5_Saddlebag, StorageTier.Tier0_PlayerInventory, StorageTier.Tier1_FreeRetainer },
+            ItemDisposition.PrepareForMarketBoard => new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer },
+            ItemDisposition.MoveToFreeRetainer => new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer },
+            ItemDisposition.MoveToPaidRetainer => settings.AllowPaidRetainerFallbackToFree
+                ? new[] { StorageTier.Tier2_PaidRetainer, StorageTier.Tier1_FreeRetainer }
+                : new[] { StorageTier.Tier2_PaidRetainer },
+            _ => new[] { StorageTier.Tier1_FreeRetainer, StorageTier.Tier2_PaidRetainer, StorageTier.Tier0_5_Saddlebag, StorageTier.Tier0_PlayerInventory },
+        };
+
+        var ordered = new List<string>();
+        foreach (var tier in preferredTiers)
+        {
+            var matching = containers.Values
+                .Where(c => c.Tier == tier)
+                .OrderByDescending(c => c.Role is not null && (c.Role.PreferredDispositions.Contains(disp) || (!string.IsNullOrEmpty(uiCat) && c.Role.PreferredUiCategories.Contains(uiCat))))
+                .ThenBy(c => c.Priority)
+                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                .Select(c => c.ContainerId);
+
+            ordered.AddRange(matching);
+        }
+
+        return ordered;
+    }
+
+    private static bool IsInertiaSatisfied(
+        MovableSlot slot,
+        List<string> candidates,
+        Dictionary<string, ContainerMeta> containers)
+    {
+        if (!string.IsNullOrWhiteSpace(slot.PinnedContainerId))
+        {
+            return string.Equals(slot.Container.ContainerId, slot.PinnedContainerId, StringComparison.Ordinal);
+        }
+
+        var currentTier = slot.Container.Tier;
+        var primaryTier = containers[candidates[0]].Tier;
+
+        // If item is already in the primary desired tier (or in a matching role-configured container), keep it there!
+        if (currentTier == primaryTier)
+        {
+            return true;
+        }
+
+        // For paid-retainer items that fell back to Tier1 because no Tier2 exists, primaryTier is already Tier1.
+        // Conversely, if a Tier1/Tier2 item is currently sitting in Tier0 Player Inventory, do NOT satisfy inertia so it moves to retainer!
+        return false;
+    }
+
+    private static string? ChooseConsolidationTarget(
+        List<MovableSlot> members,
+        List<string> candidateIds,
+        Dictionary<string, ContainerMeta> containers,
+        Dictionary<string, int> plannedSlotsUsed,
+        int neededSlots)
+    {
+        var qtyByContainer = members
+            .GroupBy(m => m.Container.ContainerId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Sum(x => x.Slot.Item.Quantity), StringComparer.Ordinal);
+
+        // Prefer a candidate container that already holds the largest quantity (minimizing moves & visits)
+        var orderedCandidates = candidateIds
+            .OrderByDescending(id => qtyByContainer.GetValueOrDefault(id))
+            .ThenBy(id => candidateIds.IndexOf(id))
+            .ToList();
+
+        foreach (var id in orderedCandidates)
+        {
+            var meta = containers[id];
+            if (plannedSlotsUsed[id] + neededSlots <= meta.EffectiveCapacity && plannedSlotsUsed[id] + neededSlots <= meta.Capacity)
+            {
+                return id;
+            }
+        }
+
+        // Fallback to any non-excluded container currently holding the largest stack if all preferred tiers are full
+        foreach (var kvp in qtyByContainer.OrderByDescending(k => k.Value))
+        {
+            var meta = containers[kvp.Key];
+            if (meta.Tier != StorageTier.Excluded && plannedSlotsUsed[meta.ContainerId] + neededSlots <= meta.Capacity)
+            {
+                return meta.ContainerId;
+            }
+        }
+
+        return null;
+    }
+
+    private sealed record ContainerMeta(
+        string ContainerId,
+        string DisplayName,
+        ContainerType Type,
+        StorageTier Tier,
+        bool IsAvailable,
+        int Capacity,
+        int EffectiveCapacity,
+        int Priority,
+        RetainerRoleConfig? Role);
+
+    private sealed record SlotEntry(
+        ContainerStateEntry Entry,
+        ItemStack Item,
+        string SlotKey);
+
+    private sealed record MovableSlot(
+        SlotEntry Slot,
+        ContainerMeta Container,
+        ItemMetadata? Metadata,
+        DispositionDecision? Decision,
+        string? PinnedContainerId);
+}
