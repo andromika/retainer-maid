@@ -18,14 +18,14 @@ public enum MarketScope
 
 public sealed class MarketDataSettings
 {
-    public int MaxBatchSize { get; init; } = 100;
-    public int MaxRequestsPerSecond { get; init; } = 5;
-    public double HighVelocityThresholdPerDay { get; init; } = 10.0;
-    public TimeSpan HighVelocityCacheTtl { get; init; } = TimeSpan.FromHours(6);
-    public TimeSpan LowVelocityCacheTtl { get; init; } = TimeSpan.FromHours(24);
-    public bool AllowDataCenterFallback { get; init; } = true;
-    public int MaxRetryAttempts { get; init; } = 3;
-    public TimeSpan BaseRetryDelay { get; init; } = TimeSpan.FromSeconds(1);
+    public int MaxBatchSize { get; set; } = 100;
+    public int MaxRequestsPerSecond { get; set; } = 5;
+    public double HighVelocityThresholdPerDay { get; set; } = 10.0;
+    public TimeSpan HighVelocityCacheTtl { get; set; } = TimeSpan.FromHours(6);
+    public TimeSpan LowVelocityCacheTtl { get; set; } = TimeSpan.FromHours(24);
+    public bool AllowDataCenterFallback { get; set; } = true;
+    public int MaxRetryAttempts { get; set; } = 3;
+    public TimeSpan BaseRetryDelay { get; set; } = TimeSpan.FromSeconds(1);
 }
 
 public sealed class MarketPriceRecord

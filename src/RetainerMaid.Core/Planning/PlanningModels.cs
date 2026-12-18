@@ -59,6 +59,8 @@ public sealed class PlannedItemPlacement
     public ItemDisposition Disposition { get; init; }
     public string Reason { get; init; } = string.Empty;
     public bool IsProtected { get; init; }
+    public bool IsUserPinned { get; init; }
+    public int? PreferredTargetLinearSlot { get; init; }
     public string? ConsolidateIntoSlotKey { get; init; }
 }
 

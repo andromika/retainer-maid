@@ -1,0 +1,761 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Persistence;
+using RetainerMaid.Core.Validation;
+
+namespace RetainerMaid.Core.Planning;
+
+/// <summary>
+/// Manages the user's desired storage layout via stack/identity-based overrides,
+/// immediate drag-and-drop validation, Undo/Redo edit history, Reset to Proposal,
+/// snapshot-refresh ambiguity detection, and live MoveGraph + PlanValidation recomputation.
+/// </summary>
+public sealed class DesiredLayoutService
+{
+    private readonly ILayoutOptimizationService _layoutOptimizer;
+    private readonly IMoveGraphService _moveGraphService;
+    private readonly IPlanValidationService _planValidator;
+    private readonly IStackLayoutOverrideRepository? _repository;
+
+    private readonly Dictionary<string, StackLayoutOverride> _activeOverrides = new(StringComparer.Ordinal);
+    private readonly Stack<Dictionary<string, StackLayoutOverride>> _undoStack = new();
+    private readonly Stack<Dictionary<string, StackLayoutOverride>> _redoStack = new();
+
+    private CharacterInventoryState? _state;
+    private IMetadataService? _metadataService;
+    private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
+    private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
+    private PlanningSettings _planningSettings = new();
+    private IReadOnlyDictionary<uint, ItemUsageProfile>? _usageProfiles;
+    private ReorganizationPlan? _currentPlan;
+
+    public DesiredLayoutService(
+        ILayoutOptimizationService? layoutOptimizer = null,
+        IMoveGraphService? moveGraphService = null,
+        IPlanValidationService? planValidator = null,
+        IStackLayoutOverrideRepository? repository = null)
+    {
+        _layoutOptimizer = layoutOptimizer ?? new LayoutOptimizationService();
+        _moveGraphService = moveGraphService ?? new MoveGraphService();
+        _planValidator = planValidator ?? new PlanValidationService();
+        _repository = repository;
+    }
+
+    public ReorganizationPlan? CurrentPlan => _currentPlan;
+    public IReadOnlyDictionary<string, StackLayoutOverride> Overrides => _activeOverrides;
+    public bool CanUndo => _undoStack.Count > 0;
+    public bool CanRedo => _redoStack.Count > 0;
+    public int UndoCount => _undoStack.Count;
+    public int RedoCount => _redoStack.Count;
+    public int AmbiguousOverrideCount => _activeOverrides.Values.Count(o => o.IsAmbiguous);
+
+    /// <summary>
+    /// Synchronizes desired-layout context on initial load or snapshot refresh, reconciling
+    /// existing stack overrides against the observed snapshot and surfacing any identity ambiguity.
+    /// </summary>
+    public ReorganizationPlan SynchronizeState(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
+        PlanningSettings planningSettings,
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        IReadOnlyDictionary<string, StackLayoutOverride>? loadedOverrides = null)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(metadataService);
+        ArgumentNullException.ThrowIfNull(dispositions);
+        ArgumentNullException.ThrowIfNull(itemOverrides);
+        ArgumentNullException.ThrowIfNull(planningSettings);
+
+        var characterChanged = _state is not null && _state.CharacterContentId != state.CharacterContentId;
+        if (characterChanged)
+        {
+            _undoStack.Clear();
+            _redoStack.Clear();
+            _activeOverrides.Clear();
+        }
+
+        if (loadedOverrides is not null)
+        {
+            _activeOverrides.Clear();
+            foreach (var kvp in loadedOverrides)
+            {
+                _activeOverrides[kvp.Key] = kvp.Value;
+            }
+        }
+
+        _state = state;
+        _metadataService = metadataService;
+        _dispositions = dispositions;
+        _itemOverrides = itemOverrides;
+        _planningSettings = planningSettings;
+        _usageProfiles = usageProfiles;
+
+        if (_activeOverrides.Count > 0)
+        {
+            ReconcileOverridesWithSnapshot(state, nowUtc);
+        }
+
+        return RecomputePlan(nowUtc);
+    }
+
+    /// <summary>
+    /// Validates and applies a drag-and-drop move or pin of one or more physical item stacks
+    /// to a destination container (and optional preferred linear slot).
+    /// </summary>
+    public DesiredLayoutEditResult TryMoveStacks(
+        IReadOnlyList<string> sourceSlotKeys,
+        string targetContainerId,
+        int? preferredTargetLinearSlot,
+        DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null || _currentPlan is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        if (sourceSlotKeys is null || sourceSlotKeys.Count == 0)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "No item stacks selected.");
+        }
+
+        var distinctKeys = sourceSlotKeys.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.Ordinal).ToList();
+        if (distinctKeys.Count == 0)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "No item stacks selected.");
+        }
+
+        var targetContainer = _state.Containers.FirstOrDefault(c => string.Equals(c.Snapshot.ContainerId, targetContainerId, StringComparison.Ordinal));
+        if (targetContainer is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.DestinationNotFound, $"Destination container '{targetContainerId}' does not exist.");
+        }
+
+        var targetSnap = targetContainer.Snapshot;
+        if (!targetSnap.IsAvailable)
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.DestinationUnavailable,
+                $"Cannot move items to '{targetSnap.DisplayName}': container is currently unavailable.");
+        }
+
+        if (!IsWritableStorageType(targetSnap.Type))
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.DestinationReadOnly,
+                $"Cannot move items to '{targetSnap.DisplayName}': {targetSnap.Type} is read-only.");
+        }
+
+        if (!targetSnap.CapturedAtUtc.HasValue && targetSnap.Type != ContainerType.PlayerInventory)
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.DestinationUnavailable,
+                $"Cannot move items to '{targetSnap.DisplayName}': container has never been scanned.");
+        }
+
+        if (_planningSettings.RetainerRoles.TryGetValue(targetContainerId, out var targetRole) && targetRole.ExcludedFromPlanning)
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.DestinationReadOnly,
+                $"Cannot move items to '{targetSnap.DisplayName}': container is excluded from planning in settings.");
+        }
+
+        if (preferredTargetLinearSlot.HasValue && (preferredTargetLinearSlot.Value < 0 || (targetSnap.Capacity > 0 && preferredTargetLinearSlot.Value >= targetSnap.Capacity)))
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.InvalidSlotIndex,
+                $"Invalid destination slot index {preferredTargetLinearSlot.Value + 1} for '{targetSnap.DisplayName}'.");
+        }
+
+        var slotsByKey = BuildSlotLookup(_state);
+        var placementsByKey = _currentPlan.Layout.Placements.ToDictionary(
+            p => OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex),
+            p => p,
+            StringComparer.Ordinal);
+
+        var movingStacks = new List<(string SlotKey, ContainerSnapshot SourceContainer, ItemStack Stack, ItemMetadata? Meta)>(distinctKeys.Count);
+
+        foreach (var key in distinctKeys)
+        {
+            if (!slotsByKey.TryGetValue(key, out var found))
+            {
+                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, $"Source stack '{key}' is no longer present in the snapshot.");
+            }
+
+            if (!found.Container.IsAvailable || !IsWritableStorageType(found.Container.Type))
+            {
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.SourceReadOnly,
+                    $"Cannot move item from '{found.Container.DisplayName}': container is read-only or unavailable.");
+            }
+
+            var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
+            if (IsStackProtected(key, found.Stack.ItemId))
+            {
+                var name = meta?.Name ?? $"Item #{found.Stack.ItemId}";
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.ProtectedItem,
+                    $"Cannot move '{name}': item is protected or locked.");
+            }
+
+            movingStacks.Add((key, found.Container, found.Stack, meta));
+        }
+
+        // Check FFXIV Unique-item constraint within target container
+        var plannedItemsInTarget = _currentPlan.Layout.Placements
+            .Where(p => string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal))
+            .Where(p => !distinctKeys.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex)))
+            .Select(p => p.OriginalStack.ItemId)
+            .ToHashSet();
+
+        var batchUniqueIds = new HashSet<uint>();
+        foreach (var m in movingStacks)
+        {
+            if (m.Meta?.IsUnique == true)
+            {
+                if (plannedItemsInTarget.Contains(m.Stack.ItemId) || !batchUniqueIds.Add(m.Stack.ItemId))
+                {
+                    return DesiredLayoutEditResult.Rejected(
+                        DesiredLayoutRejectionCode.UniqueItemConflict,
+                        $"Cannot place another copy of unique item '{m.Meta.Name}' into '{targetSnap.DisplayName}'.");
+                }
+            }
+        }
+
+        // Immediate capacity validation (accounting for stacks already planned for targetContainerId and same-pin consolidations)
+        var targetSummary = _currentPlan.Layout.Containers.FirstOrDefault(c => string.Equals(c.ContainerId, targetContainerId, StringComparison.Ordinal));
+        var currentPlannedInTarget = targetSummary?.PlannedOccupiedSlots ?? targetSnap.Items.Count;
+        var additionalSlotsNeeded = 0;
+
+        foreach (var m in movingStacks)
+        {
+            if (placementsByKey.TryGetValue(m.SlotKey, out var existingPlacement)
+                && string.Equals(existingPlacement.TargetContainerId, targetContainerId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            additionalSlotsNeeded++;
+        }
+
+        // Account for consolidation among multiple partial stacks dropped together onto the same destination/auto-slot
+        if (!preferredTargetLinearSlot.HasValue && movingStacks.Count > 1)
+        {
+            foreach (var grp in movingStacks.GroupBy(m => m.Stack.IdentityKey, StringComparer.Ordinal))
+            {
+                var list = grp.ToList();
+                var maxStack = list[0].Meta?.StackSize ?? 1;
+                if (maxStack > 1 && list.Count > 1 && list[0].Stack.IdentityKey.StartsWith("stack:", StringComparison.Ordinal))
+                {
+                    var newlyEntering = list.Where(m =>
+                        !(placementsByKey.TryGetValue(m.SlotKey, out var ep)
+                          && string.Equals(ep.TargetContainerId, targetContainerId, StringComparison.Ordinal))).ToList();
+                    if (newlyEntering.Count > 1)
+                    {
+                        var totalQty = newlyEntering.Sum(x => x.Stack.Quantity);
+                        var mergedSlots = (totalQty + maxStack - 1) / maxStack;
+                        additionalSlotsNeeded -= Math.Max(0, newlyEntering.Count - mergedSlots);
+                    }
+                }
+            }
+        }
+
+        if (targetSnap.Capacity > 0 && currentPlannedInTarget + additionalSlotsNeeded > targetSnap.Capacity)
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.DestinationCapacityExceeded,
+                $"Cannot move to '{targetSnap.DisplayName}': capacity exceeded ({currentPlannedInTarget + additionalSlotsNeeded} / {targetSnap.Capacity} slots).");
+        }
+
+        // Commit edit to desired layout with Undo recording
+        RecordUndoSnapshot();
+
+        for (var i = 0; i < movingStacks.Count; i++)
+        {
+            var m = movingStacks[i];
+            _activeOverrides.TryGetValue(m.SlotKey, out var prev);
+            var assignedSlot = preferredTargetLinearSlot.HasValue
+                ? (i == 0 ? preferredTargetLinearSlot : null)
+                : null;
+
+            _activeOverrides[m.SlotKey] = new StackLayoutOverride
+            {
+                OriginSlotKey = m.SlotKey,
+                IdentityKey = ComputeCanonicalIdentity(m.Stack, m.Meta),
+                ItemId = m.Stack.ItemId,
+                IsHq = m.Stack.IsHq,
+                LastKnownQuantity = m.Stack.Quantity,
+                TargetContainerId = targetContainerId,
+                PreferredTargetLinearSlot = assignedSlot,
+                IsProtectedOverride = prev?.IsProtectedOverride,
+                IsAmbiguous = false,
+                AmbiguityReason = null,
+                UpdatedAtUtc = nowUtc,
+            };
+        }
+
+        PersistOverrides(nowUtc);
+        var updatedPlan = RecomputePlan(nowUtc);
+        var countLabel = movingStacks.Count == 1
+            ? (movingStacks[0].Meta?.Name ?? $"Item #{movingStacks[0].Stack.ItemId}")
+            : $"{movingStacks.Count} stacks";
+
+        return DesiredLayoutEditResult.Ok($"Assigned {countLabel} to {targetSnap.DisplayName}.", updatedPlan);
+    }
+
+    /// <summary>
+    /// Locks or unlocks specific physical item stacks in place (stack-level protection).
+    /// </summary>
+    public DesiredLayoutEditResult SetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected, DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        var slotsByKey = BuildSlotLookup(_state);
+        var valid = slotKeys.Where(slotsByKey.ContainsKey).Distinct(StringComparer.Ordinal).ToList();
+        if (valid.Count == 0)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "No valid item stacks selected.");
+        }
+
+        RecordUndoSnapshot();
+
+        foreach (var key in valid)
+        {
+            var found = slotsByKey[key];
+            var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
+            _activeOverrides.TryGetValue(key, out var prev);
+
+            if (!isProtected && string.IsNullOrWhiteSpace(prev?.TargetContainerId))
+            {
+                _activeOverrides.Remove(key);
+            }
+            else
+            {
+                _activeOverrides[key] = new StackLayoutOverride
+                {
+                    OriginSlotKey = key,
+                    IdentityKey = ComputeCanonicalIdentity(found.Stack, meta),
+                    ItemId = found.Stack.ItemId,
+                    IsHq = found.Stack.IsHq,
+                    LastKnownQuantity = found.Stack.Quantity,
+                    TargetContainerId = isProtected ? null : prev?.TargetContainerId,
+                    PreferredTargetLinearSlot = isProtected ? null : prev?.PreferredTargetLinearSlot,
+                    IsProtectedOverride = isProtected ? true : null,
+                    IsAmbiguous = false,
+                    AmbiguityReason = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
+
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok(isProtected ? $"Locked {valid.Count} stack(s) in current slot." : $"Unlocked {valid.Count} stack(s).", plan);
+    }
+
+    /// <summary>
+    /// Reverts individual stack overrides back to the optimizer's proposal.
+    /// </summary>
+    public DesiredLayoutEditResult RevertStacks(IReadOnlyList<string> slotKeys, DateTimeOffset nowUtc)
+    {
+        if (_state is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        var affected = slotKeys.Where(_activeOverrides.ContainsKey).Distinct(StringComparer.Ordinal).ToList();
+        if (affected.Count == 0)
+        {
+            return DesiredLayoutEditResult.Ok("Selected stack(s) already follow the proposal.", _currentPlan);
+        }
+
+        RecordUndoSnapshot();
+        foreach (var key in affected)
+        {
+            _activeOverrides.Remove(key);
+        }
+
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok($"Reverted {affected.Count} stack override(s) to proposal.", plan);
+    }
+
+    /// <summary>
+    /// Resolves an ambiguous override after a snapshot refresh by either dismissing it (newSlotKey == null)
+    /// or explicitly binding it to a user-confirmed stack slot.
+    /// </summary>
+    public DesiredLayoutEditResult ResolveAmbiguousOverride(string ambiguousOriginKey, string? newSlotKey, DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null || !_activeOverrides.TryGetValue(ambiguousOriginKey, out var existing))
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "Ambiguous override not found.");
+        }
+
+        RecordUndoSnapshot();
+        _activeOverrides.Remove(ambiguousOriginKey);
+
+        if (!string.IsNullOrWhiteSpace(newSlotKey))
+        {
+            var slotsByKey = BuildSlotLookup(_state);
+            if (!slotsByKey.TryGetValue(newSlotKey, out var target))
+            {
+                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "Chosen stack slot not found.");
+            }
+
+            var meta = _metadataService.GetItemMetadata(target.Stack.ItemId);
+            _activeOverrides[newSlotKey] = existing with
+            {
+                OriginSlotKey = newSlotKey,
+                IdentityKey = ComputeCanonicalIdentity(target.Stack, meta),
+                ItemId = target.Stack.ItemId,
+                IsHq = target.Stack.IsHq,
+                LastKnownQuantity = target.Stack.Quantity,
+                IsAmbiguous = false,
+                AmbiguityReason = null,
+                UpdatedAtUtc = nowUtc,
+            };
+        }
+
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok(
+            string.IsNullOrWhiteSpace(newSlotKey) ? "Dismissed ambiguous stack override." : "Rebound stack override.",
+            plan);
+    }
+
+    /// <summary>
+    /// Undoes the latest desired-layout edit without mutating the original snapshot or issuing physical moves.
+    /// </summary>
+    public DesiredLayoutEditResult Undo(DateTimeOffset nowUtc)
+    {
+        if (!CanUndo)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to undo.");
+        }
+
+        _redoStack.Push(CloneOverrides(_activeOverrides));
+        var previous = _undoStack.Pop();
+        RestoreOverrides(previous);
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok("Undid last layout edit.", plan);
+    }
+
+    /// <summary>
+    /// Redoes the most recently undone desired-layout edit.
+    /// </summary>
+    public DesiredLayoutEditResult Redo(DateTimeOffset nowUtc)
+    {
+        if (!CanRedo)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to redo.");
+        }
+
+        _undoStack.Push(CloneOverrides(_activeOverrides));
+        var next = _redoStack.Pop();
+        RestoreOverrides(next);
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok("Redid layout edit.", plan);
+    }
+
+    /// <summary>
+    /// Restores the optimizer's proposal by clearing destination overrides (preserving explicit protection locks unless requested),
+    /// while recording an Undo checkpoint and never mutating the original inventory snapshot.
+    /// </summary>
+    public DesiredLayoutEditResult ResetToProposal(DateTimeOffset nowUtc, bool clearProtectionLocks = false)
+    {
+        var hasChanges = clearProtectionLocks
+            ? _activeOverrides.Count > 0
+            : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous);
+
+        if (!hasChanges)
+        {
+            return DesiredLayoutEditResult.Ok("Layout already matches optimizer proposal.", _currentPlan);
+        }
+
+        RecordUndoSnapshot();
+
+        if (clearProtectionLocks)
+        {
+            _activeOverrides.Clear();
+        }
+        else
+        {
+            var keysToRemove = new List<string>();
+            var updated = new List<(string Key, StackLayoutOverride Value)>();
+
+            foreach (var (key, ov) in _activeOverrides)
+            {
+                if (ov.IsProtectedOverride == true && !ov.IsAmbiguous)
+                {
+                    if (!string.IsNullOrWhiteSpace(ov.TargetContainerId) || ov.PreferredTargetLinearSlot.HasValue)
+                    {
+                        updated.Add((key, ov with
+                        {
+                            TargetContainerId = null,
+                            PreferredTargetLinearSlot = null,
+                            UpdatedAtUtc = nowUtc,
+                        }));
+                    }
+                }
+                else
+                {
+                    keysToRemove.Add(key);
+                }
+            }
+
+            foreach (var k in keysToRemove)
+            {
+                _activeOverrides.Remove(k);
+            }
+
+            foreach (var (k, v) in updated)
+            {
+                _activeOverrides[k] = v;
+            }
+        }
+
+        PersistOverrides(nowUtc);
+        var plan = RecomputePlan(nowUtc);
+        return DesiredLayoutEditResult.Ok("Reset desired layout to optimizer proposal.", plan);
+    }
+
+    public static bool IsWritableStorageType(ContainerType type) => type is
+        ContainerType.PlayerInventory
+        or ContainerType.Saddlebag
+        or ContainerType.PremiumSaddlebag
+        or ContainerType.Retainer;
+
+    private bool IsStackProtected(string slotKey, uint itemId)
+    {
+        if (_activeOverrides.TryGetValue(slotKey, out var stackOv) && stackOv.IsProtectedOverride == true && !stackOv.IsAmbiguous)
+        {
+            return true;
+        }
+
+        if (_itemOverrides.TryGetValue(itemId, out var itemOv) && itemOv.IsOffLimits)
+        {
+            return true;
+        }
+
+        if (_dispositions.TryGetValue(slotKey, out var decision))
+        {
+            if (decision.Action == ItemDisposition.OffLimits || decision.Classification.HasTag(ClassificationTags.Protected))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ReconcileOverridesWithSnapshot(CharacterInventoryState state, DateTimeOffset nowUtc)
+    {
+        var slotsByKey = BuildSlotLookup(state);
+        var claimedKeys = new HashSet<string>(StringComparer.Ordinal);
+        var reconciled = new Dictionary<string, StackLayoutOverride>(StringComparer.Ordinal);
+        var mutated = false;
+
+        // Pass 1: Verify exact OriginSlotKey + IdentityKey matches first
+        var unresolved = new List<StackLayoutOverride>();
+        foreach (var ov in _activeOverrides.Values)
+        {
+            if (!ov.IsAmbiguous && slotsByKey.TryGetValue(ov.OriginSlotKey, out var exact))
+            {
+                var meta = _metadataService?.GetItemMetadata(exact.Stack.ItemId);
+                var currentIdentity = ComputeCanonicalIdentity(exact.Stack, meta);
+                if (string.Equals(currentIdentity, ov.IdentityKey, StringComparison.Ordinal))
+                {
+                    claimedKeys.Add(ov.OriginSlotKey);
+                    if (exact.Stack.Quantity != ov.LastKnownQuantity)
+                    {
+                        mutated = true;
+                        reconciled[ov.OriginSlotKey] = ov with
+                        {
+                            LastKnownQuantity = exact.Stack.Quantity,
+                            UpdatedAtUtc = nowUtc,
+                        };
+                    }
+                    else
+                    {
+                        reconciled[ov.OriginSlotKey] = ov;
+                    }
+                    continue;
+                }
+            }
+
+            unresolved.Add(ov);
+        }
+
+        // Count total stacks per IdentityKey across the snapshot so we never guess among duplicate stackable items
+        var allStacksWithIdentity = slotsByKey
+            .Select(kvp =>
+            {
+                var meta = _metadataService?.GetItemMetadata(kvp.Value.Stack.ItemId);
+                return (SlotKey: kvp.Key, Entry: kvp.Value, Identity: ComputeCanonicalIdentity(kvp.Value.Stack, meta));
+            })
+            .ToList();
+
+        var totalCountByIdentity = allStacksWithIdentity
+            .GroupBy(x => x.Identity, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+        // Pass 2: Reconcile relocated items or flag ambiguity
+        foreach (var ov in unresolved)
+        {
+            if (ov.IsAmbiguous)
+            {
+                reconciled[ov.OriginSlotKey] = ov;
+                continue;
+            }
+
+            var candidates = allStacksWithIdentity
+                .Where(x => !claimedKeys.Contains(x.SlotKey) && string.Equals(x.Identity, ov.IdentityKey, StringComparison.Ordinal))
+                .ToList();
+
+            var totalWithSameIdentity = totalCountByIdentity.GetValueOrDefault(ov.IdentityKey);
+
+            // Only auto-rebind if there is strictly ONE stack of this identity in the entire snapshot (zero risk of picking the wrong stack)
+            if (candidates.Count == 1 && totalWithSameIdentity == 1)
+            {
+                var match = candidates[0];
+                claimedKeys.Add(match.SlotKey);
+                mutated = true;
+                reconciled[match.SlotKey] = ov with
+                {
+                    OriginSlotKey = match.SlotKey,
+                    LastKnownQuantity = match.Entry.Stack.Quantity,
+                    IsAmbiguous = false,
+                    AmbiguityReason = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+            else
+            {
+                mutated = true;
+                var reason = candidates.Count == 0 && totalWithSameIdentity == 0
+                    ? $"Item #{ov.ItemId} is no longer present at '{ov.OriginSlotKey}' after snapshot refresh."
+                    : $"Multiple stacks ({totalWithSameIdentity}) share identity '{ov.IdentityKey}' after '{ov.OriginSlotKey}' changed; manual confirmation required.";
+
+                var ambKey = reconciled.ContainsKey(ov.OriginSlotKey)
+                    ? $"ambiguous:{ov.OriginSlotKey}:{ov.ItemId}"
+                    : ov.OriginSlotKey;
+
+                reconciled[ambKey] = ov with
+                {
+                    OriginSlotKey = ambKey,
+                    IsAmbiguous = true,
+                    AmbiguityReason = reason,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
+
+        _activeOverrides.Clear();
+        foreach (var (k, v) in reconciled)
+        {
+            _activeOverrides[k] = v;
+        }
+
+        if (mutated)
+        {
+            PersistOverrides(nowUtc);
+        }
+    }
+
+    private ReorganizationPlan RecomputePlan(DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null)
+        {
+            throw new InvalidOperationException("Cannot recompute plan before SynchronizeState is called.");
+        }
+
+        var layout = _layoutOptimizer.GenerateLayout(
+            _state,
+            _metadataService,
+            _dispositions,
+            _itemOverrides,
+            _planningSettings,
+            nowUtc,
+            _usageProfiles,
+            _activeOverrides);
+
+        var moveGraph = _moveGraphService.BuildMoveGraph(_state, layout);
+        var validation = _planValidator.Validate(_state, layout, moveGraph, _dispositions);
+
+        _currentPlan = new ReorganizationPlan
+        {
+            Layout = layout,
+            MoveGraph = moveGraph,
+            Validation = validation,
+        };
+        return _currentPlan;
+    }
+
+    private void RecordUndoSnapshot()
+    {
+        _undoStack.Push(CloneOverrides(_activeOverrides));
+        _redoStack.Clear();
+    }
+
+    private void RestoreOverrides(Dictionary<string, StackLayoutOverride> source)
+    {
+        _activeOverrides.Clear();
+        foreach (var (k, v) in source)
+        {
+            _activeOverrides[k] = v;
+        }
+    }
+
+    private static Dictionary<string, StackLayoutOverride> CloneOverrides(IReadOnlyDictionary<string, StackLayoutOverride> source)
+    {
+        var copy = new Dictionary<string, StackLayoutOverride>(source.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in source)
+        {
+            copy[k] = v;
+        }
+        return copy;
+    }
+
+    private void PersistOverrides(DateTimeOffset nowUtc)
+    {
+        if (_repository is not null && _state is not null && _state.CharacterContentId != 0)
+        {
+            _repository.ReplaceStackLayoutOverrides(_state.CharacterContentId, _activeOverrides.Values, nowUtc);
+        }
+    }
+
+    private static Dictionary<string, (ContainerSnapshot Container, ItemStack Stack)> BuildSlotLookup(CharacterInventoryState state)
+    {
+        var dict = new Dictionary<string, (ContainerSnapshot, ItemStack)>(StringComparer.Ordinal);
+        foreach (var entry in state.Containers)
+        {
+            foreach (var item in entry.Snapshot.Items)
+            {
+                var key = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
+                dict[key] = (entry.Snapshot, item);
+            }
+        }
+        return dict;
+    }
+
+    private static string ComputeCanonicalIdentity(ItemStack stack, ItemMetadata? meta)
+    {
+        if (!string.IsNullOrWhiteSpace(stack.IdentityKey))
+        {
+            return stack.IdentityKey;
+        }
+
+        return new InventoryIdentityService().ComputeIdentityKey(stack, meta?.StackSize ?? 1);
+    }
+}

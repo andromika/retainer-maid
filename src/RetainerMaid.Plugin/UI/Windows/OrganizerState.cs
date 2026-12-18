@@ -1,0 +1,1134 @@
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
+
+namespace RetainerMaid.Plugin.UI.Windows;
+
+public enum MaidNavSection
+{
+    Dashboard = 0,
+    Organizer = 1,
+    Advisor = 2,
+    Execution = 3,
+    Selling = 4,
+    Settings = 5,
+}
+
+public enum OrganizerViewMode
+{
+    Original = 0,
+    Planned = 1,
+    Diff = 2,
+}
+
+public enum OrganizerQualityFilter
+{
+    All = 0,
+    HqOnly = 1,
+    NqOnly = 2,
+}
+
+public enum OrganizerProtectionFilter
+{
+    All = 0,
+    ProtectedOnly = 1,
+    UnlockedOnly = 2,
+}
+
+public enum OrganizerMovementFilter
+{
+    All = 0,
+    ChangedOnly = 1,
+    MovingOnly = 2,
+    ConsolidatingOnly = 3,
+    UserPinnedOnly = 4,
+    NpcSaleOnly = 5,
+    UnchangedOnly = 6,
+}
+
+public sealed class OrganizerFilterState
+{
+    public string SearchQuery { get; set; } = string.Empty;
+    public string? CategoryFilter { get; set; }
+    public string? ContainerFilter { get; set; }
+    public byte? RarityFilter { get; set; }
+    public OrganizerQualityFilter QualityFilter { get; set; } = OrganizerQualityFilter.All;
+    public OrganizerProtectionFilter ProtectionFilter { get; set; } = OrganizerProtectionFilter.All;
+    public string? ClassificationTagFilter { get; set; }
+    public ItemDisposition? DispositionFilter { get; set; }
+    public OrganizerMovementFilter MovementFilter { get; set; } = OrganizerMovementFilter.All;
+
+    public bool HasAnyActiveFilter =>
+        !string.IsNullOrWhiteSpace(SearchQuery)
+        || !string.IsNullOrWhiteSpace(CategoryFilter)
+        || !string.IsNullOrWhiteSpace(ContainerFilter)
+        || RarityFilter.HasValue
+        || QualityFilter != OrganizerQualityFilter.All
+        || ProtectionFilter != OrganizerProtectionFilter.All
+        || !string.IsNullOrWhiteSpace(ClassificationTagFilter)
+        || DispositionFilter.HasValue
+        || MovementFilter != OrganizerMovementFilter.All;
+
+    public int ActiveFilterCount
+    {
+        get
+        {
+            var count = 0;
+            if (!string.IsNullOrWhiteSpace(SearchQuery)) count++;
+            if (!string.IsNullOrWhiteSpace(CategoryFilter)) count++;
+            if (!string.IsNullOrWhiteSpace(ContainerFilter)) count++;
+            if (RarityFilter.HasValue) count++;
+            if (QualityFilter != OrganizerQualityFilter.All) count++;
+            if (ProtectionFilter != OrganizerProtectionFilter.All) count++;
+            if (!string.IsNullOrWhiteSpace(ClassificationTagFilter)) count++;
+            if (DispositionFilter.HasValue) count++;
+            if (MovementFilter != OrganizerMovementFilter.All) count++;
+            return count;
+        }
+    }
+
+    public void Clear()
+    {
+        SearchQuery = string.Empty;
+        CategoryFilter = null;
+        ContainerFilter = null;
+        RarityFilter = null;
+        QualityFilter = OrganizerQualityFilter.All;
+        ProtectionFilter = OrganizerProtectionFilter.All;
+        ClassificationTagFilter = null;
+        DispositionFilter = null;
+        MovementFilter = OrganizerMovementFilter.All;
+    }
+}
+
+public enum InventoryCellVisualKind
+{
+    Empty = 0,
+    Occupied = 1,
+    OutgoingGhost = 2,
+}
+
+public sealed class InventoryCellViewModel
+{
+    public required int LinearSlotIndex { get; init; }
+    public required string SubContainerKey { get; init; }
+    public required int SubSlotIndex { get; init; }
+    public required InventoryCellVisualKind VisualKind { get; init; }
+
+    public string? OriginSlotKey { get; init; }
+    public ItemStack? Stack { get; init; }
+    public ItemMetadata? Metadata { get; init; }
+    public int DisplayQuantity { get; init; }
+    public PlannedItemPlacement? Placement { get; init; }
+    public DispositionDecision? Disposition { get; init; }
+    public MarketPriceEvaluation? PriceEvaluation { get; init; }
+    public OwnershipAssessment? Ownership { get; init; }
+    public StackLayoutOverride? StackOverride { get; init; }
+    public UserItemOverride? ItemOverride { get; init; }
+
+    public bool IsProtected { get; init; }
+    public bool IsUserPinned { get; init; }
+    public bool IsNewlyAssigned { get; init; }
+    public bool IsConsolidated { get; init; }
+    public bool IsMovingOut { get; init; }
+    public bool IsProposedNpcSale { get; init; }
+    public bool IsDraggable { get; init; }
+    public bool MatchesActiveFilter { get; init; } = true;
+    public bool IsSearchHighlight { get; init; }
+}
+
+public sealed class ContainerSubBlockGeometry
+{
+    public required string BlockLabel { get; init; }
+    public required int Columns { get; init; }
+    public required int Rows { get; init; }
+    public required int StartLinearSlot { get; init; }
+    public required int SlotCount { get; init; }
+}
+
+public sealed class ContainerGridViewModel
+{
+    public required string ContainerId { get; init; }
+    public required string DisplayName { get; init; }
+    public string? RoleName { get; init; }
+    public required ContainerType Type { get; init; }
+    public required StorageTier Tier { get; init; }
+    public required SnapshotFreshness Freshness { get; init; }
+    public required bool IsAvailable { get; init; }
+    public required bool IsEditable { get; init; }
+    public required bool IsReadOnlyType { get; init; }
+    public required int Capacity { get; init; }
+    public required int EffectiveCapacity { get; init; }
+    public required int OriginalOccupiedSlots { get; init; }
+    public required int PlannedOccupiedSlots { get; init; }
+    public required int DisplayedOccupiedSlots { get; init; }
+    public required int IncomingCount { get; init; }
+    public required int OutgoingCount { get; init; }
+    public required int MatchingItemCount { get; init; }
+    public required int ProtectedItemCount { get; init; }
+    public required int PreferredBlocksPerRow { get; init; }
+    public required IReadOnlyList<ContainerSubBlockGeometry> Blocks { get; init; }
+    public required IReadOnlyList<InventoryCellViewModel> Cells { get; init; }
+}
+
+/// <summary>
+/// Shared presentation state synchronized across OrganizerWindow and all detached ContainerWindows.
+/// Caches computed ContainerGridViewModels to avoid per-frame allocations and Lumina lookups.
+/// </summary>
+public sealed class OrganizerState
+{
+    private OrganizerViewMode _viewMode = OrganizerViewMode.Planned;
+    private bool _dirty = true;
+    private string _selectedArmourySubKey = "Occupied";
+
+    private CharacterInventoryState? _state;
+    private ReorganizationPlan? _plan;
+    private IMetadataService? _metadataService;
+    private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
+    private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
+    private OwnershipAnalysisResult? _ownership;
+    private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
+    private IReadOnlyDictionary<string, StackLayoutOverride> _stackOverrides = new Dictionary<string, StackLayoutOverride>();
+    private PlanningSettings _planningSettings = new();
+
+    private List<ContainerGridViewModel> _cachedContainers = [];
+    private Dictionary<string, ContainerGridViewModel> _cachedById = new(StringComparer.Ordinal);
+    private Dictionary<string, string> _containerDisplayNames = new(StringComparer.Ordinal);
+
+    public OrganizerViewMode ViewMode
+    {
+        get => _viewMode;
+        set
+        {
+            if (_viewMode != value)
+            {
+                _viewMode = value;
+                _dirty = true;
+            }
+        }
+    }
+
+    public string SelectedArmourySubKey
+    {
+        get => _selectedArmourySubKey;
+        set
+        {
+            if (!string.Equals(_selectedArmourySubKey, value, StringComparison.Ordinal))
+            {
+                _selectedArmourySubKey = value;
+                _dirty = true;
+            }
+        }
+    }
+
+    public OrganizerFilterState Filters { get; } = new();
+    public HashSet<string> SelectedSlotKeys { get; } = new(StringComparer.Ordinal);
+    public string? LastClickedSlotKey { get; set; }
+    public IReadOnlyList<string> DraggingSlotKeys { get; set; } = [];
+
+    public HashSet<string> CollapsedContainerIds { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> PoppedOutContainerIds { get; } = new(StringComparer.Ordinal);
+
+    public string? LastFeedbackMessage { get; private set; }
+    public bool LastFeedbackIsError { get; private set; }
+
+    public CharacterInventoryState? InventoryState => _state;
+    public ReorganizationPlan? Plan => _plan;
+    public IReadOnlyDictionary<string, string> ContainerDisplayNames
+    {
+        get
+        {
+            EnsureRebuilt();
+            return _containerDisplayNames;
+        }
+    }
+
+    public event Action<string, bool>? PopOutRequested;
+
+    public void SetFeedback(string? message, bool isError)
+    {
+        LastFeedbackMessage = message;
+        LastFeedbackIsError = isError;
+    }
+
+    public void MarkDirty() => _dirty = true;
+
+    public void UpdateData(
+        CharacterInventoryState? state,
+        ReorganizationPlan? plan,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        OwnershipAnalysisResult? ownership,
+        IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
+        IReadOnlyDictionary<string, StackLayoutOverride> stackOverrides,
+        PlanningSettings planningSettings)
+    {
+        _state = state;
+        _plan = plan;
+        _metadataService = metadataService;
+        _prices = prices;
+        _dispositions = dispositions;
+        _ownership = ownership;
+        _itemOverrides = itemOverrides;
+        _stackOverrides = stackOverrides;
+        _planningSettings = planningSettings;
+        _dirty = true;
+
+        // Prune any selected slot keys that vanished on snapshot refresh
+        if (state is not null && SelectedSlotKeys.Count > 0)
+        {
+            var validKeys = state.Containers
+                .SelectMany(c => c.Snapshot.Items)
+                .Select(i => OwnershipAssessment.MakeSlotKey(i.ContainerId, i.SubContainerKey, i.SlotIndex))
+                .ToHashSet(StringComparer.Ordinal);
+            SelectedSlotKeys.RemoveWhere(k => !validKeys.Contains(k));
+        }
+    }
+
+    public void SetPoppedOut(string containerId, bool poppedOut)
+    {
+        var changed = poppedOut
+            ? PoppedOutContainerIds.Add(containerId)
+            : PoppedOutContainerIds.Remove(containerId);
+        if (changed)
+        {
+            PopOutRequested?.Invoke(containerId, poppedOut);
+        }
+    }
+
+    public void HandleCellSelectionClick(ContainerGridViewModel container, InventoryCellViewModel cell, bool ctrlHeld, bool shiftHeld)
+    {
+        if (string.IsNullOrWhiteSpace(cell.OriginSlotKey))
+        {
+            if (!ctrlHeld && !shiftHeld)
+            {
+                SelectedSlotKeys.Clear();
+                LastClickedSlotKey = null;
+            }
+            return;
+        }
+
+        var key = cell.OriginSlotKey;
+        if (shiftHeld && !string.IsNullOrWhiteSpace(LastClickedSlotKey))
+        {
+            var occupied = container.Cells
+                .Where(c => !string.IsNullOrWhiteSpace(c.OriginSlotKey))
+                .ToList();
+            var idxA = occupied.FindIndex(c => string.Equals(c.OriginSlotKey, LastClickedSlotKey, StringComparison.Ordinal));
+            var idxB = occupied.FindIndex(c => string.Equals(c.OriginSlotKey, key, StringComparison.Ordinal));
+            if (idxA >= 0 && idxB >= 0)
+            {
+                if (!ctrlHeld)
+                {
+                    SelectedSlotKeys.Clear();
+                }
+                var lo = Math.Min(idxA, idxB);
+                var hi = Math.Max(idxA, idxB);
+                for (var i = lo; i <= hi; i++)
+                {
+                    SelectedSlotKeys.Add(occupied[i].OriginSlotKey!);
+                }
+                return;
+            }
+        }
+
+        if (ctrlHeld)
+        {
+            if (!SelectedSlotKeys.Remove(key))
+            {
+                SelectedSlotKeys.Add(key);
+            }
+            LastClickedSlotKey = key;
+            return;
+        }
+
+        SelectedSlotKeys.Clear();
+        SelectedSlotKeys.Add(key);
+        LastClickedSlotKey = key;
+    }
+
+    public IReadOnlyList<string> GetDragBatchForCell(InventoryCellViewModel cell)
+    {
+        if (string.IsNullOrWhiteSpace(cell.OriginSlotKey) || !cell.IsDraggable)
+        {
+            return [];
+        }
+
+        if (SelectedSlotKeys.Contains(cell.OriginSlotKey) && SelectedSlotKeys.Count > 1)
+        {
+            // Collect all currently selected draggable slot keys across containers
+            EnsureRebuilt();
+            var draggableSelected = _cachedContainers
+                .SelectMany(c => c.Cells)
+                .Where(c => c.IsDraggable && !string.IsNullOrWhiteSpace(c.OriginSlotKey) && SelectedSlotKeys.Contains(c.OriginSlotKey!))
+                .Select(c => c.OriginSlotKey!)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (draggableSelected.Count > 0)
+            {
+                return draggableSelected;
+            }
+        }
+
+        return [cell.OriginSlotKey];
+    }
+
+    public IReadOnlyList<ContainerGridViewModel> GetContainers(bool includeReadOnlyContainers = true)
+    {
+        EnsureRebuilt();
+        return includeReadOnlyContainers
+            ? _cachedContainers
+            : _cachedContainers.Where(c => !c.IsReadOnlyType).ToList();
+    }
+
+    public ContainerGridViewModel? GetContainer(string containerId)
+    {
+        EnsureRebuilt();
+        return _cachedById.GetValueOrDefault(containerId);
+    }
+
+    private void EnsureRebuilt()
+    {
+        if (!_dirty)
+        {
+            return;
+        }
+
+        _dirty = false;
+        _cachedContainers = BuildContainerModels();
+        _cachedById = _cachedContainers.ToDictionary(c => c.ContainerId, c => c, StringComparer.Ordinal);
+    }
+
+    private List<ContainerGridViewModel> BuildContainerModels()
+    {
+        _containerDisplayNames.Clear();
+        if (_state is null || _metadataService is null)
+        {
+            return [];
+        }
+
+        foreach (var c in _state.Containers)
+        {
+            _containerDisplayNames[c.Snapshot.ContainerId] = c.Snapshot.DisplayName;
+        }
+
+        var summariesById = _plan?.Layout.Containers.ToDictionary(c => c.ContainerId, c => c, StringComparer.Ordinal)
+            ?? new Dictionary<string, PlannedContainerSummary>(StringComparer.Ordinal);
+
+        var placementsByOriginKey = new Dictionary<string, PlannedItemPlacement>(StringComparer.Ordinal);
+        if (_plan is not null)
+        {
+            foreach (var p in _plan.Layout.Placements)
+            {
+                var key = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
+                placementsByOriginKey[key] = p;
+            }
+        }
+
+        var supportedEntries = _state.Containers
+            .Where(c => IsSupportedCabinetContainer(c.Snapshot))
+            .OrderBy(c => GetContainerSortOrder(c.Snapshot))
+            .ThenBy(c => c.Snapshot.DisplayName, StringComparer.Ordinal)
+            .ToList();
+
+        var result = new List<ContainerGridViewModel>(supportedEntries.Count);
+        foreach (var entry in supportedEntries)
+        {
+            var snap = entry.Snapshot;
+            if (!string.IsNullOrWhiteSpace(Filters.ContainerFilter)
+                && !string.Equals(Filters.ContainerFilter, snap.ContainerId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            summariesById.TryGetValue(snap.ContainerId, out var summary);
+            _planningSettings.RetainerRoles.TryGetValue(snap.ContainerId, out var role);
+
+            var isReadOnlyType = !DesiredLayoutService.IsWritableStorageType(snap.Type);
+            var isExcludedByRole = role?.ExcludedFromPlanning == true;
+            var hasValidSnapshot = snap.CapturedAtUtc.HasValue || snap.Type == ContainerType.PlayerInventory;
+            var isEditable = _viewMode == OrganizerViewMode.Planned
+                && snap.IsAvailable
+                && !isReadOnlyType
+                && !isExcludedByRole
+                && hasValidSnapshot;
+
+            var (blocks, totalSlots, preferredBlocksPerRow) = ComputeContainerGeometry(snap, _selectedArmourySubKey);
+
+            var cells = BuildCellsForContainer(
+                snap,
+                blocks,
+                totalSlots,
+                isEditable,
+                placementsByOriginKey);
+
+            if (_viewMode == OrganizerViewMode.Diff)
+            {
+                var hasAnyChange = (summary?.IncomingCount ?? 0) > 0
+                    || (summary?.OutgoingCount ?? 0) > 0
+                    || cells.Any(c => c.VisualKind == InventoryCellVisualKind.OutgoingGhost
+                                   || c.IsNewlyAssigned
+                                   || c.IsConsolidated
+                                   || c.IsMovingOut
+                                   || c.IsProposedNpcSale
+                                   || c.IsUserPinned);
+                if (!hasAnyChange && string.IsNullOrWhiteSpace(Filters.ContainerFilter))
+                {
+                    continue;
+                }
+            }
+
+            var matchingCount = cells.Count(c => c.VisualKind != InventoryCellVisualKind.Empty && c.MatchesActiveFilter);
+            var protectedCount = cells.Count(c => c.VisualKind != InventoryCellVisualKind.Empty && c.IsProtected);
+            var displayedOccupied = cells.Count(c => c.VisualKind == InventoryCellVisualKind.Occupied);
+
+            string? displayRole = null;
+            if (role is not null && !string.IsNullOrWhiteSpace(role.RoleName)
+                && !string.Equals(role.RoleName, snap.DisplayName, StringComparison.OrdinalIgnoreCase))
+            {
+                displayRole = role.RoleName;
+            }
+
+            result.Add(new ContainerGridViewModel
+            {
+                ContainerId = snap.ContainerId,
+                DisplayName = snap.DisplayName,
+                RoleName = displayRole,
+                Type = snap.Type,
+                Tier = summary?.Tier ?? (isReadOnlyType ? StorageTier.Excluded : StorageTier.Tier1_FreeRetainer),
+                Freshness = entry.Freshness,
+                IsAvailable = snap.IsAvailable,
+                IsEditable = isEditable,
+                IsReadOnlyType = isReadOnlyType,
+                Capacity = snap.Capacity,
+                EffectiveCapacity = summary?.EffectiveCapacity ?? snap.Capacity,
+                OriginalOccupiedSlots = summary?.OriginalOccupiedSlots ?? snap.Items.Count,
+                PlannedOccupiedSlots = summary?.PlannedOccupiedSlots ?? snap.Items.Count,
+                DisplayedOccupiedSlots = _viewMode == OrganizerViewMode.Original
+                    ? snap.Items.Count
+                    : (summary?.PlannedOccupiedSlots ?? displayedOccupied),
+                IncomingCount = summary?.IncomingCount ?? 0,
+                OutgoingCount = summary?.OutgoingCount ?? 0,
+                MatchingItemCount = matchingCount,
+                ProtectedItemCount = protectedCount,
+                PreferredBlocksPerRow = preferredBlocksPerRow,
+                Blocks = blocks,
+                Cells = cells,
+            });
+        }
+
+        return result;
+    }
+
+    private List<InventoryCellViewModel> BuildCellsForContainer(
+        ContainerSnapshot snap,
+        IReadOnlyList<ContainerSubBlockGeometry> blocks,
+        int totalSlots,
+        bool containerIsEditable,
+        Dictionary<string, PlannedItemPlacement> placementsByOriginKey)
+    {
+        var cells = new InventoryCellViewModel?[totalSlots];
+
+        // Helper to create an empty slot cell
+        InventoryCellViewModel CreateEmpty(int linear)
+        {
+            var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, linear, _selectedArmourySubKey);
+            return new InventoryCellViewModel
+            {
+                LinearSlotIndex = linear,
+                SubContainerKey = subKey,
+                SubSlotIndex = subSlot,
+                VisualKind = InventoryCellVisualKind.Empty,
+                MatchesActiveFilter = !Filters.HasAnyActiveFilter,
+            };
+        }
+
+        if (_viewMode == OrganizerViewMode.Original || _plan is null || !DesiredLayoutService.IsWritableStorageType(snap.Type))
+        {
+            var items = FilterArmouryItems(snap);
+            for (var idx = 0; idx < items.Count; idx++)
+            {
+                var stack = items[idx];
+                var linear = MapSubSlotToLinear(snap.Type, stack.SubContainerKey, stack.SlotIndex, idx, totalSlots);
+                if (linear < 0 || linear >= totalSlots)
+                {
+                    continue;
+                }
+
+                var originKey = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
+                placementsByOriginKey.TryGetValue(originKey, out var placement);
+                cells[linear] = BuildOccupiedCell(
+                    linear,
+                    stack.SubContainerKey,
+                    stack.SlotIndex,
+                    originKey,
+                    stack,
+                    stack.Quantity,
+                    placement,
+                    InventoryCellVisualKind.Occupied,
+                    isEditableContainer: false);
+            }
+        }
+        else
+        {
+            // Planned or Diff mode for writable containers!
+            // 1. Collect consolidated quantities grouped by anchor slot key
+            var targetPlacements = _plan.Layout.Placements
+                .Where(p => string.Equals(p.TargetContainerId, snap.ContainerId, StringComparison.Ordinal))
+                .ToList();
+
+            var mergedExtraByAnchor = new Dictionary<string, int>(StringComparer.Ordinal);
+            var absorbedIntoAnchor = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var p in targetPlacements)
+            {
+                var key = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
+                if (!string.IsNullOrWhiteSpace(p.ConsolidateIntoSlotKey) && !string.Equals(p.ConsolidateIntoSlotKey, key, StringComparison.Ordinal))
+                {
+                    mergedExtraByAnchor[p.ConsolidateIntoSlotKey] = mergedExtraByAnchor.GetValueOrDefault(p.ConsolidateIntoSlotKey) + p.PlannedQuantity;
+                    absorbedIntoAnchor.Add(key);
+                }
+            }
+
+            var deferredIncoming = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty)>();
+
+            // 2. Place staying items & explicit slot-targeted items first
+            foreach (var p in targetPlacements)
+            {
+                var originKey = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
+                if (absorbedIntoAnchor.Contains(originKey))
+                {
+                    continue;
+                }
+
+                var meta = _metadataService!.GetItemMetadata(p.OriginalStack.ItemId);
+                var maxStack = Math.Max(1, meta?.StackSize ?? 999);
+                var totalQty = p.PlannedQuantity + mergedExtraByAnchor.GetValueOrDefault(originKey);
+                var primaryQty = Math.Min(maxStack, totalQty);
+                var overflowQty = totalQty - primaryQty;
+
+                var isStaying = string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal);
+                int? desiredSlot = p.PreferredTargetLinearSlot;
+                if (!desiredSlot.HasValue && isStaying)
+                {
+                    desiredSlot = MapSubSlotToLinear(snap.Type, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex, 0, totalSlots);
+                }
+
+                if (desiredSlot.HasValue && desiredSlot.Value >= 0 && desiredSlot.Value < totalSlots && cells[desiredSlot.Value] is null)
+                {
+                    var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, desiredSlot.Value, _selectedArmourySubKey);
+                    cells[desiredSlot.Value] = BuildOccupiedCell(
+                        desiredSlot.Value,
+                        subKey,
+                        subSlot,
+                        originKey,
+                        p.OriginalStack,
+                        primaryQty,
+                        p,
+                        InventoryCellVisualKind.Occupied,
+                        containerIsEditable);
+                }
+                else
+                {
+                    deferredIncoming.Add((originKey, p, primaryQty));
+                }
+
+                // Spill overflow consolidated stacks if totalQty > maxStack
+                while (overflowQty > 0)
+                {
+                    var chunk = Math.Min(maxStack, overflowQty);
+                    overflowQty -= chunk;
+                    deferredIncoming.Add((originKey, p, chunk));
+                }
+            }
+
+            // 3. Assign deferred/incoming items into first free linear slots deterministically
+            var freeCursor = 0;
+            foreach (var inc in deferredIncoming)
+            {
+                while (freeCursor < totalSlots && cells[freeCursor] is not null)
+                {
+                    freeCursor++;
+                }
+
+                if (freeCursor >= totalSlots)
+                {
+                    break;
+                }
+
+                var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, freeCursor, _selectedArmourySubKey);
+                cells[freeCursor] = BuildOccupiedCell(
+                    freeCursor,
+                    subKey,
+                    subSlot,
+                    inc.OriginKey,
+                    inc.Placement.OriginalStack,
+                    inc.DisplayQty,
+                    inc.Placement,
+                    InventoryCellVisualKind.Occupied,
+                    containerIsEditable);
+                freeCursor++;
+            }
+
+            // 4. In Diff mode, render outgoing/absorbed items in their vacated original slots as OutgoingGhost cells!
+            if (_viewMode == OrganizerViewMode.Diff)
+            {
+                var outgoing = _plan.Layout.Placements
+                    .Where(p => string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal)
+                             && (!string.Equals(p.TargetContainerId, snap.ContainerId, StringComparison.Ordinal)
+                                 || !string.IsNullOrWhiteSpace(p.ConsolidateIntoSlotKey)))
+                    .ToList();
+
+                foreach (var outP in outgoing)
+                {
+                    var origLinear = MapSubSlotToLinear(snap.Type, outP.OriginalStack.SubContainerKey, outP.OriginalStack.SlotIndex, 0, totalSlots);
+                    if (origLinear >= 0 && origLinear < totalSlots && cells[origLinear] is null)
+                    {
+                        var originKey = OwnershipAssessment.MakeSlotKey(outP.OriginalStack.ContainerId, outP.OriginalStack.SubContainerKey, outP.OriginalStack.SlotIndex);
+                        cells[origLinear] = BuildOccupiedCell(
+                            origLinear,
+                            outP.OriginalStack.SubContainerKey,
+                            outP.OriginalStack.SlotIndex,
+                            originKey,
+                            outP.OriginalStack,
+                            outP.OriginalStack.Quantity,
+                            outP,
+                            InventoryCellVisualKind.OutgoingGhost,
+                            isEditableContainer: false);
+                    }
+                }
+            }
+        }
+
+        var finalCells = new List<InventoryCellViewModel>(totalSlots);
+        for (var i = 0; i < totalSlots; i++)
+        {
+            finalCells.Add(cells[i] ?? CreateEmpty(i));
+        }
+
+        _ = blocks;
+        return finalCells;
+    }
+
+    private InventoryCellViewModel BuildOccupiedCell(
+        int linear,
+        string subKey,
+        int subSlot,
+        string originKey,
+        ItemStack stack,
+        int displayQty,
+        PlannedItemPlacement? placement,
+        InventoryCellVisualKind visualKind,
+        bool isEditableContainer)
+    {
+        var meta = _metadataService!.GetItemMetadata(stack.ItemId);
+        _dispositions.TryGetValue(originKey, out var disposition);
+        _prices.TryGetValue(stack.ItemId, out var priceEval);
+        OwnershipAssessment? ownership = null;
+        _ownership?.AssessmentsBySlotKey.TryGetValue(originKey, out ownership);
+        _stackOverrides.TryGetValue(originKey, out var stackOv);
+        _itemOverrides.TryGetValue(stack.ItemId, out var itemOv);
+
+        var isProtected = (placement?.IsProtected == true)
+            || (stackOv?.IsProtectedOverride == true && !stackOv.IsAmbiguous)
+            || (itemOv?.IsOffLimits == true)
+            || (disposition?.Action == ItemDisposition.OffLimits);
+
+        var isUserPinned = (placement?.IsUserPinned == true)
+            || (!string.IsNullOrWhiteSpace(stackOv?.TargetContainerId) && stackOv?.IsAmbiguous != true)
+            || !string.IsNullOrWhiteSpace(itemOv?.PinnedContainerId);
+
+        var isNewlyAssigned = visualKind == InventoryCellVisualKind.Occupied
+            && placement is not null
+            && !string.Equals(placement.SourceContainerId, placement.TargetContainerId, StringComparison.Ordinal);
+
+        var isConsolidated = (placement?.ChangeKind == PlannedChangeKind.Consolidated)
+            || displayQty != stack.Quantity;
+
+        var isMovingOut = visualKind == InventoryCellVisualKind.OutgoingGhost
+            || (_viewMode == OrganizerViewMode.Original
+                && placement is not null
+                && !string.Equals(placement.SourceContainerId, placement.TargetContainerId, StringComparison.Ordinal));
+
+        var isNpcSale = placement?.ChangeKind == PlannedChangeKind.PlannedNpcSale
+            || disposition?.Action == ItemDisposition.PrepareForNpcSale;
+
+        var matchesFilter = EvaluateFilterMatch(
+            stack,
+            meta,
+            disposition,
+            isProtected,
+            isUserPinned,
+            isNewlyAssigned,
+            isConsolidated,
+            isMovingOut,
+            isNpcSale,
+            out var isSearchMatch);
+
+        return new InventoryCellViewModel
+        {
+            LinearSlotIndex = linear,
+            SubContainerKey = subKey,
+            SubSlotIndex = subSlot,
+            VisualKind = visualKind,
+            OriginSlotKey = originKey,
+            Stack = stack,
+            Metadata = meta,
+            DisplayQuantity = displayQty,
+            Placement = placement,
+            Disposition = disposition,
+            PriceEvaluation = priceEval,
+            Ownership = ownership,
+            StackOverride = stackOv,
+            ItemOverride = itemOv,
+            IsProtected = isProtected,
+            IsUserPinned = isUserPinned,
+            IsNewlyAssigned = isNewlyAssigned,
+            IsConsolidated = isConsolidated,
+            IsMovingOut = isMovingOut,
+            IsProposedNpcSale = isNpcSale,
+            IsDraggable = isEditableContainer && !isProtected && visualKind == InventoryCellVisualKind.Occupied,
+            MatchesActiveFilter = matchesFilter,
+            IsSearchHighlight = isSearchMatch,
+        };
+    }
+
+    private bool EvaluateFilterMatch(
+        ItemStack stack,
+        ItemMetadata? meta,
+        DispositionDecision? disposition,
+        bool isProtected,
+        bool isUserPinned,
+        bool isNewlyAssigned,
+        bool isConsolidated,
+        bool isMovingOut,
+        bool isNpcSale,
+        out bool isSearchMatch)
+    {
+        isSearchMatch = false;
+        var query = Filters.SearchQuery.Trim();
+        if (query.Length > 0)
+        {
+            var name = meta?.Name ?? $"Item #{stack.ItemId}";
+            var cat = meta?.UiCategoryName ?? string.Empty;
+            var hit = name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || cat.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || stack.ItemId.ToString().Contains(query, StringComparison.Ordinal)
+                || (disposition?.Classification.Tags.Any(t => t.Contains(query, StringComparison.OrdinalIgnoreCase)) == true);
+            if (!hit)
+            {
+                return false;
+            }
+            isSearchMatch = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(Filters.CategoryFilter)
+            && !string.Equals(meta?.UiCategoryName, Filters.CategoryFilter, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (Filters.RarityFilter.HasValue && (meta?.Rarity ?? 1) != Filters.RarityFilter.Value)
+        {
+            return false;
+        }
+
+        if (Filters.QualityFilter == OrganizerQualityFilter.HqOnly && !stack.IsHq)
+        {
+            return false;
+        }
+
+        if (Filters.QualityFilter == OrganizerQualityFilter.NqOnly && stack.IsHq)
+        {
+            return false;
+        }
+
+        if (Filters.ProtectionFilter == OrganizerProtectionFilter.ProtectedOnly && !isProtected)
+        {
+            return false;
+        }
+
+        if (Filters.ProtectionFilter == OrganizerProtectionFilter.UnlockedOnly && isProtected)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(Filters.ClassificationTagFilter)
+            && (disposition is null || !disposition.Classification.HasTag(Filters.ClassificationTagFilter)))
+        {
+            return false;
+        }
+
+        if (Filters.DispositionFilter.HasValue && disposition?.Action != Filters.DispositionFilter.Value)
+        {
+            return false;
+        }
+
+        var changed = isNewlyAssigned || isConsolidated || isMovingOut || isNpcSale;
+        return Filters.MovementFilter switch
+        {
+            OrganizerMovementFilter.ChangedOnly => changed || isUserPinned,
+            OrganizerMovementFilter.MovingOnly => isNewlyAssigned || isMovingOut,
+            OrganizerMovementFilter.ConsolidatingOnly => isConsolidated,
+            OrganizerMovementFilter.UserPinnedOnly => isUserPinned,
+            OrganizerMovementFilter.NpcSaleOnly => isNpcSale,
+            OrganizerMovementFilter.UnchangedOnly => !changed,
+            _ => true,
+        };
+    }
+
+    public static (IReadOnlyList<ContainerSubBlockGeometry> Blocks, int TotalSlots, int PreferredBlocksPerRow) ComputeContainerGeometry(
+        ContainerSnapshot snap,
+        string selectedArmourySubKey = "Occupied")
+    {
+        switch (snap.Type)
+        {
+            case ContainerType.PlayerInventory:
+            {
+                // FFXIV 4 bag pages of 35 slots (5 cols x 7 rows), arranged 2x2 like InventoryLarge
+                var cap = snap.Capacity > 0 ? snap.Capacity : 140;
+                var blockCount = Math.Max(1, (cap + 34) / 35);
+                var blocks = new List<ContainerSubBlockGeometry>(blockCount);
+                for (var b = 0; b < blockCount; b++)
+                {
+                    var start = b * 35;
+                    var count = Math.Min(35, cap - start);
+                    blocks.Add(new ContainerSubBlockGeometry
+                    {
+                        BlockLabel = $"Bag {b + 1}",
+                        Columns = 5,
+                        Rows = (count + 4) / 5,
+                        StartLinearSlot = start,
+                        SlotCount = count,
+                    });
+                }
+                return (blocks, cap, 2);
+            }
+
+            case ContainerType.Saddlebag:
+            case ContainerType.PremiumSaddlebag:
+            {
+                // FFXIV Chocobo Saddlebag: Left & Right pockets of 35 slots (5 cols x 7 rows)
+                var cap = snap.Capacity > 0 ? snap.Capacity : 70;
+                var blockCount = Math.Max(1, (cap + 34) / 35);
+                var blocks = new List<ContainerSubBlockGeometry>(blockCount);
+                for (var b = 0; b < blockCount; b++)
+                {
+                    var start = b * 35;
+                    var count = Math.Min(35, cap - start);
+                    blocks.Add(new ContainerSubBlockGeometry
+                    {
+                        BlockLabel = b == 0 ? "Left Pocket" : $"Pocket {b + 1}",
+                        Columns = 5,
+                        Rows = (count + 4) / 5,
+                        StartLinearSlot = start,
+                        SlotCount = count,
+                    });
+                }
+                return (blocks, cap, 2);
+            }
+
+            case ContainerType.Retainer:
+            {
+                // FFXIV InventoryRetainerLarge: 175 slots rendered as 5 compartments of 35 slots (5 cols x 7 rows)
+                var cap = snap.Capacity > 0 ? snap.Capacity : 175;
+                var blockCount = Math.Max(1, (cap + 34) / 35);
+                var blocks = new List<ContainerSubBlockGeometry>(blockCount);
+                for (var b = 0; b < blockCount; b++)
+                {
+                    var start = b * 35;
+                    var count = Math.Min(35, cap - start);
+                    blocks.Add(new ContainerSubBlockGeometry
+                    {
+                        BlockLabel = $"Compartment {b + 1}",
+                        Columns = 5,
+                        Rows = (count + 4) / 5,
+                        StartLinearSlot = start,
+                        SlotCount = count,
+                    });
+                }
+                return (blocks, cap, 3);
+            }
+
+            case ContainerType.RetainerMarket:
+            {
+                var cap = Math.Max(20, snap.Items.Count);
+                return ([new ContainerSubBlockGeometry
+                {
+                    BlockLabel = "Market Listings (Read-Only)",
+                    Columns = 5,
+                    Rows = (cap + 4) / 5,
+                    StartLinearSlot = 0,
+                    SlotCount = cap,
+                }], cap, 1);
+            }
+
+            case ContainerType.Equipped:
+            {
+                var cap = Math.Max(14, snap.Items.Count);
+                return ([new ContainerSubBlockGeometry
+                {
+                    BlockLabel = "Equipped Gear (Read-Only)",
+                    Columns = 7,
+                    Rows = (cap + 6) / 7,
+                    StartLinearSlot = 0,
+                    SlotCount = cap,
+                }], cap, 1);
+            }
+
+            case ContainerType.ArmouryChest:
+            {
+                if (!string.Equals(selectedArmourySubKey, "Occupied", StringComparison.Ordinal))
+                {
+                    var maxSlot = snap.Items
+                        .Where(i => string.Equals(i.SubContainerKey, selectedArmourySubKey, StringComparison.Ordinal))
+                        .Select(i => i.SlotIndex + 1)
+                        .DefaultIfEmpty(35)
+                        .Max();
+                    var cap = Math.Max(35, ((maxSlot + 4) / 5) * 5);
+                    return ([new ContainerSubBlockGeometry
+                    {
+                        BlockLabel = $"{FormatArmouryCategory(selectedArmourySubKey)} (Read-Only)",
+                        Columns = 5,
+                        Rows = cap / 5,
+                        StartLinearSlot = 0,
+                        SlotCount = cap,
+                    }], cap, 1);
+                }
+
+                var count = Math.Max(10, ((snap.Items.Count + 9) / 10) * 10);
+                return ([new ContainerSubBlockGeometry
+                {
+                    BlockLabel = "Occupied Armoury Slots (Read-Only)",
+                    Columns = 10,
+                    Rows = count / 10,
+                    StartLinearSlot = 0,
+                    SlotCount = count,
+                }], count, 1);
+            }
+
+            default:
+            {
+                var cap = Math.Max(10, snap.Items.Count);
+                return ([new ContainerSubBlockGeometry
+                {
+                    BlockLabel = snap.DisplayName,
+                    Columns = 10,
+                    Rows = (cap + 9) / 10,
+                    StartLinearSlot = 0,
+                    SlotCount = cap,
+                }], cap, 1);
+            }
+        }
+    }
+
+    public static int MapSubSlotToLinear(ContainerType type, string subKey, int slotIndex, int sequentialIndex, int totalSlots)
+    {
+        if (slotIndex < 0)
+        {
+            return Math.Clamp(sequentialIndex, 0, Math.Max(0, totalSlots - 1));
+        }
+
+        var linear = type switch
+        {
+            ContainerType.PlayerInventory => ((ParseTrailingPageNumber(subKey, 1) - 1) * 35) + slotIndex,
+            ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => ((ParseTrailingPageNumber(subKey, 1) - 1) * 35) + slotIndex,
+            ContainerType.Retainer => ((ParseTrailingPageNumber(subKey, 1) - 1) * 25) + slotIndex,
+            ContainerType.ArmouryChest when subKey.StartsWith("Armory", StringComparison.Ordinal) && totalSlots is 25 or 35 or 50 => slotIndex,
+            ContainerType.ArmouryChest => sequentialIndex,
+            _ => slotIndex,
+        };
+
+        return linear >= 0 && linear < totalSlots ? linear : Math.Clamp(sequentialIndex, 0, Math.Max(0, totalSlots - 1));
+    }
+
+    public static (string SubContainerKey, int SlotIndex) MapLinearToSubSlot(ContainerType type, int linearSlot, string selectedArmourySubKey = "Occupied")
+    {
+        return type switch
+        {
+            ContainerType.PlayerInventory => ($"Inventory{1 + (linearSlot / 35)}", linearSlot % 35),
+            ContainerType.Saddlebag => ($"SaddleBag{1 + (linearSlot / 35)}", linearSlot % 35),
+            ContainerType.PremiumSaddlebag => ($"PremiumSaddleBag{1 + (linearSlot / 35)}", linearSlot % 35),
+            ContainerType.Retainer => ($"RetainerPage{1 + (linearSlot / 25)}", linearSlot % 25),
+            ContainerType.ArmouryChest => (selectedArmourySubKey, linearSlot),
+            ContainerType.Equipped => ("EquippedItems", linearSlot),
+            ContainerType.RetainerMarket => ("RetainerMarket", linearSlot),
+            _ => ("Page1", linearSlot),
+        };
+    }
+
+    public static string FormatArmouryCategory(string subKey) => subKey.StartsWith("Armory", StringComparison.Ordinal)
+        ? subKey["Armory".Length..]
+        : subKey;
+
+    private IReadOnlyList<ItemStack> FilterArmouryItems(ContainerSnapshot snap)
+    {
+        if (snap.Type != ContainerType.ArmouryChest || string.Equals(_selectedArmourySubKey, "Occupied", StringComparison.Ordinal))
+        {
+            return snap.Items;
+        }
+
+        return snap.Items.Where(i => string.Equals(i.SubContainerKey, _selectedArmourySubKey, StringComparison.Ordinal)).ToList();
+    }
+
+    private static bool IsSupportedCabinetContainer(ContainerSnapshot snap)
+    {
+        // Hide unowned/empty Premium Saddlebag if never loaded or captured
+        if (snap.Type == ContainerType.PremiumSaddlebag && !snap.CapturedAtUtc.HasValue && snap.Items.Count == 0 && snap.Access != ContainerAccess.Live)
+        {
+            return false;
+        }
+
+        // Hide empty RetainerMarket compartments unless items are listed
+        if (snap.Type == ContainerType.RetainerMarket && snap.Items.Count == 0)
+        {
+            return false;
+        }
+
+        return snap.Type is ContainerType.PlayerInventory
+            or ContainerType.Saddlebag
+            or ContainerType.PremiumSaddlebag
+            or ContainerType.Retainer
+            or ContainerType.ArmouryChest
+            or ContainerType.Equipped
+            or ContainerType.RetainerMarket;
+    }
+
+    private static int GetContainerSortOrder(ContainerSnapshot snap) => snap.Type switch
+    {
+        ContainerType.PlayerInventory => 0,
+        ContainerType.Saddlebag => 1,
+        ContainerType.PremiumSaddlebag => 2,
+        ContainerType.Retainer when snap.IsAvailable => 3,
+        ContainerType.Retainer => 4,
+        ContainerType.ArmouryChest => 5,
+        ContainerType.Equipped => 6,
+        ContainerType.RetainerMarket => 7,
+        _ => 10,
+    };
+
+    private static int ParseTrailingPageNumber(string subKey, int fallback)
+    {
+        if (string.IsNullOrEmpty(subKey))
+        {
+            return fallback;
+        }
+
+        var end = subKey.Length - 1;
+        while (end >= 0 && char.IsDigit(subKey[end]))
+        {
+            end--;
+        }
+
+        if (end < subKey.Length - 1 && int.TryParse(subKey.AsSpan(end + 1), out var num) && num >= 1)
+        {
+            return num;
+        }
+
+        return fallback;
+    }
+}

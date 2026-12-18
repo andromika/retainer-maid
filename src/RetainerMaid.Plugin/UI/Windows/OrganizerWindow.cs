@@ -1,0 +1,600 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Planning;
+using RetainerMaid.Plugin.UI.Assets;
+using RetainerMaid.Plugin.UI.Components;
+using RetainerMaid.Plugin.UI.Theme;
+
+namespace RetainerMaid.Plugin.UI.Windows;
+
+/// <summary>
+/// Primary visual icon-grid cabinet Organizer supporting Original, Planned, and Diff views,
+/// stack-identity drag-and-drop, multi-selection, rich filtering, pop-out drawers,
+/// Undo/Redo, Reset to Proposal, and live MoveGraph + PlanValidation metrics (Sections 6 &amp; 7).
+/// </summary>
+public sealed class OrganizerWindow
+{
+    private static readonly string[] KnownClassificationTags =
+    [
+        ClassificationTags.Protected,
+        ClassificationTags.ImmediatelyUseful,
+        ClassificationTags.ActiveGoal,
+        ClassificationTags.Duplicate,
+        ClassificationTags.Redundant,
+        ClassificationTags.MarketableNow,
+        ClassificationTags.Commodity,
+        ClassificationTags.NpcTrashCandidate,
+        ClassificationTags.ShortTermStorage,
+        ClassificationTags.LongTermStorage,
+        ClassificationTags.NeedsReview,
+    ];
+
+    private readonly ThemeManager _themeManager;
+    private readonly MaidAssetProvider _assets;
+    private readonly IMetadataService _metadataService;
+    private readonly OrganizerState _organizerState;
+    private readonly DesiredLayoutService _desiredLayout;
+    private readonly InventoryGridCallbacks _gridCallbacks;
+    private readonly Action _onUndo;
+    private readonly Action _onRedo;
+    private readonly Action _onResetToProposal;
+    private readonly Action _onRecalculatePlan;
+    private readonly Action _onNavigateToExecution;
+    private readonly Action _onScanRequested;
+
+    private bool _showFilterDrawer;
+
+    public OrganizerWindow(
+        ThemeManager themeManager,
+        MaidAssetProvider assets,
+        IMetadataService metadataService,
+        OrganizerState organizerState,
+        DesiredLayoutService desiredLayout,
+        InventoryGridCallbacks gridCallbacks,
+        Action onUndo,
+        Action onRedo,
+        Action onResetToProposal,
+        Action onRecalculatePlan,
+        Action onNavigateToExecution,
+        Action onScanRequested)
+    {
+        _themeManager = themeManager;
+        _assets = assets;
+        _metadataService = metadataService;
+        _organizerState = organizerState;
+        _desiredLayout = desiredLayout;
+        _gridCallbacks = gridCallbacks;
+        _onUndo = onUndo;
+        _onRedo = onRedo;
+        _onResetToProposal = onResetToProposal;
+        _onRecalculatePlan = onRecalculatePlan;
+        _onNavigateToExecution = onNavigateToExecution;
+        _onScanRequested = onScanRequested;
+    }
+
+    public void Draw()
+    {
+        var theme = _themeManager.Current;
+        var p = theme.Palette;
+        var s = theme.Style;
+        var state = _organizerState.InventoryState;
+        var plan = _organizerState.Plan;
+
+        if (state is null || state.CharacterContentId == 0 || plan is null)
+        {
+            MaidPanel.DrawMascotCallout(
+                "##OrgEmptyState",
+                theme,
+                _assets,
+                MaidMascotExpression.Neutral,
+                "The inventory cabinet awaits your inspection.",
+                "Log into a character and scan accessible containers to populate your storage drawers.");
+            ImGui.Spacing();
+            if (MaidButton.Primary("Scan Accessible Containers", theme))
+            {
+                _onScanRequested();
+            }
+            return;
+        }
+
+        // Keyboard shortcuts for Undo (Ctrl+Z) / Redo (Ctrl+Y) when no text input is active
+        HandleKeyboardShortcuts();
+
+        // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
+        DrawTopViewAndSearchStrip(plan, theme);
+
+        if (_showFilterDrawer)
+        {
+            DrawFilterDrawer(theme);
+        }
+
+        if (_organizerState.Filters.HasAnyActiveFilter)
+        {
+            DrawActiveFilterNotice(theme);
+        }
+
+        // 2. Status / Rejection / Ambiguity / Validation Banners
+        DrawValidationAndFeedbackBanners(plan, theme);
+
+        MaidPanel.DrawLaceSeparator(theme);
+
+        // 3. Scrollable Cabinet Compartments (reserving space at bottom for persistent summary toolbar)
+        var footerReserve = (s.Density == MaidUiDensity.Compact ? 54f : 62f) * s.Scale;
+        using (var cabinetScroll = ImRaii.Child("##OrganizerCabinetScroll", new Vector2(0, -footerReserve), false))
+        {
+            if (cabinetScroll)
+            {
+                if (_organizerState.ViewMode == OrganizerViewMode.Diff)
+                {
+                    DrawDiffLegendAndCapacitySummary(plan, theme);
+                }
+
+                var containers = _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer);
+                var editableTargets = _organizerState.GetContainers(includeReadOnlyContainers: false)
+                    .Where(c => c.IsEditable)
+                    .ToList();
+
+                if (containers.Count == 0)
+                {
+                    MaidPanel.DrawMascotCallout(
+                        "##OrgNoDiff",
+                        theme,
+                        _assets,
+                        MaidMascotExpression.Happy,
+                        _organizerState.ViewMode == OrganizerViewMode.Diff
+                            ? "No compartment differences to display!"
+                            : "No containers match the current container filter.",
+                        _organizerState.ViewMode == OrganizerViewMode.Diff
+                            ? "Every item already resides in its desired compartment."
+                            : "Clear the container filter above to view all accessible drawers.");
+                }
+                else
+                {
+                    for (var i = 0; i < containers.Count; i++)
+                    {
+                        if (i > 0)
+                        {
+                            ImGui.Spacing();
+                            MaidPanel.DrawLaceSeparator(theme);
+                            ImGui.Spacing();
+                        }
+
+                        InventoryGrid.DrawContainerCompartment(
+                            containers[i],
+                            _organizerState,
+                            editableTargets,
+                            theme,
+                            _assets,
+                            _gridCallbacks,
+                            isInsidePopOutWindow: false);
+                    }
+                }
+            }
+        }
+
+        // 4. Persistent Summary Toolbar (Section 7.4)
+        DrawSummaryToolbar(plan, theme);
+    }
+
+    private void HandleKeyboardShortcuts()
+    {
+        var io = ImGui.GetIO();
+        if (io.WantTextInput || !io.KeyCtrl)
+        {
+            return;
+        }
+
+        if (ImGui.IsKeyPressed(ImGuiKey.Z, repeat: false) && _desiredLayout.CanUndo)
+        {
+            _onUndo();
+        }
+        else if (ImGui.IsKeyPressed(ImGuiKey.Y, repeat: false) && _desiredLayout.CanRedo)
+        {
+            _onRedo();
+        }
+    }
+
+    private void DrawTopViewAndSearchStrip(ReorganizationPlan plan, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var mode = _organizerState.ViewMode;
+
+        if (DrawModeTab("ORIGINAL", mode == OrganizerViewMode.Original, theme, "Read-only initial captured snapshot"))
+        {
+            _organizerState.ViewMode = OrganizerViewMode.Original;
+        }
+        ImGui.SameLine(0, 6f * s.Scale);
+
+        if (DrawModeTab("PLANNED", mode == OrganizerViewMode.Planned, theme, "Interactive desired-layout cabinet (drag stacks to reorganize)"))
+        {
+            _organizerState.ViewMode = OrganizerViewMode.Planned;
+        }
+        ImGui.SameLine(0, 6f * s.Scale);
+
+        var diffCount = plan.Layout.PhysicalMoveCount + plan.Layout.ConsolidationCount + plan.Layout.PlannedNpcSaleCount;
+        if (DrawModeTab($"DIFF ({diffCount})", mode == OrganizerViewMode.Diff, theme, "Meaningful compartment changes, consolidations, and outgoing moves"))
+        {
+            _organizerState.ViewMode = OrganizerViewMode.Diff;
+        }
+
+        ImGui.SameLine(0, 14f * s.Scale);
+        var query = _organizerState.Filters.SearchQuery;
+        ImGui.SetNextItemWidth(220f * s.Scale);
+        if (ImGui.InputTextWithHint("##OrgGlobalSearch", "Search items, category, tag, #ID...", ref query, 128))
+        {
+            _organizerState.Filters.SearchQuery = query;
+            _organizerState.MarkDirty();
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        var activeFilters = _organizerState.Filters.ActiveFilterCount;
+        var filterBtnLabel = activeFilters > 0 ? $"Filters ({activeFilters})" : "Filters";
+        if (MaidButton.Small($"{filterBtnLabel}##toggleFilters", theme, active: _showFilterDrawer || activeFilters > 0))
+        {
+            _showFilterDrawer = !_showFilterDrawer;
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        if (MaidButton.Small("Expand All", theme))
+        {
+            _organizerState.CollapsedContainerIds.Clear();
+        }
+        ImGui.SameLine(0, 4f * s.Scale);
+        if (MaidButton.Small("Collapse All", theme))
+        {
+            foreach (var c in _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer))
+            {
+                _organizerState.CollapsedContainerIds.Add(c.ContainerId);
+            }
+        }
+
+        if (_organizerState.SelectedSlotKeys.Count > 1)
+        {
+            ImGui.SameLine(0, 10f * s.Scale);
+            MaidBadge.Draw($"✦ {_organizerState.SelectedSlotKeys.Count} stacks selected", p.AccentPrimary, theme, "Drag any selected cell to move all selected unlocked stacks together.");
+        }
+    }
+
+    private static bool DrawModeTab(string label, bool active, MaidTheme theme, string tooltip)
+    {
+        var clicked = active
+            ? MaidButton.Primary(label, theme)
+            : MaidButton.Neutral(label, theme);
+        if (ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip)
+            {
+                ImGui.TextUnformatted(tooltip);
+            }
+        }
+        return clicked;
+    }
+
+    private void DrawFilterDrawer(MaidTheme theme)
+    {
+        var s = theme.Style;
+        var f = _organizerState.Filters;
+        var drawerH = (s.Density == MaidUiDensity.Compact ? 76f : 88f) * s.Scale;
+
+        using var panel = MaidPanel.BeginSubtlePanel("##OrgFilterDrawer", theme, new Vector2(0, drawerH), border: true);
+
+        // Row 1: Category, Container, Rarity, Quality
+        ImGui.SetNextItemWidth(155f * s.Scale);
+        var catPreview = f.CategoryFilter ?? "All Categories";
+        using (var catCombo = ImRaii.Combo("##fltCat", catPreview))
+        {
+            if (catCombo)
+            {
+                if (ImGui.Selectable("All Categories", f.CategoryFilter is null))
+                {
+                    f.CategoryFilter = null;
+                    _organizerState.MarkDirty();
+                }
+                foreach (var cat in _metadataService.GetAllUiCategoryNames())
+                {
+                    if (ImGui.Selectable(cat, string.Equals(f.CategoryFilter, cat, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        f.CategoryFilter = cat;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(165f * s.Scale);
+        var names = _organizerState.ContainerDisplayNames;
+        var contPreview = f.ContainerFilter is not null && names.TryGetValue(f.ContainerFilter, out var cn) ? cn : "All Compartments";
+        using (var contCombo = ImRaii.Combo("##fltCont", contPreview))
+        {
+            if (contCombo)
+            {
+                if (ImGui.Selectable("All Compartments", f.ContainerFilter is null))
+                {
+                    f.ContainerFilter = null;
+                    _organizerState.MarkDirty();
+                }
+                foreach (var (id, dispName) in names)
+                {
+                    if (ImGui.Selectable(dispName, string.Equals(f.ContainerFilter, id, StringComparison.Ordinal)))
+                    {
+                        f.ContainerFilter = id;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(125f * s.Scale);
+        var rarPreview = f.RarityFilter switch
+        {
+            1 => "Common (White)",
+            2 => "Uncommon (Green)",
+            3 => "Rare (Blue)",
+            4 => "Relic (Purple)",
+            7 => "Aetherial (Pink)",
+            _ => "All Rarities",
+        };
+        using (var rarCombo = ImRaii.Combo("##fltRar", rarPreview))
+        {
+            if (rarCombo)
+            {
+                (byte? Val, string Name)[] rarities = [(null, "All Rarities"), (1, "Common (White)"), (2, "Uncommon (Green)"), (3, "Rare (Blue)"), (4, "Relic (Purple)"), (7, "Aetherial (Pink)")];
+                foreach (var (val, rName) in rarities)
+                {
+                    if (ImGui.Selectable(rName, f.RarityFilter == val))
+                    {
+                        f.RarityFilter = val;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(105f * s.Scale);
+        using (var qualCombo = ImRaii.Combo("##fltQual", $"Quality: {f.QualityFilter}"))
+        {
+            if (qualCombo)
+            {
+                foreach (var q in Enum.GetValues<OrganizerQualityFilter>())
+                {
+                    if (ImGui.Selectable(q.ToString(), f.QualityFilter == q))
+                    {
+                        f.QualityFilter = q;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        // Row 2: Protection, Classification Tag, Disposition, Movement State, Show Read-Only
+        ImGui.SetNextItemWidth(145f * s.Scale);
+        using (var protCombo = ImRaii.Combo("##fltProt", $"Protection: {f.ProtectionFilter}"))
+        {
+            if (protCombo)
+            {
+                foreach (var pr in Enum.GetValues<OrganizerProtectionFilter>())
+                {
+                    if (ImGui.Selectable(pr.ToString(), f.ProtectionFilter == pr))
+                    {
+                        f.ProtectionFilter = pr;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(150f * s.Scale);
+        using (var tagCombo = ImRaii.Combo("##fltTag", f.ClassificationTagFilter ?? "All Rule Tags"))
+        {
+            if (tagCombo)
+            {
+                if (ImGui.Selectable("All Rule Tags", f.ClassificationTagFilter is null))
+                {
+                    f.ClassificationTagFilter = null;
+                    _organizerState.MarkDirty();
+                }
+                foreach (var tag in KnownClassificationTags)
+                {
+                    if (ImGui.Selectable(tag, string.Equals(f.ClassificationTagFilter, tag, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        f.ClassificationTagFilter = tag;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(155f * s.Scale);
+        using (var dispCombo = ImRaii.Combo("##fltDisp", f.DispositionFilter?.ToString() ?? "All Dispositions"))
+        {
+            if (dispCombo)
+            {
+                if (ImGui.Selectable("All Dispositions", !f.DispositionFilter.HasValue))
+                {
+                    f.DispositionFilter = null;
+                    _organizerState.MarkDirty();
+                }
+                foreach (var d in Enum.GetValues<ItemDisposition>())
+                {
+                    if (ImGui.Selectable(d.ToString(), f.DispositionFilter == d))
+                    {
+                        f.DispositionFilter = d;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(145f * s.Scale);
+        using (var movCombo = ImRaii.Combo("##fltMov", $"State: {f.MovementFilter}"))
+        {
+            if (movCombo)
+            {
+                foreach (var mv in Enum.GetValues<OrganizerMovementFilter>())
+                {
+                    if (ImGui.Selectable(mv.ToString(), f.MovementFilter == mv))
+                    {
+                        f.MovementFilter = mv;
+                        _organizerState.MarkDirty();
+                    }
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        var showRo = theme.Settings.ShowReadOnlyContainersInOrganizer;
+        if (ImGui.Checkbox("Armoury/Equipped", ref showRo))
+        {
+            theme.Settings.ShowReadOnlyContainersInOrganizer = showRo;
+        }
+    }
+
+    private void DrawActiveFilterNotice(MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var f = _organizerState.Filters;
+        var containers = _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer);
+        var matchTotal = containers.Sum(c => c.MatchingItemCount);
+        var protTotal = containers.Sum(c => c.ProtectedItemCount);
+
+        ImGui.TextColored(
+            p.AccentSecondary,
+            $"✦ Active Filters ({f.ActiveFilterCount}): {matchTotal} matching slot(s) highlighted across drawers ({protTotal} protected item(s) remain visible in-slot).");
+        ImGui.SameLine();
+        if (MaidButton.Small("Clear Filters", theme))
+        {
+            f.Clear();
+            _organizerState.MarkDirty();
+        }
+    }
+
+    private void DrawValidationAndFeedbackBanners(ReorganizationPlan plan, MaidTheme theme)
+    {
+        if (!string.IsNullOrWhiteSpace(_organizerState.LastFeedbackMessage))
+        {
+            var col = _organizerState.LastFeedbackIsError ? MaidColors.StatusError : MaidColors.StatusFresh;
+            var sym = _organizerState.LastFeedbackIsError ? "✖" : "✓";
+            ImGui.TextColored(col, $"{sym} {_organizerState.LastFeedbackMessage}");
+            ImGui.SameLine();
+            if (MaidButton.Small("Dismiss##fb", theme))
+            {
+                _organizerState.SetFeedback(null, false);
+            }
+        }
+
+        // Surface snapshot-refresh identity ambiguities explicitly (Section 15)
+        var ambiguousList = _desiredLayout.Overrides.Values.Where(o => o.IsAmbiguous).ToList();
+        foreach (var amb in ambiguousList)
+        {
+            var itemName = _metadataService.GetItemMetadata(amb.ItemId)?.Name ?? $"Item #{amb.ItemId}";
+            ImGui.TextColored(MaidColors.StatusReview, $"⚠ Ambiguous Override ({itemName}): {amb.AmbiguityReason}");
+            ImGui.SameLine();
+            if (MaidButton.Small($"Clear##amb_{amb.OriginSlotKey}", theme))
+            {
+                _gridCallbacks.OnResolveAmbiguousOverride(amb.OriginSlotKey, null);
+            }
+        }
+
+        // Surface infeasible desired-layout conflicts while preserving user's editable draft (Section 6.4)
+        if (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
+        {
+            ImGui.TextColored(
+                MaidColors.StatusError,
+                $"✖ Plan Conflict (Execution Blocked — Draft Preserved): {plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Validation failed."}");
+        }
+    }
+
+    private static void DrawDiffLegendAndCapacitySummary(ReorganizationPlan plan, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        MaidBadge.Draw("↗ Moving Out", MaidColors.DiffMovingOut, theme);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidBadge.Draw("⊕ Consolidation", MaidColors.DiffConsolidation, theme);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidBadge.Draw("¤ Proposed NPC Sale", MaidColors.DiffNpcSale, theme);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidBadge.Draw("+ Newly Assigned", MaidColors.DiffNewlyAssigned, theme);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidBadge.Draw("♥ User Selected", MaidColors.DiffUserSelected, theme);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidBadge.Draw("⛨ Protected / Unchanged", MaidColors.DiffUnchanged, theme);
+
+        ImGui.Spacing();
+        ImGui.TextColored(
+            p.TextSecondary,
+            $"Staging Requirement: {plan.MoveGraph.PeakStagingSlotsUsed} peak player slots ({plan.MoveGraph.InitialFreePlayerSlots} free)   |   Operations: {plan.MoveGraph.Operations.Count}   |   Feasible: {(plan.MoveGraph.IsFeasible && plan.Validation.IsValid ? "Yes" : "No — Conflicts Present")}");
+        ImGui.Spacing();
+    }
+
+    private void DrawSummaryToolbar(ReorganizationPlan plan, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        MaidPanel.DrawLaceSeparator(theme);
+
+        var warningCount = plan.Validation.Warnings.Count + plan.Validation.Errors.Count + _desiredLayout.AmbiguousOverrideCount;
+        var warnColor = (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
+            ? MaidColors.StatusError
+            : (warningCount > 0 ? MaidColors.StatusReview : MaidColors.StatusFresh);
+
+        ImGui.TextColored(
+            p.TextPrimary,
+            $"{plan.Layout.PhysicalMoveCount} item moves   |   {plan.Layout.ConsolidationCount} stack consolidations   |   {plan.MoveGraph.RetainersToVisit.Count} retainer visits   |");
+        ImGui.SameLine();
+        ImGui.TextColored(
+            warnColor,
+            !plan.Validation.IsValid || !plan.MoveGraph.IsFeasible
+                ? $"{plan.Validation.Errors.Count} blocking error(s), {warningCount} notice(s)"
+                : $"{warningCount} unresolved warning(s)");
+
+        using (ImRaii.Disabled(!_desiredLayout.CanUndo))
+        {
+            if (MaidButton.Neutral($"Undo ({_desiredLayout.UndoCount})", theme))
+            {
+                _onUndo();
+            }
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        using (ImRaii.Disabled(!_desiredLayout.CanRedo))
+        {
+            if (MaidButton.Neutral($"Redo ({_desiredLayout.RedoCount})", theme))
+            {
+                _onRedo();
+            }
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        if (MaidButton.Secondary("Reset to Proposal", theme))
+        {
+            _onResetToProposal();
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        if (MaidButton.Neutral("Recalculate", theme))
+        {
+            _onRecalculatePlan();
+        }
+
+        ImGui.SameLine(0, 12f * s.Scale);
+        if (MaidButton.Primary("Review Execution Plan →", theme))
+        {
+            _onNavigateToExecution();
+        }
+    }
+}

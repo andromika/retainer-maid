@@ -10,9 +10,9 @@ using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Persistence;
 
-public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository
+public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 7;
+    private const int CurrentSchemaVersion = 8;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -92,6 +92,11 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             if (existingVersion < 7)
             {
                 ApplyMigrationV7(conn);
+            }
+
+            if (existingVersion < 8)
+            {
+                ApplyMigrationV8(conn);
             }
         }
     }
@@ -1853,6 +1858,210 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         markCmd.Transaction = tx;
         markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
         markCmd.Parameters.AddWithValue("$v", 7);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    public void ReplaceStackLayoutOverrides(ulong characterContentId, IEnumerable<StackLayoutOverride> overrides, DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(overrides);
+        if (characterContentId == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var ensureChar = conn.CreateCommand())
+            {
+                ensureChar.Transaction = tx;
+                ensureChar.CommandText = """
+                    INSERT INTO characters (content_id, name, home_world, last_seen_utc)
+                    VALUES ($id, '', '', $seen)
+                    ON CONFLICT(content_id) DO NOTHING;
+                    """;
+                ensureChar.Parameters.AddWithValue("$id", unchecked((long)characterContentId));
+                ensureChar.Parameters.AddWithValue("$seen", nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                ensureChar.ExecuteNonQuery();
+            }
+
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM stack_layout_overrides WHERE character_content_id = $charId;";
+                del.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                del.ExecuteNonQuery();
+            }
+
+            foreach (var ov in overrides)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO stack_layout_overrides (
+                        character_content_id, origin_slot_key, identity_key, item_id, is_hq,
+                        last_known_qty, target_container_id, preferred_target_slot,
+                        is_protected_override, is_ambiguous, ambiguity_reason, updated_at_utc
+                    ) VALUES (
+                        $charId, $originKey, $identityKey, $itemId, $isHq,
+                        $qty, $targetContainer, $prefSlot,
+                        $protOverride, $isAmbiguous, $ambReason, $updatedAt
+                    );
+                    """;
+                cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                cmd.Parameters.AddWithValue("$originKey", ov.OriginSlotKey);
+                cmd.Parameters.AddWithValue("$identityKey", ov.IdentityKey);
+                cmd.Parameters.AddWithValue("$itemId", (long)ov.ItemId);
+                cmd.Parameters.AddWithValue("$isHq", ov.IsHq ? 1 : 0);
+                cmd.Parameters.AddWithValue("$qty", ov.LastKnownQuantity);
+                cmd.Parameters.AddWithValue("$targetContainer", (object?)ov.TargetContainerId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$prefSlot", ov.PreferredTargetLinearSlot.HasValue ? ov.PreferredTargetLinearSlot.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("$protOverride", ov.IsProtectedOverride.HasValue ? (ov.IsProtectedOverride.Value ? 1 : 0) : DBNull.Value);
+                cmd.Parameters.AddWithValue("$isAmbiguous", ov.IsAmbiguous ? 1 : 0);
+                cmd.Parameters.AddWithValue("$ambReason", (object?)ov.AmbiguityReason ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$updatedAt", ov.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
+    public IReadOnlyDictionary<string, StackLayoutOverride> LoadStackLayoutOverrides(ulong characterContentId)
+    {
+        var result = new Dictionary<string, StackLayoutOverride>(StringComparer.Ordinal);
+        if (characterContentId == 0)
+        {
+            return result;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT origin_slot_key, identity_key, item_id, is_hq, last_known_qty,
+                       target_container_id, preferred_target_slot, is_protected_override,
+                       is_ambiguous, ambiguity_reason, updated_at_utc
+                FROM stack_layout_overrides
+                WHERE character_content_id = $charId;
+                """;
+            cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var originKey = reader.GetString(0);
+                result[originKey] = new StackLayoutOverride
+                {
+                    OriginSlotKey = originKey,
+                    IdentityKey = reader.GetString(1),
+                    ItemId = (uint)reader.GetInt64(2),
+                    IsHq = reader.GetInt32(3) != 0,
+                    LastKnownQuantity = reader.GetInt32(4),
+                    TargetContainerId = reader.IsDBNull(5) ? null : reader.GetString(5),
+                    PreferredTargetLinearSlot = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                    IsProtectedOverride = reader.IsDBNull(7) ? null : reader.GetInt32(7) != 0,
+                    IsAmbiguous = reader.GetInt32(8) != 0,
+                    AmbiguityReason = reader.IsDBNull(9) ? null : reader.GetString(9),
+                    UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                };
+            }
+        }
+
+        return result;
+    }
+
+    public void SaveSettingJson(string key, string json, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            throw new ArgumentException("Setting key cannot be empty.", nameof(key));
+        }
+
+        ArgumentNullException.ThrowIfNull(json);
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO plugin_kv_settings (setting_key, setting_value_json, updated_at_utc)
+                VALUES ($key, $val, $updated)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    setting_value_json = excluded.setting_value_json,
+                    updated_at_utc = excluded.updated_at_utc;
+                """;
+            cmd.Parameters.AddWithValue("$key", key);
+            cmd.Parameters.AddWithValue("$val", json);
+            cmd.Parameters.AddWithValue("$updated", nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public string? LoadSettingJson(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT setting_value_json FROM plugin_kv_settings WHERE setting_key = $key;";
+            cmd.Parameters.AddWithValue("$key", key);
+            var scalar = cmd.ExecuteScalar();
+            return scalar as string;
+        }
+    }
+
+    private static void ApplyMigrationV8(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        ExecuteNonQuery(conn, """
+            CREATE TABLE IF NOT EXISTS stack_layout_overrides (
+                character_content_id INTEGER NOT NULL,
+                origin_slot_key TEXT NOT NULL,
+                identity_key TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                is_hq INTEGER NOT NULL,
+                last_known_qty INTEGER NOT NULL,
+                target_container_id TEXT NULL,
+                preferred_target_slot INTEGER NULL,
+                is_protected_override INTEGER NULL,
+                is_ambiguous INTEGER NOT NULL,
+                ambiguity_reason TEXT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (character_content_id, origin_slot_key),
+                FOREIGN KEY (character_content_id) REFERENCES characters(content_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS plugin_kv_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value_json TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            );
+            """, tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 8);
         markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         markCmd.ExecuteNonQuery();
 

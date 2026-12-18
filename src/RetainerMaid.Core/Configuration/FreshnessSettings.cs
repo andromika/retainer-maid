@@ -5,8 +5,8 @@ namespace RetainerMaid.Core.Configuration;
 /// </summary>
 public sealed class FreshnessSettings
 {
-    public TimeSpan PlayerInventoryMaxAge { get; init; } = TimeSpan.FromMinutes(5);
-    public TimeSpan SaddlebagMaxAge { get; init; } = TimeSpan.FromHours(24);
-    public TimeSpan RetainerMaxAge { get; init; } = TimeSpan.FromHours(24);
-    public TimeSpan DefaultContainerMaxAge { get; init; } = TimeSpan.FromHours(24);
+    public TimeSpan PlayerInventoryMaxAge { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan SaddlebagMaxAge { get; set; } = TimeSpan.FromHours(24);
+    public TimeSpan RetainerMaxAge { get; set; } = TimeSpan.FromHours(24);
+    public TimeSpan DefaultContainerMaxAge { get; set; } = TimeSpan.FromHours(24);
 }

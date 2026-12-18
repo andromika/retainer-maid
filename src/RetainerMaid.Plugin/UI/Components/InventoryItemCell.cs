@@ -1,0 +1,393 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Plugin.UI.Assets;
+using RetainerMaid.Plugin.UI.Theme;
+using RetainerMaid.Plugin.UI.Windows;
+
+namespace RetainerMaid.Plugin.UI.Components;
+
+public sealed class InventoryGridCallbacks
+{
+    public required Action<IReadOnlyList<string>, string, int?> OnDropStacks { get; init; }
+    public required Action<IReadOnlyList<string>, bool> OnSetStacksProtected { get; init; }
+    public required Action<IReadOnlyList<string>> OnRevertStacks { get; init; }
+    public required Action<uint, bool> OnToggleItemTypeOffLimits { get; init; }
+    public required Action<string, string?> OnResolveAmbiguousOverride { get; init; }
+}
+
+/// <summary>
+/// Renders a single FFXIV inventory slot cell with real Lumina item texture, HQ sheen/badge,
+/// stack quantity, game rarity trim, protection lock, movement/diff indicator, search highlight,
+/// drag-and-drop source/target, context menu, and rich tooltip (Sections 6.3 &amp; 6.4).
+/// </summary>
+public static class InventoryItemCell
+{
+    public static void Draw(
+        ContainerGridViewModel container,
+        InventoryCellViewModel cell,
+        OrganizerState organizerState,
+        IReadOnlyList<ContainerGridViewModel> editableTargets,
+        MaidTheme theme,
+        MaidAssetProvider assets,
+        InventoryGridCallbacks callbacks)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var size = new Vector2(s.InventoryCellSize, s.InventoryCellSize);
+        var pos = ImGui.GetCursorScreenPos();
+        var max = pos + size;
+
+        var isEmpty = cell.VisualKind == InventoryCellVisualKind.Empty || cell.Stack is null;
+        var isSelected = !isEmpty && !string.IsNullOrWhiteSpace(cell.OriginSlotKey) && organizerState.SelectedSlotKeys.Contains(cell.OriginSlotKey);
+
+        ImGui.InvisibleButton($"##cell_{container.ContainerId}_{cell.LinearSlotIndex}", size, ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight);
+        var hovered = ImGui.IsItemHovered();
+        var leftClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
+
+        if (leftClicked)
+        {
+            var io = ImGui.GetIO();
+            organizerState.HandleCellSelectionClick(container, cell, io.KeyCtrl, io.KeyShift);
+        }
+
+        // Drag source (strictly disabled for protected/locked, ghost, read-only, or unavailable items)
+        if (!isEmpty && cell.IsDraggable && ImGui.BeginDragDropSource(ImGuiDragDropFlags.None))
+        {
+            try
+            {
+                var dragBatch = organizerState.GetDragBatchForCell(cell);
+                organizerState.DraggingSlotKeys = dragBatch;
+                ReadOnlySpan<byte> token = BitConverter.GetBytes(dragBatch.Count);
+                ImGui.SetDragDropPayload(MaidContainerHeader.DragPayloadType, token, ImGuiCond.None);
+
+                var itemName = cell.Metadata?.Name ?? $"Item #{cell.Stack!.ItemId}";
+                if (cell.Metadata is not null && assets.TryGetItemIcon(cell.Metadata.IconId, cell.Stack!.IsHq, out var dragTex) && dragTex is not null)
+                {
+                    ImGui.Image(dragTex.Handle, new Vector2(24f * s.Scale, 24f * s.Scale));
+                    ImGui.SameLine(0, 6f * s.Scale);
+                }
+
+                ImGui.TextUnformatted(dragBatch.Count > 1
+                    ? $"Move {dragBatch.Count} selected stacks..."
+                    : $"Move {itemName} ×{cell.DisplayQuantity}...");
+            }
+            finally
+            {
+                ImGui.EndDragDropSource();
+            }
+        }
+
+        // Drop target (active on any slot inside an editable Planned container)
+        var isDropHovered = false;
+        if (container.IsEditable && ImGui.BeginDragDropTarget())
+        {
+            try
+            {
+                isDropHovered = true;
+                var payload = ImGui.AcceptDragDropPayload(MaidContainerHeader.DragPayloadType, ImGuiDragDropFlags.None);
+                if (!payload.IsNull && payload.Delivery && organizerState.DraggingSlotKeys.Count > 0)
+                {
+                    var droppedKeys = organizerState.DraggingSlotKeys.ToList();
+                    organizerState.DraggingSlotKeys = [];
+                    var preferredSlot = isEmpty ? cell.LinearSlotIndex : (int?)null;
+                    callbacks.OnDropStacks(droppedKeys, container.ContainerId, preferredSlot);
+                }
+            }
+            finally
+            {
+                ImGui.EndDragDropTarget();
+            }
+        }
+
+        var drawList = ImGui.GetWindowDrawList();
+
+        // 1. Cell background
+        var bgCol = !container.IsAvailable
+            ? p.CellUnavailableBg
+            : isEmpty
+                ? (hovered && container.IsEditable ? p.CellHoverBg : p.CellEmptyBg)
+                : (hovered ? p.CellHoverBg : p.CellBg);
+        drawList.AddRectFilled(pos, max, MaidColors.ToU32(bgCol), s.CellRounding);
+
+        if (!isEmpty)
+        {
+            var stack = cell.Stack!;
+            var meta = cell.Metadata;
+            var alpha = !container.IsAvailable
+                ? 0.42f
+                : !cell.MatchesActiveFilter
+                    ? 0.24f
+                    : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
+                        ? 0.45f
+                        : 1.0f;
+
+            var pad = MathF.Max(2f, 2.5f * s.Scale);
+            var iconMin = new Vector2(pos.X + pad, pos.Y + pad);
+            var iconMax = new Vector2(max.X - pad, max.Y - pad);
+
+            // 2. Real FFXIV item icon via ITextureProvider (with clean monogram fallback if headless)
+            if (meta is not null && assets.TryGetItemIcon(meta.IconId, stack.IsHq, out var tex) && tex is not null)
+            {
+                var tint = MaidColors.ToU32(new Vector4(1f, 1f, 1f, alpha));
+                drawList.AddImageRounded(tex.Handle, iconMin, iconMax, Vector2.Zero, Vector2.One, tint, MathF.Max(1f, s.CellRounding - 1f));
+            }
+            else
+            {
+                var fallbackLabel = BuildFallbackMonogram(meta?.Name, stack.ItemId);
+                var ts = ImGui.CalcTextSize(fallbackLabel);
+                var tx = pos.X + ((size.X - ts.X) * 0.5f);
+                var ty = pos.Y + ((size.Y - ts.Y) * 0.5f);
+                drawList.AddText(new Vector2(tx, ty), MaidColors.ToU32(MaidColors.WithAlpha(p.TextSecondary, alpha)), fallbackLabel);
+            }
+
+            // 3. Game rarity trim along bottom inner edge (separate dimension from selection & movement!)
+            if (meta is not null && meta.Rarity > 1)
+            {
+                var rarCol = MaidColors.WithAlpha(MaidColors.GetRarityColor(meta.Rarity), 0.85f * alpha);
+                drawList.AddRectFilled(
+                    new Vector2(pos.X + 2f, max.Y - MathF.Max(2f, 2.5f * s.Scale)),
+                    new Vector2(max.X - 2f, max.Y - 1f),
+                    MaidColors.ToU32(rarCol));
+            }
+
+            // 4. HQ marker at top-left (supplements native HQ game icon texture)
+            if (stack.IsHq)
+            {
+                var hqPos = new Vector2(pos.X + (2.5f * s.Scale), pos.Y + (1.5f * s.Scale));
+                drawList.AddRectFilled(
+                    hqPos,
+                    hqPos + new Vector2(12f * s.Scale, 10f * s.Scale),
+                    MaidColors.ToU32(new Vector4(0.10f, 0.09f, 0.13f, 0.82f * alpha)),
+                    2f);
+                drawList.AddText(
+                    new Vector2(hqPos.X + (1.5f * s.Scale), hqPos.Y - (1f * s.Scale)),
+                    MaidColors.ToU32(MaidColors.WithAlpha(p.AccentGold, alpha)),
+                    "✦");
+            }
+
+            // 5. Top-right state indicator (prioritized so cell is never visually overloaded)
+            DrawTopRightStateMarker(drawList, cell, pos, max, s.Scale, alpha);
+
+            // 6. Stack quantity overlay at bottom-right
+            if (cell.DisplayQuantity > 1 || cell.IsConsolidated)
+            {
+                var qtyStr = FormatCompactQuantity(cell.DisplayQuantity);
+                var qSize = ImGui.CalcTextSize(qtyStr);
+                var qx = max.X - qSize.X - (3f * s.Scale);
+                var qy = max.Y - qSize.Y - (2.5f * s.Scale);
+
+                drawList.AddRectFilled(
+                    new Vector2(qx - 2f, qy),
+                    new Vector2(max.X - 1.5f, max.Y - 1.5f),
+                    MaidColors.ToU32(new Vector4(0.08f, 0.08f, 0.11f, 0.78f * alpha)),
+                    2f);
+
+                var qtyColor = cell.IsConsolidated ? MaidColors.DiffConsolidation : MaidColors.Apron;
+                drawList.AddText(new Vector2(qx, qy), MaidColors.ToU32(MaidColors.WithAlpha(qtyColor, alpha)), qtyStr);
+            }
+        }
+
+        // 7. Cell frame border: Drop Target > Selected (Rose) > Search Match (Lavender) > Default subtle border
+        if (isDropHovered)
+        {
+            drawList.AddRect(pos, max, MaidColors.ToU32(p.AccentPrimary), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
+        }
+        else if (isSelected)
+        {
+            drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.Rose), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
+        }
+        else if (!isEmpty && cell.IsSearchHighlight)
+        {
+            drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.Lavender), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
+        }
+        else
+        {
+            drawList.AddRect(pos, max, MaidColors.ToU32(p.BorderSubtle), s.CellRounding, ImDrawFlags.None, 1f);
+        }
+
+        // 8. Tooltip & Context Menu for occupied cells
+        if (!isEmpty)
+        {
+            if (hovered)
+            {
+                var names = organizerState.ContainerDisplayNames;
+                var currentName = names.GetValueOrDefault(cell.Stack!.ContainerId, cell.Stack.ContainerId);
+                string? plannedName = null;
+                if (cell.Placement is not null)
+                {
+                    plannedName = cell.IsProposedNpcSale
+                        ? "NPC Vendor (Appraisal Review)"
+                        : names.GetValueOrDefault(cell.Placement.TargetContainerId, cell.Placement.TargetContainerId);
+                }
+
+                MaidTooltip.DrawItemTooltip(
+                    theme,
+                    assets,
+                    cell.Stack,
+                    cell.Metadata,
+                    currentName,
+                    plannedName,
+                    cell.Placement,
+                    cell.StackOverride,
+                    cell.ItemOverride,
+                    cell.PriceEvaluation,
+                    cell.Ownership,
+                    cell.Disposition,
+                    cell.DisplayQuantity);
+            }
+
+            DrawCellContextMenu(container, cell, organizerState, editableTargets, callbacks);
+        }
+    }
+
+    private static void DrawTopRightStateMarker(
+        ImDrawListPtr drawList,
+        InventoryCellViewModel cell,
+        Vector2 pos,
+        Vector2 max,
+        float scale,
+        float alpha)
+    {
+        var cornerSize = MathF.Max(7f, 9f * scale);
+        var p1 = new Vector2(max.X - cornerSize, pos.Y + 1f);
+        var p2 = new Vector2(max.X - 1f, pos.Y + 1f);
+        var p3 = new Vector2(max.X - 1f, pos.Y + cornerSize);
+
+        if (cell.IsProtected)
+        {
+            // Lock shield corner badge
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusProtected, 0.92f * alpha)));
+            return;
+        }
+
+        if (cell.IsUserPinned)
+        {
+            // Rose user-pinned marker
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.Rose, 0.95f * alpha)));
+            return;
+        }
+
+        if (cell.IsProposedNpcSale)
+        {
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffNpcSale, 0.92f * alpha)));
+            return;
+        }
+
+        if (cell.IsMovingOut)
+        {
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffMovingOut, 0.92f * alpha)));
+            return;
+        }
+
+        if (cell.IsConsolidated)
+        {
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffConsolidation, 0.92f * alpha)));
+            return;
+        }
+
+        if (cell.IsNewlyAssigned)
+        {
+            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffNewlyAssigned, 0.92f * alpha)));
+        }
+    }
+
+    private static void DrawCellContextMenu(
+        ContainerGridViewModel container,
+        InventoryCellViewModel cell,
+        OrganizerState organizerState,
+        IReadOnlyList<ContainerGridViewModel> editableTargets,
+        InventoryGridCallbacks callbacks)
+    {
+        if (string.IsNullOrWhiteSpace(cell.OriginSlotKey) || cell.Stack is null)
+        {
+            return;
+        }
+
+        using var popup = ImRaii.ContextPopupItem($"ctx_{container.ContainerId}_{cell.LinearSlotIndex}");
+        if (!popup)
+        {
+            return;
+        }
+
+        var itemName = cell.Metadata?.Name ?? $"Item #{cell.Stack.ItemId}";
+        var targetKeys = organizerState.SelectedSlotKeys.Contains(cell.OriginSlotKey) && organizerState.SelectedSlotKeys.Count > 1
+            ? organizerState.SelectedSlotKeys.ToList()
+            : new List<string> { cell.OriginSlotKey };
+
+        var batchLabel = targetKeys.Count > 1 ? $"{targetKeys.Count} Selected Stacks" : itemName;
+        ImGui.TextDisabled(batchLabel);
+        ImGui.Separator();
+
+        if (!cell.IsProtected && !container.IsReadOnlyType && container.IsAvailable)
+        {
+            using var moveMenu = ImRaii.Menu($"Assign {batchLabel} to Compartment");
+            if (moveMenu)
+            {
+                foreach (var target in editableTargets)
+                {
+                    var label = !string.IsNullOrWhiteSpace(target.RoleName)
+                        ? $"{target.DisplayName} — {target.RoleName} ({target.PlannedOccupiedSlots}/{target.Capacity})"
+                        : $"{target.DisplayName} ({target.PlannedOccupiedSlots}/{target.Capacity})";
+                    if (ImGui.MenuItem(label))
+                    {
+                        callbacks.OnDropStacks(targetKeys, target.ContainerId, null);
+                    }
+                }
+            }
+        }
+
+        if (cell.StackOverride is not null && ImGui.MenuItem("Revert Stack Override to Proposal"))
+        {
+            callbacks.OnRevertStacks(targetKeys);
+        }
+
+        if (!container.IsReadOnlyType)
+        {
+            var stackLocked = cell.StackOverride?.IsProtectedOverride == true;
+            if (ImGui.MenuItem(stackLocked ? "Unlock This Stack" : "Lock This Stack in Current Slot"))
+            {
+                callbacks.OnSetStacksProtected(targetKeys, !stackLocked);
+            }
+        }
+
+        var itemOffLimits = cell.ItemOverride?.IsOffLimits == true;
+        if (ImGui.MenuItem(itemOffLimits ? $"Remove Off-Limits from All '{itemName}'" : $"Mark All '{itemName}' Off-Limits"))
+        {
+            callbacks.OnToggleItemTypeOffLimits(cell.Stack.ItemId, !itemOffLimits);
+        }
+
+        if (cell.StackOverride?.IsAmbiguous == true)
+        {
+            ImGui.Separator();
+            if (ImGui.MenuItem("Confirm Override on This Stack"))
+            {
+                callbacks.OnResolveAmbiguousOverride(cell.StackOverride.OriginSlotKey, cell.OriginSlotKey);
+            }
+            if (ImGui.MenuItem("Dismiss Ambiguous Override"))
+            {
+                callbacks.OnResolveAmbiguousOverride(cell.StackOverride.OriginSlotKey, null);
+            }
+        }
+    }
+
+    private static string BuildFallbackMonogram(string? name, uint itemId)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return $"#{itemId % 100}";
+        }
+
+        var trimmed = name.Trim();
+        return trimmed.Length <= 2 ? trimmed.ToUpperInvariant() : trimmed[..2].ToUpperInvariant();
+    }
+
+    private static string FormatCompactQuantity(int quantity)
+    {
+        if (quantity >= 10_000)
+        {
+            return $"{quantity / 1000}k";
+        }
+        return quantity.ToString();
+    }
+}

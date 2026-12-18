@@ -15,7 +15,8 @@ public interface ILayoutOptimizationService
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         PlanningSettings settings,
         DateTimeOffset nowUtc,
-        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null);
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null);
 }
 
 public sealed class LayoutOptimizationService : ILayoutOptimizationService
@@ -27,7 +28,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         PlanningSettings settings,
         DateTimeOffset nowUtc,
-        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null)
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -67,17 +69,31 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
+        if (stackOverrides is not null)
+        {
+            foreach (var ambiguous in stackOverrides.Values.Where(o => o.IsAmbiguous))
+            {
+                warnings.Add($"Ambiguous desired-layout override for item #{ambiguous.ItemId} ({ambiguous.OriginSlotKey}): {ambiguous.AmbiguityReason ?? "Exact stack identity could not be verified after snapshot refresh."}");
+            }
+        }
+
         // Step 1: Lock fixed, protected, NPC sale, and non-movable items in place.
         foreach (var slot in allSlots)
         {
             var cInfo = containerMeta[slot.Entry.Snapshot.ContainerId];
             dispositions.TryGetValue(slot.SlotKey, out var decision);
             overrides.TryGetValue(slot.Item.ItemId, out var userOverride);
+            StackLayoutOverride? stackOverride = null;
+            if (stackOverrides is not null && stackOverrides.TryGetValue(slot.SlotKey, out var candidateStackOv) && !candidateStackOv.IsAmbiguous)
+            {
+                stackOverride = candidateStackOv;
+            }
             metadataById.TryGetValue(slot.Item.ItemId, out var itemMeta);
 
             var dispAction = decision?.Action ?? ItemDisposition.Unknown;
             var isProtected = dispAction == ItemDisposition.OffLimits
-                || (decision?.Classification.HasTag(ClassificationTags.Protected) == true);
+                || (decision?.Classification.HasTag(ClassificationTags.Protected) == true)
+                || (stackOverride?.IsProtectedOverride == true);
 
             if (cInfo.Tier == StorageTier.Excluded || isProtected)
             {
@@ -97,7 +113,16 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 continue;
             }
 
-            if (dispAction == ItemDisposition.PrepareForNpcSale)
+            var requestedPinId = !string.IsNullOrWhiteSpace(stackOverride?.TargetContainerId)
+                ? stackOverride.TargetContainerId
+                : userOverride?.PinnedContainerId;
+            var isExplicitStackPin = !string.IsNullOrWhiteSpace(stackOverride?.TargetContainerId);
+
+            var hasValidPin = !string.IsNullOrWhiteSpace(requestedPinId)
+                && containerMeta.TryGetValue(requestedPinId, out var pinnedMeta)
+                && pinnedMeta.Tier != StorageTier.Excluded;
+
+            if (dispAction == ItemDisposition.PrepareForNpcSale && !hasValidPin)
             {
                 placements[slot.SlotKey] = new PlannedItemPlacement
                 {
@@ -114,10 +139,6 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta?.UiCategoryName);
                 continue;
             }
-
-            var hasValidPin = !string.IsNullOrWhiteSpace(userOverride?.PinnedContainerId)
-                && containerMeta.TryGetValue(userOverride.PinnedContainerId, out var pinnedMeta)
-                && pinnedMeta.Tier != StorageTier.Excluded;
 
             var isStaticDisposition = dispAction is ItemDisposition.Unknown
                 or ItemDisposition.ReviewOwnership
@@ -151,18 +172,26 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 cInfo,
                 itemMeta,
                 decision,
-                hasValidPin ? userOverride!.PinnedContainerId : null,
+                hasValidPin ? requestedPinId : null,
+                isExplicitStackPin && hasValidPin,
+                hasValidPin ? stackOverride?.PreferredTargetLinearSlot : null,
                 usageProfile));
         }
 
         var slotsFreedByConsolidation = 0;
         var remainingMovable = new List<MovableSlot>();
 
-        // Step 2: Stack Consolidation Analysis (for stackable movable items)
+        // Step 2: Stack Consolidation Analysis (respecting per-stack destination overrides so distinct pinned stacks stay independent)
         var identityGroups = movableSlots
-            .GroupBy(m => string.IsNullOrEmpty(m.Slot.Item.IdentityKey)
-                ? $"item:{m.Slot.Item.ItemId}:{(m.Slot.Item.IsHq ? 1 : 0)}"
-                : m.Slot.Item.IdentityKey, StringComparer.Ordinal)
+            .GroupBy(m =>
+            {
+                var baseKey = string.IsNullOrEmpty(m.Slot.Item.IdentityKey)
+                    ? $"item:{m.Slot.Item.ItemId}:{(m.Slot.Item.IsHq ? 1 : 0)}"
+                    : m.Slot.Item.IdentityKey;
+                return m.IsExplicitStackPin
+                    ? $"{baseKey}||pin:{m.PinnedContainerId}||{m.PreferredTargetLinearSlot?.ToString() ?? "auto"}"
+                    : baseKey;
+            }, StringComparer.Ordinal)
             .ToList();
 
         foreach (var group in identityGroups)
@@ -228,6 +257,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                         ? $"Consolidation anchor in {containerMeta[targetId].DisplayName}."
                         : $"Consolidate stack into {containerMeta[targetId].DisplayName} ({members.Count} -> {neededSlots} slot(s)).",
                     IsProtected = false,
+                    IsUserPinned = !string.IsNullOrWhiteSpace(member.PinnedContainerId),
+                    PreferredTargetLinearSlot = member.PreferredTargetLinearSlot,
                     ConsolidateIntoSlotKey = isAnchor ? null : anchorSlotKey,
                 };
             }
@@ -264,8 +295,12 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     PlannedQuantity = item.Slot.Item.Quantity,
                     ChangeKind = PlannedChangeKind.Unchanged,
                     Disposition = item.Decision?.Action ?? ItemDisposition.Keep,
-                    Reason = "Already in optimal storage tier (inertia preserved).",
+                    Reason = isPinned
+                        ? $"User-pinned to current container ({item.Container.DisplayName})."
+                        : "Already in optimal storage tier (inertia preserved).",
                     IsProtected = false,
+                    IsUserPinned = isPinned,
+                    PreferredTargetLinearSlot = item.PreferredTargetLinearSlot,
                 };
             }
             else
@@ -306,8 +341,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 var isSame = string.Equals(candidateId, sourceId, StringComparison.Ordinal);
                 var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
                 var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
+                var capLimit = isPinned ? targetMeta.Capacity : targetMeta.EffectiveCapacity;
 
-                if (!isSame && (projectedInTarget >= targetMeta.EffectiveCapacity || projectedInTarget >= targetMeta.Capacity))
+                if (!isSame && (projectedInTarget >= capLimit || projectedInTarget >= targetMeta.Capacity))
                 {
                     continue;
                 }
@@ -375,9 +411,13 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 ChangeKind = moved ? PlannedChangeKind.Moved : PlannedChangeKind.Unchanged,
                 Disposition = item.Decision?.Action ?? ItemDisposition.Keep,
                 Reason = moved
-                    ? $"Relocate from {item.Container.DisplayName} to {containerMeta[chosenTarget].DisplayName} ({item.Decision?.Action})."
+                    ? (isPinned
+                        ? $"User-selected destination: {containerMeta[chosenTarget].DisplayName}."
+                        : $"Relocate from {item.Container.DisplayName} to {containerMeta[chosenTarget].DisplayName} ({item.Decision?.Action}).")
                     : $"Retained in {item.Container.DisplayName} ({(usedSoftCapFallback ? "soft-cap fallback" : "no target capacity")}).",
                 IsProtected = false,
+                IsUserPinned = isPinned,
+                PreferredTargetLinearSlot = item.PreferredTargetLinearSlot,
             };
         }
 
@@ -713,5 +753,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         ItemMetadata? Metadata,
         DispositionDecision? Decision,
         string? PinnedContainerId,
+        bool IsExplicitStackPin,
+        int? PreferredTargetLinearSlot,
         ItemUsageProfile? UsageProfile);
 }
