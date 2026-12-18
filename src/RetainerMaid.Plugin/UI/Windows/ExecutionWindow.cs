@@ -585,7 +585,7 @@ public sealed class ExecutionWindow
             Status = OperationJournalStatus.Pending,
             BeforeState = op.Reason,
             AfterState = string.Empty,
-            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            TimestampUtc = DateTimeOffset.UtcNow,
         }).ToList();
 
         ImGui.TextColored(theme.Palette.TextSecondary, $"Planned Work Order Preview ({previewEntries.Count} operation(s)):");

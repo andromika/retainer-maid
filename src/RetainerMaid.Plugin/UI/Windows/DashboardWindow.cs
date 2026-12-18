@@ -533,7 +533,10 @@ public sealed class DashboardWindow
         }
         else
         {
-            duplicates = _dispositions.Values.Count(d => d.Classification.HasTag(ClassificationTags.Duplicate));
+            duplicates = _dispositions.Values.Count(d =>
+                d.Classification.HasTag(ClassificationTags.Redundant)
+                || d.Classification.HasTag(ClassificationTags.TradableDuplicate)
+                || d.Classification.HasTag(ClassificationTags.AlreadyOwned));
         }
 
         var reviewCount = _dispositions.Values.Count(d =>

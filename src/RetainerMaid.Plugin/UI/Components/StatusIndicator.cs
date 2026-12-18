@@ -66,7 +66,7 @@ public static class StatusIndicator
         if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
         {
             using var tip = ImRaii.Tooltip();
-            if (tip)
+            if (tip.Alive)
             {
                 ImGui.TextUnformatted(tooltip);
             }

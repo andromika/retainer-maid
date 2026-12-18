@@ -88,7 +88,7 @@ public sealed class AdvisorWindow
         var cards = BuildRecommendationCards(_state, _plan);
 
         // Contextual Maid Mascot header
-        var hasConcerns = cards.Any(c => !string.IsNullOrWhiteSpace(c.Warning));
+        var hasConcerns = cards.Any(c => !string.IsNullOrWhiteSpace(c.Card.Warning));
         var mood = cards.Count == 0
             ? MaidMascotExpression.Happy
             : (hasConcerns ? MaidMascotExpression.Concerned : MaidMascotExpression.Thinking);
@@ -324,7 +324,7 @@ public sealed class AdvisorWindow
                 AdvisoryCategory.Desynthesis => (
                     AdvisorFilterTab.ValueAndTurnIns,
                     "❖ DESYNTHESIS",
-                    MaidColors.AccentOrSecondary(),
+                    MaidColors.Lavender,
                     null),
                 AdvisoryCategory.CalamitySalvager => (
                     AdvisorFilterTab.OwnershipAndDuplicates,
@@ -387,3 +387,4 @@ internal static class AdvisorColorHelper
 {
     public static Vector4 AccentOrSecondary() => MaidColors.Lavender;
 }
+

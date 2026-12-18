@@ -42,7 +42,7 @@ public static class MaidBadge
         if (hovered && !string.IsNullOrWhiteSpace(tooltip))
         {
             using var tip = ImRaii.Tooltip();
-            if (tip)
+            if (tip.Alive)
             {
                 ImGui.TextUnformatted(tooltip);
             }

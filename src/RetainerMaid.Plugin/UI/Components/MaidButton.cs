@@ -125,7 +125,7 @@ public static class MaidButton
             if (hovered)
             {
                 using var tip = ImRaii.Tooltip();
-                if (tip)
+                if (tip.Alive)
                 {
                     ImGui.TextUnformatted(string.IsNullOrWhiteSpace(badgeText) ? label : $"{label} ({badgeText})");
                 }

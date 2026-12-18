@@ -363,7 +363,7 @@ public sealed class SellingWindow
                     }
                     else
                     {
-                        ImGui.TextColored(MaidColors.StatusFresh, $"✓ {item.RecommendationReason}");
+                        ImGui.TextColored(MaidColors.StatusFresh, $"✓ {item.Reason}");
                     }
 
                     ImGui.TableNextColumn();

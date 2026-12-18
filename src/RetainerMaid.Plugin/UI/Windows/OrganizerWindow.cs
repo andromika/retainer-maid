@@ -23,12 +23,13 @@ public sealed class OrganizerWindow
         ClassificationTags.Protected,
         ClassificationTags.ImmediatelyUseful,
         ClassificationTags.ActiveGoal,
-        ClassificationTags.Duplicate,
+        ClassificationTags.AlreadyOwned,
         ClassificationTags.Redundant,
+        ClassificationTags.TradableDuplicate,
         ClassificationTags.MarketableNow,
         ClassificationTags.Commodity,
         ClassificationTags.NpcTrashCandidate,
-        ClassificationTags.ShortTermStorage,
+        ClassificationTags.ShortTermUseful,
         ClassificationTags.LongTermStorage,
         ClassificationTags.NeedsReview,
     ];
@@ -268,7 +269,7 @@ public sealed class OrganizerWindow
         if (ImGui.IsItemHovered())
         {
             using var tip = ImRaii.Tooltip();
-            if (tip)
+            if (tip.Alive)
             {
                 ImGui.TextUnformatted(tooltip);
             }

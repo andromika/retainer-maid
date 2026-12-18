@@ -171,7 +171,7 @@ public sealed class ThemeManager
         scope.PushColor(ImGuiCol.SliderGrabActive, p.AccentPrimaryActive);
         scope.PushColor(ImGuiCol.Tab, p.ButtonBg);
         scope.PushColor(ImGuiCol.TabHovered, MaidColors.WithAlpha(p.AccentPrimary, 0.42f));
-        scope.PushColor(ImGuiCol.TabSelected, MaidColors.WithAlpha(p.AccentPrimary, 0.32f));
+        scope.PushColor(ImGuiCol.TabActive, MaidColors.WithAlpha(p.AccentPrimary, 0.32f));
         scope.PushColor(ImGuiCol.TableHeaderBg, p.TableHeaderBg);
         scope.PushColor(ImGuiCol.TableBorderStrong, p.Border);
         scope.PushColor(ImGuiCol.TableBorderLight, p.BorderSubtle);

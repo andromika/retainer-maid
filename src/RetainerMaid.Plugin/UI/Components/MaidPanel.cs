@@ -11,14 +11,18 @@ namespace RetainerMaid.Plugin.UI.Components;
 /// </summary>
 public static class MaidPanel
 {
-    public static IDisposable BeginCard(string id, MaidTheme theme, Vector2 size = default, bool border = true)
-    {
-        return new CardScope(id, theme, size, border, theme.Palette.CardBg);
-    }
+    public static CardScope BeginCard(string id, MaidTheme theme, Vector2 size = default, bool border = true)
+        => BeginScopedChild(id, theme, size, border, theme.Palette.CardBg);
 
-    public static IDisposable BeginSubtlePanel(string id, MaidTheme theme, Vector2 size = default, bool border = true)
+    public static CardScope BeginSubtlePanel(string id, MaidTheme theme, Vector2 size = default, bool border = true)
+        => BeginScopedChild(id, theme, size, border, theme.Palette.PanelBg);
+
+    private static CardScope BeginScopedChild(string id, MaidTheme theme, Vector2 size, bool border, Vector4 bg)
     {
-        return new CardScope(id, theme, size, border, theme.Palette.PanelBg);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, bg);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, theme.Style.CardPadding);
+        ImGui.BeginChild(id, size, border, ImGuiWindowFlags.None);
+        return new CardScope();
     }
 
     /// <summary>
@@ -135,24 +139,13 @@ public static class MaidPanel
         }
     }
 
-    private sealed class CardScope : IDisposable
+    public readonly ref struct CardScope : IDisposable
     {
-        private readonly IDisposable _bgColor;
-        private readonly IDisposable _paddingStyle;
-        private readonly IDisposable _child;
-
-        public CardScope(string id, MaidTheme theme, Vector2 size, bool border, Vector4 bg)
-        {
-            _bgColor = ImRaii.PushColor(ImGuiCol.ChildBg, bg);
-            _paddingStyle = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, theme.Style.CardPadding);
-            _child = ImRaii.Child(id, size, border, ImGuiWindowFlags.None);
-        }
-
         public void Dispose()
         {
-            _child.Dispose();
-            _paddingStyle.Dispose();
-            _bgColor.Dispose();
+            ImGui.EndChild();
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor();
         }
     }
 }
