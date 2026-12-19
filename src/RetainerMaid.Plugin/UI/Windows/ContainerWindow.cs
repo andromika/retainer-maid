@@ -28,7 +28,7 @@ public sealed class ContainerWindow : Window
         MaidAssetProvider assets,
         OrganizerState organizerState,
         InventoryGridCallbacks callbacks)
-        : base($"♡ {initialDisplayName} — Cabinet Drawer###RetainerMaidContainer_{containerId}")
+        : base($"{initialDisplayName} — Cabinet Drawer###RetainerMaidContainer_{containerId}")
     {
         _containerId = containerId;
         _themeManager = themeManager;

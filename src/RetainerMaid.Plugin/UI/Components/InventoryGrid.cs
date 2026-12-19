@@ -9,9 +9,8 @@ using RetainerMaid.Plugin.UI.Windows;
 namespace RetainerMaid.Plugin.UI.Components;
 
 /// <summary>
-/// Renders a container's logical sub-blocks (e.g. 4x 5x7 player bags, 2x 5x7 saddlebag pockets,
-/// 5x 5x7 retainer compartments, or read-only Armoury Chest categories) with responsive wrapping
-/// and viewport clipping so thousands of inventory cells render smoothly (Sections 6.1 &amp; 19).
+/// Renders a container's logical sub-blocks with responsive wrapping, pointer-based
+/// compartment-wide drop targets (covering gaps &amp; block headers), and viewport clipping (Sections 6.1 &amp; 19).
 /// </summary>
 public static class InventoryGrid
 {
@@ -42,10 +41,9 @@ public static class InventoryGrid
         bool isInsidePopOutWindow = false)
     {
         var p = theme.Palette;
-        var s = theme.Style;
         var isCollapsed = !isInsidePopOutWindow && organizerState.CollapsedContainerIds.Contains(container.ContainerId);
         var isPoppedOut = organizerState.PoppedOutContainerIds.Contains(container.ContainerId);
-        var hasActiveDrag = organizerState.DraggingSlotKeys.Count > 0 && ImGui.IsMouseDragging(ImGuiMouseButton.Left);
+        var hasActiveDrag = organizerState.IsDragActive;
 
         var headerRes = MaidContainerHeader.Draw(
             container,
@@ -70,16 +68,15 @@ public static class InventoryGrid
             isPoppedOut = organizerState.PoppedOutContainerIds.Contains(container.ContainerId);
         }
 
-        if (headerRes.DroppedOnHeader && organizerState.DraggingSlotKeys.Count > 0)
+        if (headerRes.IsDropHovered)
         {
-            var dropped = organizerState.DraggingSlotKeys.ToList();
-            organizerState.DraggingSlotKeys = [];
-            callbacks.OnDropStacks(dropped, container.ContainerId, null);
+            organizerState.HoverDropContainerId = container.ContainerId;
+            organizerState.HoverDropLinearSlot = null;
         }
 
         if (!isInsidePopOutWindow && isPoppedOut)
         {
-            ImGui.TextColored(p.AccentSecondary, "  ↗ Compartment detached into floating window (changes synchronize live).");
+            ImGui.TextColored(p.AccentSecondary, "  Compartment detached into floating window (changes synchronize live).");
             ImGui.SameLine();
             if (MaidButton.Small($"Re-dock##redock_{container.ContainerId}", theme))
             {
@@ -98,7 +95,22 @@ public static class InventoryGrid
             DrawArmouryCategoryBar(organizerState, theme);
         }
 
+        var gridMin = ImGui.GetCursorScreenPos();
+        ImGui.BeginGroup();
         DrawSubBlocks(container, organizerState, editableTargets, theme, assets, callbacks);
+        ImGui.EndGroup();
+        var gridMax = ImGui.GetItemRectMax();
+
+        // Fallback compartment drop target: if hovering anywhere inside this compartment's grid
+        // (e.g. gap between cells or block label) and no specific cell claimed the hover, assign to this container!
+        if (hasActiveDrag
+            && container.IsEditable
+            && organizerState.HoverDropContainerId is null
+            && ImGui.IsMouseHoveringRect(gridMin, gridMax, clip: true))
+        {
+            organizerState.HoverDropContainerId = container.ContainerId;
+            organizerState.HoverDropLinearSlot = null;
+        }
     }
 
     private static void DrawArmouryCategoryBar(OrganizerState organizerState, MaidTheme theme)
@@ -136,7 +148,7 @@ public static class InventoryGrid
         var maxFitBlocksPerRow = Math.Max(1, (int)MathF.Floor((availWidth + quadGap) / (singleBlockWidth + quadGap)));
         var blocksPerRow = Math.Clamp(Math.Min(container.PreferredBlocksPerRow, maxFitBlocksPerRow), 1, Math.Max(1, container.Blocks.Count));
 
-        // Window vertical screen clip range for fast virtualization of off-screen sub-blocks
+        // Safe viewport clipping — pointer-based drag state lives in OrganizerState so clipping never aborts drags!
         var winMinY = ImGui.GetWindowPos().Y - 80f;
         var winMaxY = winMinY + ImGui.GetWindowHeight() + 160f;
 
@@ -157,7 +169,6 @@ public static class InventoryGrid
             var totalBlockH = labelH + gridH;
             var screenStartY = ImGui.GetCursorScreenPos().Y;
 
-            // Fast clip off-screen blocks while preserving exact scroll height
             if (screenStartY + totalBlockH < winMinY || screenStartY > winMaxY)
             {
                 ImGui.Dummy(new Vector2(blockW, totalBlockH));

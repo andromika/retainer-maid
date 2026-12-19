@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
@@ -10,7 +11,14 @@ public sealed class RecommendationCardModel
 {
     public required string Id { get; init; }
     public required string Title { get; init; }
+
+    /// <summary>
+    /// Collapsible Advisor group heading (e.g. "Armoire storage"). Falls back to Title when unset.
+    /// </summary>
+    public string GroupLabel { get; init; } = string.Empty;
+
     public required string CategoryBadge { get; init; }
+    public FontAwesomeIcon CategoryIcon { get; init; } = FontAwesomeIcon.None;
     public required string SubjectLabel { get; init; }
     public ushort? IconId { get; init; }
     public bool IsHq { get; init; }
@@ -43,14 +51,11 @@ public static class RecommendationCard
 
         var hasWarning = !string.IsNullOrWhiteSpace(model.Warning);
         var hasButton = !string.IsNullOrWhiteSpace(model.ActionButtonLabel);
-        var baseHeight = (s.Density == MaidUiDensity.Compact ? 128f : 148f) * s.Scale;
-        if (hasWarning) baseHeight += 20f * s.Scale;
-        if (hasButton) baseHeight += 24f * s.Scale;
 
-        using var card = MaidPanel.BeginCard($"##rec_{model.Id}", theme, new Vector2(0, baseHeight), border: true);
+        using var card = MaidPanel.BeginCard($"##rec_{model.Id}", theme, Vector2.Zero, border: true);
 
         // Top row: Category badge + Title + Confidence pill
-        MaidBadge.Draw(model.CategoryBadge, model.AccentColor, theme);
+        MaidBadge.Draw(model.CategoryIcon, model.CategoryBadge, model.AccentColor, theme);
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextPrimary, model.Title);
 
@@ -77,7 +82,7 @@ public static class RecommendationCard
 
         ImGui.TextColored(p.AccentPrimary, model.SubjectLabel);
         ImGui.SameLine(0, 10f * s.Scale);
-        ImGui.TextColored(p.TextSecondary, $"→ {model.SuggestedDestinationOrDisposition}");
+        MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, model.SuggestedDestinationOrDisposition);
 
         // Explanation & Evidence
         using (ImRaii.TextWrapPos(0f))
@@ -87,13 +92,13 @@ public static class RecommendationCard
 
             if (hasWarning)
             {
-                ImGui.TextColored(MaidColors.StatusReview, $"⚠ {model.Warning}");
+                MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.StatusReview, model.Warning!);
             }
         }
 
         if (hasButton)
         {
-            if (MaidButton.Small($"{model.ActionButtonLabel}##act_{model.Id}", theme, active: true))
+            if (MaidButton.Small(FontAwesomeIcon.ArrowRight, model.ActionButtonLabel!, theme, active: true, id: $"act_{model.Id}"))
             {
                 clicked = true;
             }

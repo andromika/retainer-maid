@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Game.Inventory;
@@ -185,6 +186,8 @@ public sealed class Plugin : IDalamudPlugin
         _gridCallbacks = new InventoryGridCallbacks
         {
             OnDropStacks = HandleOrganizerDropStacks,
+            OnConfirmProtectedDrop = ConfirmPendingProtectedDrop,
+            OnCancelProtectedDrop = CancelPendingProtectedDrop,
             OnSetStacksProtected = HandleSetStacksProtected,
             OnRevertStacks = HandleRevertStacks,
             OnToggleItemTypeOffLimits = ToggleOffLimits,
@@ -461,6 +464,50 @@ public sealed class Plugin : IDalamudPlugin
     private void DrawUi()
     {
         _windowSystem.Draw();
+        MaidDragPreview.Draw(_themeManager.Current, _assetProvider, _organizerState);
+        ProcessPendingDrop();
+    }
+
+    /// <summary>
+    /// Consumes the pending Organizer drop when the left mouse button is released after a drag.
+    /// The drag state (DraggingSlotKeys / HoverDropContainerId) is populated during the drag
+    /// by InventoryItemCell and InventoryGrid; this method fires the actual drop callback.
+    /// </summary>
+    private void ProcessPendingDrop()
+    {
+        // Hover targets are re-discovered every frame by InventoryItemCell / InventoryGrid /
+        // MaidContainerHeader while the drag is live, then consumed here at end of frame.
+        // Clearing them unconditionally prevents a stale target from surviving into the
+        // release frame when the cursor sits on non-droppable UI (toolbars, other windows...).
+        var targetContainerId = _organizerState.HoverDropContainerId;
+        var targetSlot = _organizerState.HoverDropLinearSlot;
+        _organizerState.HoverDropContainerId = null;
+        _organizerState.HoverDropLinearSlot = null;
+
+        if (!_organizerState.IsDragActive)
+        {
+            if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                _organizerState.DragCandidateSlotKey = null;
+            }
+            return;
+        }
+
+        if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            return;
+        }
+
+        _organizerState.DragCandidateSlotKey = null;
+
+        // Mouse released — fire the pending drop and clear the drag batch.
+        var draggingKeys = _organizerState.DraggingSlotKeys.ToList();
+        _organizerState.DraggingSlotKeys = [];
+
+        if (targetContainerId is not null && draggingKeys.Count > 0)
+        {
+            HandleOrganizerDropStacks(draggingKeys, targetContainerId, targetSlot);
+        }
     }
 
     private void EmergencyStopAllActiveTasks()
@@ -830,13 +877,50 @@ public sealed class Plugin : IDalamudPlugin
 
     private void HandleOrganizerDropStacks(IReadOnlyList<string> sourceSlotKeys, string targetContainerId, int? preferredTargetSlot)
     {
+        _organizerState.ClearPendingProtectedDrop();
         var res = _desiredLayout.TryMoveStacks(sourceSlotKeys, targetContainerId, preferredTargetSlot, DateTimeOffset.UtcNow);
+        if (!res.Accepted && res.RejectionCode == DesiredLayoutRejectionCode.ProtectedItem)
+        {
+            _organizerState.PendingProtectedDropKeys = sourceSlotKeys.ToList();
+            _organizerState.PendingProtectedDropContainerId = targetContainerId;
+            _organizerState.PendingProtectedDropSlot = preferredTargetSlot;
+            _organizerState.PendingProtectedDropMessage = res.Message;
+            _organizerState.SetFeedback(null, false);
+            return;
+        }
+
         _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
         if (res.Accepted && res.UpdatedPlan is not null)
         {
             _latestPlan = res.UpdatedPlan;
             PublishPlanToAllViews();
         }
+    }
+
+    private void ConfirmPendingProtectedDrop()
+    {
+        if (!_organizerState.HasPendingProtectedDrop || _organizerState.PendingProtectedDropContainerId is null)
+        {
+            return;
+        }
+
+        var keys = _organizerState.PendingProtectedDropKeys.ToList();
+        var containerId = _organizerState.PendingProtectedDropContainerId;
+        var slot = _organizerState.PendingProtectedDropSlot;
+        _organizerState.ClearPendingProtectedDrop();
+        var res = _desiredLayout.TryMoveStacks(keys, containerId, slot, DateTimeOffset.UtcNow, allowProtectedMove: true);
+        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
+        if (res.Accepted && res.UpdatedPlan is not null)
+        {
+            _latestPlan = res.UpdatedPlan;
+            PublishPlanToAllViews();
+        }
+    }
+
+    private void CancelPendingProtectedDrop()
+    {
+        _organizerState.ClearPendingProtectedDrop();
+        _organizerState.SetFeedback("Move cancelled.", isError: false);
     }
 
     private void HandleSetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected)

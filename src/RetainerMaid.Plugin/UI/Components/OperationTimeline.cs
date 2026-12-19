@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Metadata;
@@ -32,18 +33,26 @@ public static class OperationTimeline
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var height = (s.Density == MaidUiDensity.Compact ? 150f : 172f) * s.Scale;
 
-        using var card = MaidPanel.BeginCard("##ExecCurrentOpCard", theme, new Vector2(0, height), border: true);
+        using var card = MaidPanel.BeginCard("##ExecCurrentOpCard", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("CURRENT OPERATION", theme, modeLabel);
 
         if (currentEntry is null)
         {
-            ImGui.TextColored(
-                completedCount > 0 && completedCount >= totalCount ? MaidColors.StatusSuccess : p.TextSecondary,
-                completedCount > 0 && completedCount >= totalCount
-                    ? "✓ All planned operations in this work order have been verified."
-                    : "No active operation queued. Select a valid plan and start Dry Run, Guided, or Automated mode.");
+            var allVerified = completedCount > 0 && completedCount >= totalCount;
+            if (allVerified)
+            {
+                MaidIcon.DrawInline(
+                    FontAwesomeIcon.CheckCircle,
+                    MaidColors.StatusSuccess,
+                    "All planned operations in this work order have been verified.");
+            }
+            else
+            {
+                ImGui.TextColored(
+                    p.TextSecondary,
+                    "No active operation queued. Select a valid plan and start Dry Run, Guided, or Automated mode.");
+            }
             MaidProgressBar.DrawOperationProgress(completedCount, totalCount, theme);
             return;
         }
@@ -69,7 +78,10 @@ public static class OperationTimeline
                 _ => "Move Stack",
             };
             ImGui.TextColored(p.TextPrimary, $"[{currentEntry.OperationId} • Wave {currentEntry.WaveIndex}] {verb}: {itemName} ×{currentEntry.Quantity}");
-            ImGui.TextColored(p.AccentSecondary, $"{srcName} ({currentEntry.SourceSubContainerKey}:{currentEntry.SourceSlotIndex})   ───────────────>   {dstName}");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ArrowRight,
+                p.AccentSecondary,
+                $"{srcName} ({currentEntry.SourceSubContainerKey}:{currentEntry.SourceSlotIndex})   {dstName}");
         }
 
         MaidProgressBar.DrawOperationProgress(completedCount, totalCount, theme, $"{completedCount} / {totalCount} operations verified");
@@ -139,7 +151,7 @@ public static class OperationTimeline
             ImGui.TextUnformatted($"{itemName} ×{entry.Quantity}");
 
             ImGui.TableNextColumn();
-            ImGui.TextColored(p.TextSecondary, $"{srcName} → {dstName}");
+            MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, $"{srcName}  {dstName}");
 
             ImGui.TableNextColumn();
             var sem = entry.Status switch
@@ -162,8 +174,8 @@ public static class OperationTimeline
 
     private static void DrawStepBadge(string label, bool completed, MaidTheme theme)
     {
-        var symbol = completed ? "✓" : "○";
+        var icon = completed ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.QuestionCircle;
         var col = completed ? MaidColors.StatusSuccess : theme.Palette.TextMuted;
-        MaidBadge.Draw($"{symbol} {label}", col, theme);
+        MaidBadge.Draw(icon, label, col, theme);
     }
 }

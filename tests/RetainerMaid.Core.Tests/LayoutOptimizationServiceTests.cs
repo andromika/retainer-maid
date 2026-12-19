@@ -198,6 +198,61 @@ public sealed class LayoutOptimizationServiceTests
         Assert.Equal("player:inventory", resetLayout.Placements.Single(p => p.OriginalStack.ItemId == 501).TargetContainerId);
     }
 
+    [Fact]
+    public void GenerateLayout_GroupsSimilarItemsTogether_InsideEachTargetContainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [900] = new() { ItemId = 900, Name = "Zebra Widget", StackSize = 99, UiCategoryName = "Misc", SearchCategoryName = "Search Misc" },
+            [700] = new() { ItemId = 700, Name = "Apple Potion", StackSize = 99, UiCategoryName = "Medicine", SearchCategoryName = "Search Medicine" },
+            [701] = new() { ItemId = 701, Name = "Berry Potion", StackSize = 99, UiCategoryName = "Medicine", SearchCategoryName = "Search Medicine" },
+            [500] = new() { ItemId = 500, Name = "Anvil", StackSize = 1, UiCategoryName = "Tools", SearchCategoryName = "Search Tools" },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 900, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 700, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 701, 5),
+                MakeStack("retainer:1", "RetainerPage1", 3, 500, 1, identityKey: "inst:500:0"),
+            ], retainerId: 1),
+        ]);
+
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(900, "stack:900:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(700, "stack:700:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(701, "stack:701:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|3"] = MakeDecision(500, "inst:500:0", ItemDisposition.OffLimits, isProtected: true),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, dispositions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        var targetOrder = layout.Placements
+            .Where(p => p.TargetContainerId == "retainer:1")
+            .ToList();
+
+        // The protected stack keeps its anchor slot and leads the container block.
+        var protectedPlacement = Assert.Single(targetOrder, p => p.ChangeKind == PlannedChangeKind.Protected);
+        Assert.Equal(500u, protectedPlacement.OriginalStack.ItemId);
+        Assert.Same(protectedPlacement, targetOrder[0]);
+
+        // Everything movable is grouped by UI category, then item name: both Medicine stacks
+        // sit together and before the Misc stack, regardless of their original slot order.
+        var sortedBlock = targetOrder
+            .Where(p => p.ChangeKind != PlannedChangeKind.Protected)
+            .Select(p => p.OriginalStack.ItemId)
+            .ToList();
+        Assert.Equal(new uint[] { 700, 701, 900 }, sortedBlock);
+
+        // Slot pins stay reserved for explicit user placement; grouping must not invent them.
+        Assert.All(
+            targetOrder.Where(p => p.ChangeKind != PlannedChangeKind.Protected),
+            p => Assert.False(p.PreferredTargetLinearSlot.HasValue));
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, string idKey, ItemDisposition action, bool isProtected = false) => new()
     {
         ItemId = itemId,

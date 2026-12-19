@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
@@ -141,21 +142,21 @@ public sealed class SettingsWindow
         var s = theme.Style;
 
         // Drawer selector tabs
-        (SettingsDrawer Drawer, string Label)[] drawers =
+        (SettingsDrawer Drawer, FontAwesomeIcon Icon, string Label)[] drawers =
         [
-            (SettingsDrawer.Appearance, "✿ Appearance"),
-            (SettingsDrawer.Organization, "▦ Organization"),
-            (SettingsDrawer.Rules, "✦ Rules"),
-            (SettingsDrawer.Market, "❖ Market"),
-            (SettingsDrawer.Safety, "⛨ Safety"),
-            (SettingsDrawer.Data, "◈ Data"),
+            (SettingsDrawer.Appearance, FontAwesomeIcon.Palette, "Appearance"),
+            (SettingsDrawer.Organization, FontAwesomeIcon.Boxes, "Organization"),
+            (SettingsDrawer.Rules, FontAwesomeIcon.List, "Rules"),
+            (SettingsDrawer.Market, FontAwesomeIcon.Coins, "Market"),
+            (SettingsDrawer.Safety, FontAwesomeIcon.ShieldAlt, "Safety"),
+            (SettingsDrawer.Data, FontAwesomeIcon.LayerGroup, "Data"),
         ];
 
-        foreach (var (drawer, label) in drawers)
+        foreach (var (drawer, icon, label) in drawers)
         {
             var clicked = _activeDrawer == drawer
-                ? MaidButton.Primary(label, theme)
-                : MaidButton.Neutral(label, theme);
+                ? MaidButton.Primary(icon, label, theme, id: $"drawer_{drawer}")
+                : MaidButton.Neutral(icon, label, theme, id: $"drawer_{drawer}");
             if (clicked)
             {
                 _activeDrawer = drawer;
@@ -206,7 +207,7 @@ public sealed class SettingsWindow
         var s = theme.Style;
         var settings = _themeManager.Settings;
 
-        using var card = MaidPanel.BeginCard("##AppDrawerCard", theme, new Vector2(0, 320f * s.Scale), border: true);
+        using var card = MaidPanel.BeginCard("##AppDrawerCard", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("APPEARANCE — THE MAID'S DRESSING ROOM", theme);
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -291,7 +292,7 @@ public sealed class SettingsWindow
                 }
                 else
                 {
-                    ImGui.TextColored(p.AccentPrimary, MaidAssetProvider.GetMascotFallbackEmblem(expr));
+                    MaidIcon.Draw(MaidAssetProvider.GetMascotFallbackIcon(expr), p.AccentPrimary);
                 }
             }
         }
@@ -627,7 +628,7 @@ public sealed class SettingsWindow
         for (var i = 0; i < _ruleSettings.CustomRules.Count; i++)
         {
             var cr = _ruleSettings.CustomRules[i];
-            ImGui.TextColored(p.AccentSecondary, $"  • [{cr.Id} | P{cr.Priority}] {cr.Name} ({string.Join(", ", cr.MatchUiCategoryNames)}) → {string.Join(", ", cr.EmitTags)}");
+            ImGui.TextColored(p.AccentSecondary, $"  • [{cr.Id} | P{cr.Priority}] {cr.Name} ({string.Join(", ", cr.MatchUiCategoryNames)}) to {string.Join(", ", cr.EmitTags)}");
             ImGui.SameLine();
             if (MaidButton.Small($"Remove##rmcr_{i}", theme))
             {
@@ -650,7 +651,7 @@ public sealed class SettingsWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        using var card = MaidPanel.BeginCard("##MarketDrawerCard", theme, new Vector2(0, 270f * s.Scale), border: true);
+        using var card = MaidPanel.BeginCard("##MarketDrawerCard", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("MARKET — UNIVERSALIS API V2 & CACHE", theme);
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -740,7 +741,10 @@ public sealed class SettingsWindow
             _npcSaleSettings.AllowRareItems = allowRareSale;
         }
 
-        ImGui.TextColored(MaidColors.StatusProtected, "⛨ Mandatory Invariants: Double confirmation (Review + typed SELL) and Emergency Stop halting are permanently enabled.");
+        MaidIcon.DrawInline(
+            FontAwesomeIcon.ShieldAlt,
+            MaidColors.StatusProtected,
+            "Mandatory Invariants: Double confirmation (Review + typed SELL) and Emergency Stop halting are permanently enabled.");
 
         if (MaidButton.Secondary("Save Safety Preferences & Recalculate", theme))
         {
@@ -770,7 +774,7 @@ public sealed class SettingsWindow
         {
             var meta = _metadataService.GetItemMetadata(ov.ItemId);
             var name = meta?.Name ?? $"Item #{ov.ItemId}";
-            ImGui.TextColored(MaidColors.StatusProtected, $"  ⛨ #{ov.ItemId} — {name}");
+            MaidIcon.DrawInline(FontAwesomeIcon.ShieldAlt, MaidColors.StatusProtected, $"#{ov.ItemId} — {name}");
             ImGui.SameLine();
             if (MaidButton.Small($"Remove##rmol_{ov.ItemId}", theme))
             {

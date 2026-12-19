@@ -217,7 +217,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
             // Pick target container for consolidation using inertia (prefer container holding largest qty)
             var primary = members[0];
-            var candidateIds = BuildCandidateContainerIds(primary, containerMeta, settings);
+            var candidateIds = BuildCandidateContainerIds(primary, containerMeta, settings, plannedCategorySlots);
             var targetId = ChooseConsolidationTarget(members, candidateIds, containerMeta, plannedSlotsUsed, neededSlots);
 
             if (targetId is null)
@@ -268,7 +268,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         var needsRelocation = new List<MovableSlot>();
         foreach (var item in remainingMovable)
         {
-            var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots);
             var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
             var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
             var inertiaOk = candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta);
@@ -328,7 +328,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var sourceId = item.Container.ContainerId;
             pendingOutgoingByContainer[sourceId]--;
 
-            var candidates = BuildCandidateContainerIds(item, containerMeta, settings);
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots);
             var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
             var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
             string? chosenTarget = null;
@@ -421,8 +421,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             };
         }
 
-        // Step 5: Build Summaries & Metrics
-        var orderedPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
+        // Step 5: Sort and group similar items within each target container's available slots.
+        var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
+        var orderedPlacements = SortAndGroupPlacements(rawPlacements, metadataById);
 
         var containerSummaries = state.Containers.Select(entry =>
         {
@@ -477,6 +478,117 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             PlannedNpcSaleCount = npcSales,
             RetainerVisitCount = touchedRetainerIds,
         };
+    }
+
+    /// <summary>
+    /// Orders placements inside each target container so similar items (same UI category, then
+    /// search category, disposition, item name and identity) sit next to each other. Explicitly
+    /// slot-pinned, protected, consolidated and NPC-sale-anchored stacks are emitted first and
+    /// keep their exact slot targets; only the freely movable block is re-ordered, so consumers
+    /// that fill free slots sequentially (the Planned view, move graph) read a grouped plan.
+    /// </summary>
+    private static List<PlannedItemPlacement> SortAndGroupPlacements(
+        List<PlannedItemPlacement> placements,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById)
+    {
+        var result = new List<PlannedItemPlacement>(placements.Count);
+
+        foreach (var containerGroup in placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
+        {
+            var anchored = new List<PlannedItemPlacement>();
+            var sortable = new List<PlannedItemPlacement>();
+
+            foreach (var p in containerGroup)
+            {
+                if (IsSlotAnchored(p))
+                {
+                    anchored.Add(p);
+                }
+                else
+                {
+                    sortable.Add(p);
+                }
+            }
+
+            sortable.Sort((a, b) => CompareForGrouping(a, b, metadataById));
+
+            result.AddRange(anchored);
+            result.AddRange(sortable);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// True when a placement must keep the exact slot the plan already assigned to it.
+    /// </summary>
+    private static bool IsSlotAnchored(PlannedItemPlacement p)
+        => p.ChangeKind is PlannedChangeKind.Protected or PlannedChangeKind.PlannedNpcSale
+           || p.IsProtected
+           || p.PreferredTargetLinearSlot.HasValue
+           || p.ConsolidateIntoSlotKey is not null;
+
+    /// <summary>
+    /// Grouping order used by both the planner and the Planned view: uncategorized last, then
+    /// UI category → search category → disposition → item name → item ID → HQ → quantity.
+    /// </summary>
+    private static int CompareForGrouping(
+        PlannedItemPlacement a,
+        PlannedItemPlacement b,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById)
+    {
+        var metaA = metadataById.GetValueOrDefault(a.OriginalStack.ItemId);
+        var metaB = metadataById.GetValueOrDefault(b.OriginalStack.ItemId);
+
+        var uncategorizedA = string.IsNullOrWhiteSpace(metaA?.UiCategoryName) ? 1 : 0;
+        var uncategorizedB = string.IsNullOrWhiteSpace(metaB?.UiCategoryName) ? 1 : 0;
+        var uncategorized = uncategorizedA.CompareTo(uncategorizedB);
+        if (uncategorized != 0)
+        {
+            return uncategorized;
+        }
+
+        var category = string.Compare(
+            metaA?.UiCategoryName ?? "Uncategorized",
+            metaB?.UiCategoryName ?? "Uncategorized",
+            StringComparison.OrdinalIgnoreCase);
+        if (category != 0)
+        {
+            return category;
+        }
+
+        var searchCategory = string.Compare(
+            metaA?.SearchCategoryName ?? string.Empty,
+            metaB?.SearchCategoryName ?? string.Empty,
+            StringComparison.OrdinalIgnoreCase);
+        if (searchCategory != 0)
+        {
+            return searchCategory;
+        }
+
+        var disposition = a.Disposition.CompareTo(b.Disposition);
+        if (disposition != 0)
+        {
+            return disposition;
+        }
+
+        var name = string.Compare(
+            metaA?.Name ?? $"Item {a.OriginalStack.ItemId}",
+            metaB?.Name ?? $"Item {b.OriginalStack.ItemId}",
+            StringComparison.OrdinalIgnoreCase);
+        if (name != 0)
+        {
+            return name;
+        }
+
+        var itemId = a.OriginalStack.ItemId.CompareTo(b.OriginalStack.ItemId);
+        if (itemId != 0)
+        {
+            return itemId;
+        }
+
+        var hq = b.OriginalStack.IsHq.CompareTo(a.OriginalStack.IsHq);
+        return hq != 0 ? hq : b.OriginalStack.Quantity.CompareTo(a.OriginalStack.Quantity);
     }
 
     private static Dictionary<string, ContainerMeta> ClassifyContainers(
@@ -558,7 +670,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
     private static List<string> BuildCandidateContainerIds(
         MovableSlot slot,
         Dictionary<string, ContainerMeta> containers,
-        PlanningSettings settings)
+        PlanningSettings settings,
+        Dictionary<string, Dictionary<string, int>>? plannedCategorySlots = null)
     {
         if (!string.IsNullOrWhiteSpace(slot.PinnedContainerId)
             && containers.TryGetValue(slot.PinnedContainerId, out var pinned)
@@ -590,7 +703,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         {
             var matching = containers.Values
                 .Where(c => c.Tier == tier)
-                .OrderByDescending(c => ScoreRoleMatch(c.Role, disp, uiCat))
+                .OrderByDescending(c => ScoreRoleMatch(c.Role, disp, uiCat) + ScoreCategoryAffinity(c.ContainerId, uiCat, plannedCategorySlots))
                 .ThenBy(c => c.Priority)
                 .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
                 .Select(c => c.ContainerId);
@@ -599,6 +712,23 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         return ordered;
+    }
+
+    private static int ScoreCategoryAffinity(
+        string containerId,
+        string uiCat,
+        Dictionary<string, Dictionary<string, int>>? plannedCategorySlots)
+    {
+        if (plannedCategorySlots is null
+            || string.IsNullOrEmpty(uiCat)
+            || string.Equals(uiCat, "Uncategorized", StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        return plannedCategorySlots.TryGetValue(containerId, out var catMap) && catMap.GetValueOrDefault(uiCat) > 0
+            ? 2
+            : 0;
     }
 
     private static int ScoreRoleMatch(RetainerRoleConfig? role, ItemDisposition disp, string uiCat)

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Dalamud.Interface;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
@@ -111,15 +112,15 @@ public sealed class MaidAssetProvider : IDisposable
     }
 
     /// <summary>
-    /// Guaranteed text fallback when mascot sprites are disabled or fail to load.
+    /// Guaranteed FontAwesome fallback when mascot sprites are disabled or fail to load.
     /// </summary>
-    public static string GetMascotFallbackEmblem(MaidMascotExpression expression) => expression switch
+    public static FontAwesomeIcon GetMascotFallbackIcon(MaidMascotExpression expression) => expression switch
     {
-        MaidMascotExpression.Happy => "♡ (^ᴗ^)",
-        MaidMascotExpression.Thinking => "♡ (•_•?)",
-        MaidMascotExpression.Concerned => "♡ (•︵•)",
-        MaidMascotExpression.Surprised => "♡ (°o°!)",
-        _ => "♡ (•‿•)",
+        MaidMascotExpression.Happy => FontAwesomeIcon.Smile,
+        MaidMascotExpression.Thinking => FontAwesomeIcon.Meh,
+        MaidMascotExpression.Concerned => FontAwesomeIcon.Frown,
+        MaidMascotExpression.Surprised => FontAwesomeIcon.Surprise,
+        _ => FontAwesomeIcon.Heart,
     };
 
     /// <summary>

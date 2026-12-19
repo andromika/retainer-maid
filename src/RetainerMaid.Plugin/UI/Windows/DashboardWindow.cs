@@ -338,7 +338,6 @@ public sealed class DashboardWindow
     private void DrawStorageOverviewPanel(CharacterInventoryState state, MaidTheme theme)
     {
         var p = theme.Palette;
-        var s = theme.Style;
         var storageContainers = state.Containers
             .Where(c => c.Snapshot.Type is ContainerType.PlayerInventory
                 or ContainerType.Saddlebag
@@ -348,8 +347,7 @@ public sealed class DashboardWindow
             .Where(c => !(c.Snapshot.Type == ContainerType.PremiumSaddlebag && !c.Snapshot.CapturedAtUtc.HasValue && c.Snapshot.Items.Count == 0))
             .ToList();
 
-        var height = MathF.Max(220f * s.Scale, (storageContainers.Count * 46f * s.Scale) + (40f * s.Scale));
-        using var card = MaidPanel.BeginCard("##DashStorageCard", theme, new Vector2(0, height), border: true);
+        using var card = MaidPanel.BeginCard("##DashStorageCard", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("STORAGE OVERVIEW", theme, $"{storageContainers.Count} compartments");
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -379,10 +377,8 @@ public sealed class DashboardWindow
     private void DrawOrganizationReportPanel(DashboardMetrics m, MaidTheme theme)
     {
         var p = theme.Palette;
-        var s = theme.Style;
-        var height = (s.Density == MaidUiDensity.Compact ? 168f : 186f) * s.Scale;
 
-        using var card = MaidPanel.BeginCard("##DashOrgReport", theme, new Vector2(0, height), border: true);
+        using var card = MaidPanel.BeginCard("##DashOrgReport", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("TODAY'S ORGANIZATION REPORT", theme);
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -413,10 +409,8 @@ public sealed class DashboardWindow
     private static void DrawCategoryBreakdownPanel(DashboardMetrics m, MaidTheme theme)
     {
         var p = theme.Palette;
-        var s = theme.Style;
-        var height = MathF.Max(125f * s.Scale, ((m.TopCategories.Count + 2) * 20f * s.Scale));
 
-        using var card = MaidPanel.BeginCard("##DashCatBreakdown", theme, new Vector2(0, height), border: true);
+        using var card = MaidPanel.BeginCard("##DashCatBreakdown", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("ITEMS BY CATEGORY", theme, $"Top {m.TopCategories.Count}");
         MaidPanel.DrawLaceSeparator(theme);
 

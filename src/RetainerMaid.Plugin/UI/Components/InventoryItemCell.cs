@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
@@ -10,6 +11,8 @@ namespace RetainerMaid.Plugin.UI.Components;
 public sealed class InventoryGridCallbacks
 {
     public required Action<IReadOnlyList<string>, string, int?> OnDropStacks { get; init; }
+    public required Action OnConfirmProtectedDrop { get; init; }
+    public required Action OnCancelProtectedDrop { get; init; }
     public required Action<IReadOnlyList<string>, bool> OnSetStacksProtected { get; init; }
     public required Action<IReadOnlyList<string>> OnRevertStacks { get; init; }
     public required Action<uint, bool> OnToggleItemTypeOffLimits { get; init; }
@@ -19,7 +22,7 @@ public sealed class InventoryGridCallbacks
 /// <summary>
 /// Renders a single FFXIV inventory slot cell with real Lumina item texture, HQ sheen/badge,
 /// stack quantity, game rarity trim, protection lock, movement/diff indicator, search highlight,
-/// drag-and-drop source/target, context menu, and rich tooltip (Sections 6.3 &amp; 6.4).
+/// reliable pointer-based drag-and-drop, context menu, and rich tooltip (Sections 6.3 &amp; 6.4).
 /// </summary>
 public static class InventoryItemCell
 {
@@ -41,8 +44,9 @@ public static class InventoryItemCell
         var isEmpty = cell.VisualKind == InventoryCellVisualKind.Empty || cell.Stack is null;
         var isSelected = !isEmpty && !string.IsNullOrWhiteSpace(cell.OriginSlotKey) && organizerState.SelectedSlotKeys.Contains(cell.OriginSlotKey);
 
-        ImGui.InvisibleButton($"##cell_{container.ContainerId}_{cell.LinearSlotIndex}", size, ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight);
+        ImGui.InvisibleButton($"##cell_{container.ContainerId}_{cell.LinearSlotIndex}", size);
         var hovered = ImGui.IsItemHovered();
+        var active = ImGui.IsItemActive();
         var leftClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
 
         if (leftClicked)
@@ -51,53 +55,41 @@ public static class InventoryItemCell
             organizerState.HandleCellSelectionClick(container, cell, io.KeyCtrl, io.KeyShift);
         }
 
-        // Drag source (strictly disabled for protected/locked, ghost, read-only, or unavailable items)
-        if (!isEmpty && cell.IsDraggable && ImGui.BeginDragDropSource(ImGuiDragDropFlags.None))
+        // Pointer-based Drag Source: raw mouse tracking so it never depends on ImGui item activation.
+        if (!isEmpty && cell.IsDraggable && !organizerState.IsDragActive)
         {
-            try
+            if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && ImGui.IsMouseHoveringRect(pos, max, clip: true))
             {
-                var dragBatch = organizerState.GetDragBatchForCell(cell);
-                organizerState.DraggingSlotKeys = dragBatch;
-                ReadOnlySpan<byte> token = BitConverter.GetBytes(dragBatch.Count);
-                ImGui.SetDragDropPayload(MaidContainerHeader.DragPayloadType, token, ImGuiCond.None);
-
-                var itemName = cell.Metadata?.Name ?? $"Item #{cell.Stack!.ItemId}";
-                if (cell.Metadata is not null && assets.TryGetItemIcon(cell.Metadata.IconId, cell.Stack!.IsHq, out var dragTex) && dragTex is not null)
-                {
-                    ImGui.Image(dragTex.Handle, new Vector2(24f * s.Scale, 24f * s.Scale));
-                    ImGui.SameLine(0, 6f * s.Scale);
-                }
-
-                ImGui.TextUnformatted(dragBatch.Count > 1
-                    ? $"Move {dragBatch.Count} selected stacks..."
-                    : $"Move {itemName} ×{cell.DisplayQuantity}...");
+                organizerState.DragCandidateSlotKey = cell.OriginSlotKey;
+                organizerState.DragCandidateStartPos = ImGui.GetMousePos();
             }
-            finally
+            else if (organizerState.DragCandidateSlotKey == cell.OriginSlotKey
+                     && ImGui.IsMouseDown(ImGuiMouseButton.Left))
             {
-                ImGui.EndDragDropSource();
+                var delta = ImGui.GetMousePos() - organizerState.DragCandidateStartPos;
+                if (delta.LengthSquared() >= 16f)
+                {
+                    var batch = organizerState.GetDragBatchForCell(cell);
+                    if (batch.Count > 0)
+                    {
+                        organizerState.DraggingSlotKeys = batch.ToList();
+                    }
+                    organizerState.DragCandidateSlotKey = null;
+                }
             }
         }
 
-        // Drop target (active on any slot inside an editable Planned container)
+        // Pointer-based Drop Target: works across containers, scrolling, and popped-out ContainerWindows!
         var isDropHovered = false;
-        if (container.IsEditable && ImGui.BeginDragDropTarget())
+        if (organizerState.IsDragActive && container.IsEditable && ImGui.IsMouseHoveringRect(pos, max, clip: true))
         {
-            try
-            {
-                isDropHovered = true;
-                var payload = ImGui.AcceptDragDropPayload(MaidContainerHeader.DragPayloadType, ImGuiDragDropFlags.None);
-                if (!payload.IsNull && payload.Delivery && organizerState.DraggingSlotKeys.Count > 0)
-                {
-                    var droppedKeys = organizerState.DraggingSlotKeys.ToList();
-                    organizerState.DraggingSlotKeys = [];
-                    var preferredSlot = isEmpty ? cell.LinearSlotIndex : (int?)null;
-                    callbacks.OnDropStacks(droppedKeys, container.ContainerId, preferredSlot);
-                }
-            }
-            finally
-            {
-                ImGui.EndDragDropTarget();
-            }
+            isDropHovered = true;
+            organizerState.HoverDropContainerId = container.ContainerId;
+
+            // Only an empty cell pins an exact destination slot; dropping onto an occupied cell
+            // assigns the batch to the container and lets the planner pick free slots.
+            organizerState.HoverDropLinearSlot =
+                isEmpty && organizerState.DraggingSlotKeys.Count == 1 ? cell.LinearSlotIndex : null;
         }
 
         var drawList = ImGui.GetWindowDrawList();
@@ -114,13 +106,19 @@ public static class InventoryItemCell
         {
             var stack = cell.Stack!;
             var meta = cell.Metadata;
+            var isBeingDragged = organizerState.IsDragActive
+                && !string.IsNullOrWhiteSpace(cell.OriginSlotKey)
+                && organizerState.DraggingSlotKeys.Contains(cell.OriginSlotKey);
+
             var alpha = !container.IsAvailable
                 ? 0.42f
-                : !cell.MatchesActiveFilter
-                    ? 0.24f
-                    : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
-                        ? 0.45f
-                        : 1.0f;
+                : isBeingDragged
+                    ? 0.35f
+                    : !cell.MatchesActiveFilter
+                        ? 0.24f
+                        : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
+                            ? 0.45f
+                            : 1.0f;
 
             var pad = MathF.Max(2f, 2.5f * s.Scale);
             var iconMin = new Vector2(pos.X + pad, pos.Y + pad);
@@ -141,7 +139,7 @@ public static class InventoryItemCell
                 drawList.AddText(new Vector2(tx, ty), MaidColors.ToU32(MaidColors.WithAlpha(p.TextSecondary, alpha)), fallbackLabel);
             }
 
-            // 3. Game rarity trim along bottom inner edge (separate dimension from selection & movement!)
+            // 3. Game rarity trim along bottom inner edge
             if (meta is not null && meta.Rarity > 1)
             {
                 var rarCol = MaidColors.WithAlpha(MaidColors.GetRarityColor(meta.Rarity), 0.85f * alpha);
@@ -151,22 +149,20 @@ public static class InventoryItemCell
                     MaidColors.ToU32(rarCol));
             }
 
-            // 4. HQ marker at top-left (supplements native HQ game icon texture)
+            // 4. HQ marker at top-left (FontAwesome Star, never tofu)
             if (stack.IsHq)
             {
-                var hqPos = new Vector2(pos.X + (2.5f * s.Scale), pos.Y + (1.5f * s.Scale));
+                var hqPos = new Vector2(pos.X + (2.5f * s.Scale), pos.Y + (2f * s.Scale));
+                var hqBadgeSz = new Vector2(13f * s.Scale, 12f * s.Scale);
                 drawList.AddRectFilled(
                     hqPos,
-                    hqPos + new Vector2(12f * s.Scale, 10f * s.Scale),
+                    hqPos + hqBadgeSz,
                     MaidColors.ToU32(new Vector4(0.10f, 0.09f, 0.13f, 0.82f * alpha)),
                     2f);
-                drawList.AddText(
-                    new Vector2(hqPos.X + (1.5f * s.Scale), hqPos.Y - (1f * s.Scale)),
-                    MaidColors.ToU32(MaidColors.WithAlpha(p.AccentGold, alpha)),
-                    "✦");
+                MaidIcon.DrawAt(drawList, hqPos + new Vector2(1.5f * s.Scale, 0.5f * s.Scale), FontAwesomeIcon.Star, MaidColors.WithAlpha(p.AccentGold, alpha));
             }
 
-            // 5. Top-right state indicator (prioritized so cell is never visually overloaded)
+            // 5. Top-right state indicator
             DrawTopRightStateMarker(drawList, cell, pos, max, s.Scale, alpha);
 
             // 6. Stack quantity overlay at bottom-right
@@ -191,6 +187,7 @@ public static class InventoryItemCell
         // 7. Cell frame border: Drop Target > Selected (Rose) > Search Match (Lavender) > Default subtle border
         if (isDropHovered)
         {
+            drawList.AddRectFilled(pos, max, MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.22f)), s.CellRounding);
             drawList.AddRect(pos, max, MaidColors.ToU32(p.AccentPrimary), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
         }
         else if (isSelected)
@@ -206,10 +203,10 @@ public static class InventoryItemCell
             drawList.AddRect(pos, max, MaidColors.ToU32(p.BorderSubtle), s.CellRounding, ImDrawFlags.None, 1f);
         }
 
-        // 8. Tooltip & Context Menu for occupied cells
+        // 8. Tooltip & Context Menu for occupied cells (suppress tooltip while actively dragging)
         if (!isEmpty)
         {
-            if (hovered)
+            if (hovered && !organizerState.IsDragActive)
             {
                 var names = organizerState.ContainerDisplayNames;
                 var currentName = names.GetValueOrDefault(cell.Stack!.ContainerId, cell.Stack.ContainerId);
@@ -237,7 +234,10 @@ public static class InventoryItemCell
                     cell.DisplayQuantity);
             }
 
-            DrawCellContextMenu(container, cell, organizerState, editableTargets, callbacks);
+            if (!organizerState.IsDragActive)
+            {
+                DrawCellContextMenu(container, cell, organizerState, editableTargets, callbacks);
+            }
         }
     }
 
@@ -256,14 +256,12 @@ public static class InventoryItemCell
 
         if (cell.IsProtected)
         {
-            // Lock shield corner badge
             drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusProtected, 0.92f * alpha)));
             return;
         }
 
         if (cell.IsUserPinned)
         {
-            // Rose user-pinned marker
             drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.Rose, 0.95f * alpha)));
             return;
         }

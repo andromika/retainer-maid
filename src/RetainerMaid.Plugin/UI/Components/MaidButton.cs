@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Plugin.UI.Theme;
 
@@ -60,12 +61,137 @@ public static class MaidButton
         return ImGui.Button(label, size);
     }
 
+    public static bool Primary(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
+        => WithIcon(icon, label, theme, MaidButtonVariant.Primary, size, id);
+
+    public static bool Secondary(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
+        => WithIcon(icon, label, theme, MaidButtonVariant.Secondary, size, id);
+
+    public static bool Neutral(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
+        => WithIcon(icon, label, theme, MaidButtonVariant.Neutral, size, id);
+
+    public static bool Danger(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
+        => WithIcon(icon, label, theme, MaidButtonVariant.Danger, size, id);
+
+    public static bool Small(FontAwesomeIcon icon, string label, MaidTheme theme, bool active = false, string? id = null)
+        => WithIcon(icon, label, theme, MaidButtonVariant.Small, default, id, active);
+
+    /// <summary>
+    /// Icon-only button using Dalamud's FontAwesome icon font (never a default-font emoji glyph).
+    /// </summary>
+    public static bool Icon(FontAwesomeIcon icon, MaidTheme theme, string id, string? tooltip = null, bool active = false)
+    {
+        bool clicked;
+        ImGui.PushFont(UiBuilder.IconFont);
+        try
+        {
+            clicked = Small($"{MaidIcon.Glyph(icon)}##{id}", theme, active);
+        }
+        finally
+        {
+            ImGui.PopFont();
+        }
+
+        if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted(tooltip);
+            }
+        }
+
+        return clicked;
+    }
+
+    private enum MaidButtonVariant
+    {
+        Primary,
+        Secondary,
+        Neutral,
+        Danger,
+        Small,
+    }
+
+    private static bool WithIcon(
+        FontAwesomeIcon icon,
+        string label,
+        MaidTheme theme,
+        MaidButtonVariant variant,
+        Vector2 size,
+        string? id,
+        bool active = false)
+    {
+        var s = theme.Style.Scale;
+        var isSmall = variant == MaidButtonVariant.Small;
+        var iconSize = MaidIcon.CalcSize(icon);
+        var labelSize = ImGui.CalcTextSize(label);
+        var paddingX = (isSmall ? 7f : 10f) * s;
+        var paddingY = (isSmall ? 2f : 6f) * s;
+        var gap = (isSmall ? 4f : 6f) * s;
+        var contentHeight = MathF.Max(iconSize.Y, labelSize.Y);
+        var contentWidth = iconSize.X + gap + labelSize.X;
+        var naturalSize = new Vector2(
+            contentWidth + (paddingX * 2f),
+            contentHeight + (paddingY * 2f));
+        var buttonSize = new Vector2(
+            size.X > 0f ? size.X : naturalSize.X,
+            size.Y > 0f ? size.Y : naturalSize.Y);
+        // Hidden ImGui label: the visible icon + text are drawn once below, never by ImGui itself.
+        var buttonId = $"##{id ?? label}";
+
+        var clicked = variant switch
+        {
+            MaidButtonVariant.Primary => Primary(buttonId, theme, buttonSize),
+            MaidButtonVariant.Secondary => Secondary(buttonId, theme, buttonSize),
+            MaidButtonVariant.Neutral => Neutral(buttonId, theme, buttonSize),
+            MaidButtonVariant.Danger => Danger(buttonId, theme, buttonSize),
+            MaidButtonVariant.Small => SmallSized(buttonId, theme, buttonSize, active),
+            _ => SmallSized(buttonId, theme, buttonSize, active),
+        };
+
+        var min = ImGui.GetItemRectMin();
+        var max = ImGui.GetItemRectMax();
+        var p = theme.Palette;
+        var textColor = variant switch
+        {
+            MaidButtonVariant.Primary => p.TextOnAccent,
+            MaidButtonVariant.Danger => MaidColors.Apron,
+            _ => p.TextPrimary,
+        };
+
+        var drawList = ImGui.GetWindowDrawList();
+        var y = min.Y + ((max.Y - min.Y - contentHeight) * 0.5f);
+        var x = min.X + MathF.Max(paddingX, (max.X - min.X - contentWidth) * 0.5f);
+        MaidIcon.DrawAt(drawList, new Vector2(x, y + ((contentHeight - iconSize.Y) * 0.5f)), icon, textColor);
+        drawList.AddText(
+            new Vector2(x + iconSize.X + gap, y + ((contentHeight - labelSize.Y) * 0.5f)),
+            MaidColors.ToU32(textColor),
+            label);
+
+        return clicked;
+    }
+
+    private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active)
+    {
+        if (!active)
+        {
+            return ImGui.Button(id, size);
+        }
+
+        var p = theme.Palette;
+        using var c1 = ImRaii.PushColor(ImGuiCol.Button, MaidColors.WithAlpha(p.AccentPrimary, 0.30f));
+        using var c2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, MaidColors.WithAlpha(p.AccentPrimary, 0.45f));
+        using var c3 = ImRaii.PushColor(ImGuiCol.Border, p.AccentPrimary);
+        return ImGui.Button(id, size);
+    }
+
     /// <summary>
     /// Draws a sidebar navigation item with a subtle rose ribbon marker when selected.
     /// </summary>
     public static bool NavItem(
         string id,
-        string iconGlyph,
+        FontAwesomeIcon icon,
         string label,
         bool isSelected,
         bool collapsed,
@@ -114,14 +240,20 @@ public static class MaidButton
                 theme.Style.FrameRounding);
         }
 
-        var textColor = MaidColors.ToU32(isSelected ? p.AccentPrimary : p.TextPrimary);
+        var textColorValue = isSelected ? p.AccentPrimary : p.TextPrimary;
+        var textColor = MaidColors.ToU32(textColorValue);
         var fontSize = ImGui.GetFontSize();
         var textY = min.Y + ((height - fontSize) * 0.5f);
+        var iconSize = MaidIcon.CalcSize(icon);
+        var iconY = min.Y + ((height - iconSize.Y) * 0.5f);
 
         if (collapsed)
         {
-            var glyphWidth = ImGui.CalcTextSize(iconGlyph).X;
-            drawList.AddText(new Vector2(min.X + ((width - glyphWidth) * 0.5f), textY), textColor, iconGlyph);
+            MaidIcon.DrawAt(
+                drawList,
+                new Vector2(min.X + ((width - iconSize.X) * 0.5f), iconY),
+                icon,
+                textColorValue);
             if (hovered)
             {
                 using var tip = ImRaii.Tooltip();
@@ -133,9 +265,18 @@ public static class MaidButton
         }
         else
         {
-            var prefix = isSelected && theme.ShowDecorations ? "♡ " : string.Empty;
-            var display = $"{prefix}{iconGlyph}  {label}";
-            drawList.AddText(new Vector2(min.X + (10f * s), textY), textColor, display);
+            var cursorX = min.X + (10f * s);
+            MaidIcon.DrawAt(drawList, new Vector2(cursorX, iconY), icon, textColorValue);
+            cursorX += iconSize.X + (8f * s);
+
+            if (isSelected && theme.ShowDecorations)
+            {
+                var heartSize = MaidIcon.CalcSize(FontAwesomeIcon.Heart);
+                MaidIcon.DrawAt(drawList, new Vector2(cursorX, iconY), FontAwesomeIcon.Heart, p.AccentPrimary);
+                cursorX += heartSize.X + (4f * s);
+            }
+
+            drawList.AddText(new Vector2(cursorX, textY), textColor, label);
 
             if (!string.IsNullOrWhiteSpace(badgeText))
             {

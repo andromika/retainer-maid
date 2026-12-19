@@ -227,7 +227,28 @@ public sealed class OrganizerState
     public OrganizerFilterState Filters { get; } = new();
     public HashSet<string> SelectedSlotKeys { get; } = new(StringComparer.Ordinal);
     public string? LastClickedSlotKey { get; set; }
-    public IReadOnlyList<string> DraggingSlotKeys { get; set; } = [];
+    /// <summary>
+    /// Slot keys being dragged. Kept as a mutable list so every drag frame can refresh previews
+    /// without losing multi-selection context between the source cell and drop targets.
+    /// </summary>
+    public List<string> DraggingSlotKeys { get; set; } = [];
+    public string? HoverDropContainerId { get; set; }
+    public int? HoverDropLinearSlot { get; set; }
+    public bool IsDragActive => DraggingSlotKeys.Count > 0;
+    public string? DragCandidateSlotKey { get; set; }
+    public System.Numerics.Vector2 DragCandidateStartPos { get; set; }
+    public IReadOnlyList<string> PendingProtectedDropKeys { get; set; } = [];
+    public string? PendingProtectedDropContainerId { get; set; }
+    public int? PendingProtectedDropSlot { get; set; }
+    public string? PendingProtectedDropMessage { get; set; }
+    public bool HasPendingProtectedDrop => PendingProtectedDropKeys.Count > 0;
+    public void ClearPendingProtectedDrop()
+    {
+        PendingProtectedDropKeys = [];
+        PendingProtectedDropContainerId = null;
+        PendingProtectedDropSlot = null;
+        PendingProtectedDropMessage = null;
+    }
 
     public HashSet<string> CollapsedContainerIds { get; } = new(StringComparer.Ordinal);
     public HashSet<string> PoppedOutContainerIds { get; } = new(StringComparer.Ordinal);
@@ -375,6 +396,24 @@ public sealed class OrganizerState
         }
 
         return [cell.OriginSlotKey];
+    }
+
+    /// <summary>
+    /// Returns a representative cell for the current drag batch so the drag preview can be
+    /// rendered independently of whichever grid cell happens to own the ImGui drag source.
+    /// </summary>
+    public InventoryCellViewModel? GetDraggedPreviewCell()
+    {
+        if (DraggingSlotKeys.Count == 0)
+        {
+            return null;
+        }
+
+        EnsureRebuilt();
+        var firstKey = DraggingSlotKeys[0];
+        return _cachedContainers
+            .SelectMany(c => c.Cells)
+            .FirstOrDefault(c => string.Equals(c.OriginSlotKey, firstKey, StringComparison.Ordinal));
     }
 
     public IReadOnlyList<ContainerGridViewModel> GetContainers(bool includeReadOnlyContainers = true)
@@ -594,9 +633,11 @@ public sealed class OrganizerState
                 }
             }
 
-            var deferredIncoming = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty)>();
+            var pinnedSlotItems = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty, int TargetSlot)>();
+            var sortableItems = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty, ItemMetadata? Meta)>();
 
-            // 2. Place staying items & explicit slot-targeted items first
+            // 2. Partition items into: (a) Protected items anchored in their original slot,
+            //    (b) Explicitly user-slot-pinned items, and (c) Movable/unlocked items to sort & group cleanly into available slots.
             foreach (var p in targetPlacements)
             {
                 var originKey = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
@@ -612,29 +653,41 @@ public sealed class OrganizerState
                 var overflowQty = totalQty - primaryQty;
 
                 var isStaying = string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal);
-                int? desiredSlot = p.PreferredTargetLinearSlot;
-                if (!desiredSlot.HasValue && isStaying)
-                {
-                    desiredSlot = MapSubSlotToLinear(snap.Type, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex, 0, totalSlots);
-                }
+                var isProtectedStack = p.IsProtected
+                    || (_stackOverrides.TryGetValue(originKey, out var sov) && sov.IsProtectedOverride == true && !sov.IsAmbiguous)
+                    || (_itemOverrides.TryGetValue(p.OriginalStack.ItemId, out var iov) && iov.IsOffLimits);
 
-                if (desiredSlot.HasValue && desiredSlot.Value >= 0 && desiredSlot.Value < totalSlots && cells[desiredSlot.Value] is null)
+                if (isProtectedStack && isStaying)
                 {
-                    var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, desiredSlot.Value, _selectedArmourySubKey);
-                    cells[desiredSlot.Value] = BuildOccupiedCell(
-                        desiredSlot.Value,
-                        subKey,
-                        subSlot,
-                        originKey,
-                        p.OriginalStack,
-                        primaryQty,
-                        p,
-                        InventoryCellVisualKind.Occupied,
-                        containerIsEditable);
+                    var origSlot = MapSubSlotToLinear(snap.Type, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex, 0, totalSlots);
+                    if (origSlot >= 0 && origSlot < totalSlots && cells[origSlot] is null)
+                    {
+                        var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, origSlot, _selectedArmourySubKey);
+                        cells[origSlot] = BuildOccupiedCell(
+                            origSlot,
+                            subKey,
+                            subSlot,
+                            originKey,
+                            p.OriginalStack,
+                            primaryQty,
+                            p,
+                            InventoryCellVisualKind.Occupied,
+                            containerIsEditable);
+                    }
+                    else
+                    {
+                        sortableItems.Add((originKey, p, primaryQty, meta));
+                    }
+                }
+                else if (p.PreferredTargetLinearSlot.HasValue
+                    && p.PreferredTargetLinearSlot.Value >= 0
+                    && p.PreferredTargetLinearSlot.Value < totalSlots)
+                {
+                    pinnedSlotItems.Add((originKey, p, primaryQty, p.PreferredTargetLinearSlot.Value));
                 }
                 else
                 {
-                    deferredIncoming.Add((originKey, p, primaryQty));
+                    sortableItems.Add((originKey, p, primaryQty, meta));
                 }
 
                 // Spill overflow consolidated stacks if totalQty > maxStack
@@ -642,13 +695,47 @@ public sealed class OrganizerState
                 {
                     var chunk = Math.Min(maxStack, overflowQty);
                     overflowQty -= chunk;
-                    deferredIncoming.Add((originKey, p, chunk));
+                    sortableItems.Add((originKey, p, chunk, meta));
                 }
             }
 
-            // 3. Assign deferred/incoming items into first free linear slots deterministically
+            // 3. Place explicitly user-slot-pinned items into their chosen slots (unless blocked by a protected item)
+            foreach (var pin in pinnedSlotItems)
+            {
+                if (cells[pin.TargetSlot] is null)
+                {
+                    var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, pin.TargetSlot, _selectedArmourySubKey);
+                    cells[pin.TargetSlot] = BuildOccupiedCell(
+                        pin.TargetSlot,
+                        subKey,
+                        subSlot,
+                        pin.OriginKey,
+                        pin.Placement.OriginalStack,
+                        pin.DisplayQty,
+                        pin.Placement,
+                        InventoryCellVisualKind.Occupied,
+                        containerIsEditable);
+                }
+                else
+                {
+                    sortableItems.Add((pin.OriginKey, pin.Placement, pin.DisplayQty, _metadataService!.GetItemMetadata(pin.Placement.OriginalStack.ItemId)));
+                }
+            }
+
+            // 4. Sort & group all remaining unlocked items by category, subcategory, disposition, item name/ID, HQ, and quantity
+            var groupedSorted = sortableItems
+                .OrderBy(x => string.IsNullOrWhiteSpace(x.Meta?.UiCategoryName) ? 1 : 0)
+                .ThenBy(x => x.Meta?.UiCategoryName ?? "Uncategorized", StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Meta?.SearchCategoryName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Placement.Disposition)
+                .ThenBy(x => x.Meta?.Name ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Placement.OriginalStack.ItemId)
+                .ThenByDescending(x => x.Placement.OriginalStack.IsHq)
+                .ThenByDescending(x => x.DisplayQty)
+                .ToList();
+
             var freeCursor = 0;
-            foreach (var inc in deferredIncoming)
+            foreach (var item in groupedSorted)
             {
                 while (freeCursor < totalSlots && cells[freeCursor] is not null)
                 {
@@ -665,10 +752,10 @@ public sealed class OrganizerState
                     freeCursor,
                     subKey,
                     subSlot,
-                    inc.OriginKey,
-                    inc.Placement.OriginalStack,
-                    inc.DisplayQty,
-                    inc.Placement,
+                    item.OriginKey,
+                    item.Placement.OriginalStack,
+                    item.DisplayQty,
+                    item.Placement,
                     InventoryCellVisualKind.Occupied,
                     containerIsEditable);
                 freeCursor++;
@@ -791,7 +878,7 @@ public sealed class OrganizerState
             IsConsolidated = isConsolidated,
             IsMovingOut = isMovingOut,
             IsProposedNpcSale = isNpcSale,
-            IsDraggable = isEditableContainer && !isProtected && visualKind == InventoryCellVisualKind.Occupied,
+            IsDraggable = isEditableContainer && visualKind == InventoryCellVisualKind.Occupied,
             MatchesActiveFilter = matchesFilter,
             IsSearchHighlight = isSearchMatch,
         };

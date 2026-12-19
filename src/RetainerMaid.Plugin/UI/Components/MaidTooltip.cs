@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
@@ -74,10 +75,10 @@ public static class MaidTooltip
         {
             var isUserPinned = !string.IsNullOrWhiteSpace(stackOverride?.TargetContainerId)
                 || !string.IsNullOrWhiteSpace(itemOverride?.PinnedContainerId);
-            var (chgColor, chgSym, chgLabel) = MaidTheme.DescribeChangeKind(
+            var (chgColor, chgIcon, chgLabel) = MaidTheme.DescribeChangeKind(
                 placement?.ChangeKind ?? PlannedChangeKind.Unchanged,
                 isUserPinned);
-            ImGui.TextColored(chgColor, $"{chgSym} {chgLabel}: {plannedContainerName}");
+            MaidIcon.DrawInline(chgIcon, chgColor, $"{chgLabel}: {plannedContainerName}");
             if (!string.IsNullOrWhiteSpace(placement?.Reason))
             {
                 ImGui.TextColored(p.TextMuted, $"Why: {placement.Reason}");
@@ -91,12 +92,18 @@ public static class MaidTooltip
             || (disposition?.Action == ItemDisposition.OffLimits);
         if (isProtected)
         {
-            ImGui.TextColored(MaidColors.StatusProtected, "⛨ Protected / Locked — excluded from movement and NPC sale.");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ShieldAlt,
+                MaidColors.StatusProtected,
+                "Protected / Locked — excluded from movement and NPC sale.");
         }
 
         if (stackOverride?.IsAmbiguous == true)
         {
-            ImGui.TextColored(MaidColors.StatusReview, $"⚠ Ambiguous Override: {stackOverride.AmbiguityReason}");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ExclamationTriangle,
+                MaidColors.StatusReview,
+                $"Ambiguous Override: {stackOverride.AmbiguityReason}");
         }
 
         // Metadata attributes
@@ -161,8 +168,10 @@ public static class MaidTooltip
         if (disposition is not null)
         {
             ImGui.Spacing();
-            var (dCol, dSym, dLbl) = MaidTheme.DescribeDisposition(disposition.Action);
-            ImGui.TextColored(dCol, $"Disposition: {dSym} {dLbl} ({disposition.Confidence:P0} confidence)");
+            var (dCol, dIcon, dLbl) = MaidTheme.DescribeDisposition(disposition.Action);
+            ImGui.TextColored(p.TextSecondary, "Disposition:");
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidIcon.DrawInline(dIcon, dCol, $"{dLbl} ({disposition.Confidence:P0} confidence)");
             ImGui.TextColored(p.TextSecondary, disposition.Reason);
 
             if (disposition.Classification.Tags.Count > 0)
@@ -172,7 +181,7 @@ public static class MaidTooltip
 
             foreach (var safety in disposition.SafetyRestrictions)
             {
-                ImGui.TextColored(MaidColors.StatusReview, $"  ⛨ {safety}");
+                MaidIcon.DrawInline(FontAwesomeIcon.ShieldAlt, MaidColors.StatusReview, safety);
             }
 
             if (disposition.Classification.Evaluations.Count > 0)

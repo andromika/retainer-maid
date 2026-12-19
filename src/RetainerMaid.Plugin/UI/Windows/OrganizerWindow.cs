@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
@@ -129,6 +130,25 @@ public sealed class OrganizerWindow
         {
             if (cabinetScroll)
             {
+                // Auto-scroll cabinet smoothly when dragging near top or bottom edge
+                if (_organizerState.IsDragActive)
+                {
+                    var winPos = ImGui.GetWindowPos();
+                    var winSize = ImGui.GetWindowSize();
+                    var mouse = ImGui.GetMousePos();
+                    if (mouse.X >= winPos.X && mouse.X <= winPos.X + winSize.X)
+                    {
+                        var edgeZone = 36f * s.Scale;
+                        if (mouse.Y >= winPos.Y && mouse.Y < winPos.Y + edgeZone)
+                        {
+                            ImGui.SetScrollY(MathF.Max(0f, ImGui.GetScrollY() - (10f * s.Scale)));
+                        }
+                        else if (mouse.Y <= winPos.Y + winSize.Y && mouse.Y > winPos.Y + winSize.Y - edgeZone)
+                        {
+                            ImGui.SetScrollY(MathF.Min(ImGui.GetScrollMaxY(), ImGui.GetScrollY() + (10f * s.Scale)));
+                        }
+                    }
+                }
                 if (_organizerState.ViewMode == OrganizerViewMode.Diff)
                 {
                     DrawDiffLegendAndCapacitySummary(plan, theme);
@@ -257,7 +277,12 @@ public sealed class OrganizerWindow
         if (_organizerState.SelectedSlotKeys.Count > 1)
         {
             ImGui.SameLine(0, 10f * s.Scale);
-            MaidBadge.Draw($"✦ {_organizerState.SelectedSlotKeys.Count} stacks selected", p.AccentPrimary, theme, "Drag any selected cell to move all selected unlocked stacks together.");
+            MaidBadge.Draw(
+                FontAwesomeIcon.Star,
+                $"{_organizerState.SelectedSlotKeys.Count} stacks selected",
+                p.AccentPrimary,
+                theme,
+                "Drag any selected cell to move all selected unlocked stacks together.");
         }
     }
 
@@ -281,9 +306,8 @@ public sealed class OrganizerWindow
     {
         var s = theme.Style;
         var f = _organizerState.Filters;
-        var drawerH = (s.Density == MaidUiDensity.Compact ? 76f : 88f) * s.Scale;
 
-        using var panel = MaidPanel.BeginSubtlePanel("##OrgFilterDrawer", theme, new Vector2(0, drawerH), border: true);
+        using var panel = MaidPanel.BeginSubtlePanel("##OrgFilterDrawer", theme, Vector2.Zero, border: true);
 
         // Row 1: Category, Container, Rarity, Quality
         ImGui.SetNextItemWidth(155f * s.Scale);
@@ -470,9 +494,10 @@ public sealed class OrganizerWindow
         var matchTotal = containers.Sum(c => c.MatchingItemCount);
         var protTotal = containers.Sum(c => c.ProtectedItemCount);
 
-        ImGui.TextColored(
+        MaidIcon.DrawInline(
+            FontAwesomeIcon.Filter,
             p.AccentSecondary,
-            $"✦ Active Filters ({f.ActiveFilterCount}): {matchTotal} matching slot(s) highlighted across drawers ({protTotal} protected item(s) remain visible in-slot).");
+            $"Active Filters ({f.ActiveFilterCount}): {matchTotal} matching slot(s) highlighted across drawers ({protTotal} protected item(s) remain visible in-slot).");
         ImGui.SameLine();
         if (MaidButton.Small("Clear Filters", theme))
         {
@@ -483,11 +508,29 @@ public sealed class OrganizerWindow
 
     private void DrawValidationAndFeedbackBanners(ReorganizationPlan plan, MaidTheme theme)
     {
+        if (_organizerState.HasPendingProtectedDrop)
+        {
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ExclamationTriangle,
+                MaidColors.StatusReview,
+                $"Locked item move needs confirmation: {_organizerState.PendingProtectedDropMessage}");
+            ImGui.SameLine();
+            if (MaidButton.Small("Move Anyway##conf_prot_move", theme, active: true))
+            {
+                _gridCallbacks.OnConfirmProtectedDrop();
+            }
+            ImGui.SameLine();
+            if (MaidButton.Small("Cancel##conf_prot_cancel", theme))
+            {
+                _gridCallbacks.OnCancelProtectedDrop();
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(_organizerState.LastFeedbackMessage))
         {
             var col = _organizerState.LastFeedbackIsError ? MaidColors.StatusError : MaidColors.StatusFresh;
-            var sym = _organizerState.LastFeedbackIsError ? "✖" : "✓";
-            ImGui.TextColored(col, $"{sym} {_organizerState.LastFeedbackMessage}");
+            var icon = _organizerState.LastFeedbackIsError ? FontAwesomeIcon.TimesCircle : FontAwesomeIcon.CheckCircle;
+            MaidIcon.DrawInline(icon, col, _organizerState.LastFeedbackMessage);
             ImGui.SameLine();
             if (MaidButton.Small("Dismiss##fb", theme))
             {
@@ -500,7 +543,10 @@ public sealed class OrganizerWindow
         foreach (var amb in ambiguousList)
         {
             var itemName = _metadataService.GetItemMetadata(amb.ItemId)?.Name ?? $"Item #{amb.ItemId}";
-            ImGui.TextColored(MaidColors.StatusReview, $"⚠ Ambiguous Override ({itemName}): {amb.AmbiguityReason}");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ExclamationTriangle,
+                MaidColors.StatusReview,
+                $"Ambiguous Override ({itemName}): {amb.AmbiguityReason}");
             ImGui.SameLine();
             if (MaidButton.Small($"Clear##amb_{amb.OriginSlotKey}", theme))
             {
@@ -511,9 +557,10 @@ public sealed class OrganizerWindow
         // Surface infeasible desired-layout conflicts while preserving user's editable draft (Section 6.4)
         if (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
         {
-            ImGui.TextColored(
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.TimesCircle,
                 MaidColors.StatusError,
-                $"✖ Plan Conflict (Execution Blocked — Draft Preserved): {plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Validation failed."}");
+                $"Plan Conflict (Execution Blocked — Draft Preserved): {plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Validation failed."}");
         }
     }
 
@@ -522,17 +569,17 @@ public sealed class OrganizerWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        MaidBadge.Draw("↗ Moving Out", MaidColors.DiffMovingOut, theme);
+        MaidBadge.Draw(FontAwesomeIcon.ArrowRight, "Moving Out", MaidColors.DiffMovingOut, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw("⊕ Consolidation", MaidColors.DiffConsolidation, theme);
+        MaidBadge.Draw(FontAwesomeIcon.Compress, "Consolidation", MaidColors.DiffConsolidation, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw("¤ Proposed NPC Sale", MaidColors.DiffNpcSale, theme);
+        MaidBadge.Draw(FontAwesomeIcon.Coins, "Proposed NPC Sale", MaidColors.DiffNpcSale, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw("+ Newly Assigned", MaidColors.DiffNewlyAssigned, theme);
+        MaidBadge.Draw(FontAwesomeIcon.Star, "Newly Assigned", MaidColors.DiffNewlyAssigned, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw("♥ User Selected", MaidColors.DiffUserSelected, theme);
+        MaidBadge.Draw(FontAwesomeIcon.Heart, "User Selected", MaidColors.DiffUserSelected, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw("⛨ Protected / Unchanged", MaidColors.DiffUnchanged, theme);
+        MaidBadge.Draw(FontAwesomeIcon.ShieldAlt, "Protected / Unchanged", MaidColors.DiffUnchanged, theme);
 
         ImGui.Spacing();
         ImGui.TextColored(
@@ -593,7 +640,7 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 12f * s.Scale);
-        if (MaidButton.Primary("Review Execution Plan →", theme))
+        if (MaidButton.Primary(FontAwesomeIcon.ArrowRight, "Review Execution Plan", theme, id: "reviewPlan"))
         {
             _onNavigateToExecution();
         }

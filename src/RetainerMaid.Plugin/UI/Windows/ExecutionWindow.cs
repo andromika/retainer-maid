@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
@@ -212,8 +213,8 @@ public sealed class ExecutionWindow
         }
 
         // Prominent Emergency Stop always visible in header
-        var stopLabel = "■ EMERGENCY STOP";
-        var stopW = ImGui.CalcTextSize(stopLabel).X + (26f * s.Scale);
+        var stopLabel = "EMERGENCY STOP";
+        var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
         if (avail > stopW + 10f)
         {
@@ -224,7 +225,7 @@ public sealed class ExecutionWindow
             ImGui.SameLine();
         }
 
-        if (MaidButton.Danger(stopLabel, theme))
+        if (MaidButton.Danger(FontAwesomeIcon.Stop, stopLabel, theme, id: "emergencyStop"))
         {
             TriggerActiveEmergencyStop();
         }
@@ -276,11 +277,11 @@ public sealed class ExecutionWindow
         {
             foreach (var err in plan.Validation.Errors.Take(3))
             {
-                ImGui.TextColored(MaidColors.StatusError, $"  ✖ {err}");
+                MaidIcon.DrawInline(FontAwesomeIcon.TimesCircle, MaidColors.StatusError, err);
             }
             if (!string.IsNullOrWhiteSpace(plan.MoveGraph.InfeasibilityReason) && plan.Validation.Errors.Count == 0)
             {
-                ImGui.TextColored(MaidColors.StatusError, $"  ✖ {plan.MoveGraph.InfeasibilityReason}");
+                MaidIcon.DrawInline(FontAwesomeIcon.TimesCircle, MaidColors.StatusError, plan.MoveGraph.InfeasibilityReason);
             }
         }
     }
@@ -349,13 +350,16 @@ public sealed class ExecutionWindow
 
         if (session.InvariantViolations.Count == 0)
         {
-            ImGui.TextColored(MaidColors.StatusSuccess, $"✓ Invariants Verified (0 violations) — {session.LastStepFeedback}");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.CheckCircle,
+                MaidColors.StatusSuccess,
+                $"Invariants Verified (0 violations) — {session.LastStepFeedback}");
         }
         else
         {
             foreach (var v in session.InvariantViolations)
             {
-                ImGui.TextColored(MaidColors.StatusError, $"✖ Invariant Violation: {v}");
+                MaidIcon.DrawInline(FontAwesomeIcon.TimesCircle, MaidColors.StatusError, $"Invariant Violation: {v}");
             }
         }
 
@@ -420,7 +424,11 @@ public sealed class ExecutionWindow
 
         if (nextEntry is not null && _guidedRun.Status is not (ExecutionRunStatus.Completed or ExecutionRunStatus.Cancelled))
         {
-            if (MaidButton.Primary($"✓ Verify & Complete {nextEntry.OperationId}", theme))
+            if (MaidButton.Primary(
+                    FontAwesomeIcon.CheckCircle,
+                    $"Verify & Complete {nextEntry.OperationId}",
+                    theme,
+                    id: $"verify_{nextEntry.OperationId}"))
             {
                 _onVerifyGuidedStep(nextEntry.OperationId);
             }
@@ -500,7 +508,10 @@ public sealed class ExecutionWindow
         {
             var retName = _state?.Containers.FirstOrDefault(c => c.Snapshot.RetainerId == _autoWaitingRetainerId.Value)?.Snapshot.DisplayName
                 ?? $"Retainer {_autoWaitingRetainerId.Value}";
-            ImGui.TextColored(MaidColors.StatusCached, $"  ⏳ Summoning Bell switching to '{retName}'...");
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.Hourglass,
+                MaidColors.StatusCached,
+                $"Summoning Bell switching to '{retName}'...");
         }
 
         if (_autoRun is null)

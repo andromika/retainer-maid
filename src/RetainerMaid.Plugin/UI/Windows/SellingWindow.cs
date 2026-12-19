@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
@@ -118,16 +119,16 @@ public sealed class SellingWindow
         var mbCount = _dispositions.Values.Count(d => d.Action == ItemDisposition.PrepareForMarketBoard);
 
         if (_activeTab == SellingTab.NpcVendorAppraisal
-            ? MaidButton.Primary($"¤ NPC Vendor Appraisal ({npcCount})", theme)
-            : MaidButton.Neutral($"¤ NPC Vendor Appraisal ({npcCount})", theme))
+            ? MaidButton.Primary(FontAwesomeIcon.Coins, $"NPC Vendor Appraisal ({npcCount})", theme, id: "tabNpc")
+            : MaidButton.Neutral(FontAwesomeIcon.Coins, $"NPC Vendor Appraisal ({npcCount})", theme, id: "tabNpc"))
         {
             _activeTab = SellingTab.NpcVendorAppraisal;
         }
         ImGui.SameLine(0, 6f * s.Scale);
 
         if (_activeTab == SellingTab.MarketBoardStaging
-            ? MaidButton.Secondary($"❖ Market Board Staging ({mbCount})", theme)
-            : MaidButton.Neutral($"❖ Market Board Staging ({mbCount})", theme))
+            ? MaidButton.Secondary(FontAwesomeIcon.Gem, $"Market Board Staging ({mbCount})", theme, id: "tabMarket")
+            : MaidButton.Neutral(FontAwesomeIcon.Gem, $"Market Board Staging ({mbCount})", theme, id: "tabMarket"))
         {
             _activeTab = SellingTab.MarketBoardStaging;
         }
@@ -140,8 +141,8 @@ public sealed class SellingWindow
             _activeTab = SellingTab.SaleAuditHistory;
         }
 
-        var stopLabel = "■ EMERGENCY STOP";
-        var stopW = ImGui.CalcTextSize(stopLabel).X + (26f * s.Scale);
+        var stopLabel = "EMERGENCY STOP";
+        var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
         if (avail > stopW + 10f)
         {
@@ -151,7 +152,7 @@ public sealed class SellingWindow
         {
             ImGui.SameLine();
         }
-        if (MaidButton.Danger(stopLabel, theme))
+        if (MaidButton.Danger(FontAwesomeIcon.Stop, stopLabel, theme, id: "emergencyStop"))
         {
             _onEmergencyStop();
         }
@@ -180,9 +181,10 @@ public sealed class SellingWindow
         var vendor = _getVendorStatus();
 
         // Explicit irreversibility warning banner (Section 10)
-        ImGui.TextColored(
+        MaidIcon.DrawInline(
+            FontAwesomeIcon.ExclamationTriangle,
             MaidColors.StatusError,
-            "⚠ IRREVERSIBLE ACTION: Items sold to an NPC vendor cannot be recovered by the plugin. Every candidate is live-verified immediately before sale.");
+            "IRREVERSIBLE ACTION: Items sold to an NPC vendor cannot be recovered by the plugin. Every candidate is live-verified immediately before sale.");
 
         StatusIndicator.DrawInline(
             vendor.IsVendorOpen ? MaidSemanticStatus.Fresh : MaidSemanticStatus.RequiresReview,
@@ -331,7 +333,9 @@ public sealed class SellingWindow
                     }
                     else
                     {
-                        ImGui.TextColored(MaidColors.SellingUncertainPrice, "⚠ Missing");
+                        MaidIcon.Draw(FontAwesomeIcon.ExclamationTriangle, MaidColors.SellingUncertainPrice);
+                        ImGui.SameLine(0, 4f * s.Scale);
+                        ImGui.TextColored(MaidColors.SellingUncertainPrice, "Missing");
                     }
 
                     ImGui.TableNextColumn();
@@ -351,19 +355,22 @@ public sealed class SellingWindow
                     ImGui.TableNextColumn();
                     if (item.IsBlocked)
                     {
-                        ImGui.TextColored(MaidColors.StatusLocked, $"🔒 {item.BlockReason}");
+                        MaidIcon.DrawInline(FontAwesomeIcon.Lock, MaidColors.StatusLocked, item.BlockReason!);
                     }
                     else if (highVal)
                     {
-                        ImGui.TextColored(MaidColors.SellingHighValueWarning, $"❖ High Value ({item.Warnings})");
+                        MaidIcon.DrawInline(
+                            FontAwesomeIcon.Gem,
+                            MaidColors.SellingHighValueWarning,
+                            $"High Value ({item.Warnings})");
                     }
                     else if (item.Warnings != NpcSaleWarningFlags.None)
                     {
-                        ImGui.TextColored(MaidColors.SellingUncertainPrice, $"⚠ {item.Warnings}");
+                        MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.SellingUncertainPrice, item.Warnings.ToString());
                     }
                     else
                     {
-                        ImGui.TextColored(MaidColors.StatusFresh, $"✓ {item.Reason}");
+                        MaidIcon.DrawInline(FontAwesomeIcon.CheckCircle, MaidColors.StatusFresh, item.Reason!);
                     }
 
                     ImGui.TableNextColumn();
@@ -429,9 +436,10 @@ public sealed class SellingWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        ImGui.TextColored(
+        MaidIcon.DrawInline(
+            FontAwesomeIcon.Gem,
             MaidColors.SellingMarketCandidate,
-            "❖ MARKET BOARD STAGING — Tradable items meeting P5 liquidity & price thresholds. Staged to your Market Retainer compartment for manual listing (never sold to NPC vendors).");
+            "MARKET BOARD STAGING — Tradable items meeting P5 liquidity & price thresholds. Staged to your Market Retainer compartment for manual listing (never sold to NPC vendors).");
 
         if (_inventoryState is null)
         {
@@ -517,9 +525,14 @@ public sealed class SellingWindow
             ImGui.TextColored(MaidColors.SellingMarketCandidate, containerNames.GetValueOrDefault(targetId, targetId));
 
             ImGui.TableNextColumn();
-            ImGui.TextColored(
-                unitPrice.HasValue ? p.TextPrimary : MaidColors.SellingUncertainPrice,
-                unitPrice.HasValue ? $"{unitPrice.Value:N0}g" : "⚠ Uncertain");
+            if (unitPrice.HasValue)
+            {
+                ImGui.TextColored(p.TextPrimary, $"{unitPrice.Value:N0}g");
+            }
+            else
+            {
+                MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.SellingUncertainPrice, "Uncertain");
+            }
 
             ImGui.TableNextColumn();
             ImGui.TextColored(

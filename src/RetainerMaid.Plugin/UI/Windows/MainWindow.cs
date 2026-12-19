@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RetainerMaid.Core.Inventory;
@@ -10,7 +11,7 @@ using RetainerMaid.Plugin.UI.Theme;
 namespace RetainerMaid.Plugin.UI.Windows;
 
 /// <summary>
-/// Unified Gothic Maid primary window ("♡ MAID'S INVENTORY — Personal Storage Management")
+/// Unified Gothic Maid primary window ("MAID'S INVENTORY — Personal Storage Management")
 /// combining collapsible ribbon navigation, character/world desk header, active section content,
 /// and live snapshot/warning footer (Section 4).
 /// </summary>
@@ -45,7 +46,7 @@ public sealed class MainWindow : Window
         SettingsWindow settingsView,
         Action onPersistSettings,
         Action onGlobalEmergencyStop)
-        : base("♡ MAID'S INVENTORY — Personal Storage Management###RetainerMaidMain")
+        : base("MAID'S INVENTORY — Personal Storage Management###RetainerMaidMain")
     {
         _themeManager = themeManager;
         _organizerState = organizerState;
@@ -162,7 +163,7 @@ public sealed class MainWindow : Window
 
         if (theme.ShowDecorations)
         {
-            ImGui.TextColored(p.AccentPrimary, "♡");
+            MaidIcon.Draw(FontAwesomeIcon.Heart, p.AccentPrimary);
             ImGui.SameLine(0, 6f * s.Scale);
         }
 
@@ -174,7 +175,7 @@ public sealed class MainWindow : Window
         if (_executionView.IsAutomatedRunning || _sellingView.IsNpcSaleRunning)
         {
             ImGui.SameLine(0, 14f * s.Scale);
-            if (MaidButton.Danger("■ EMERGENCY STOP ACTIVE TASK", theme))
+            if (MaidButton.Danger(FontAwesomeIcon.ExclamationTriangle, "EMERGENCY STOP ACTIVE TASK", theme, id: "emergencyStop"))
             {
                 _onGlobalEmergencyStop();
             }
@@ -184,9 +185,11 @@ public sealed class MainWindow : Window
         var charInfo = _state is not null && _state.CharacterContentId != 0
             ? $"{_state.CharacterName} @ {_state.HomeWorld}"
             : "Not Logged In";
-        var themeToggleLabel = theme.Settings.Variant == MaidThemeVariant.NightMaid ? "☾ Night" : "☀ Day";
+        var isNight = theme.Settings.Variant == MaidThemeVariant.NightMaid;
+        var themeToggleLabel = isNight ? "Night" : "Day";
+        var themeToggleIcon = isNight ? FontAwesomeIcon.Moon : FontAwesomeIcon.Sun;
 
-        var rightW = ImGui.CalcTextSize(charInfo).X + ImGui.CalcTextSize(themeToggleLabel).X + (36f * s.Scale);
+        var rightW = ImGui.CalcTextSize(charInfo).X + ImGui.CalcTextSize(themeToggleLabel).X + (56f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
         if (avail > rightW + 16f)
         {
@@ -199,7 +202,7 @@ public sealed class MainWindow : Window
 
         ImGui.TextColored(p.AccentGold, charInfo);
         ImGui.SameLine(0, 8f * s.Scale);
-        if (MaidButton.Small($"{themeToggleLabel}##quickTheme", theme))
+        if (MaidButton.Small(themeToggleIcon, themeToggleLabel, theme, id: "quickTheme"))
         {
             var next = theme.Settings.Variant == MaidThemeVariant.NightMaid
                 ? MaidThemeVariant.DayMaid
@@ -214,32 +217,32 @@ public sealed class MainWindow : Window
         var orgMoves = (_plan?.Layout.PhysicalMoveCount ?? 0) + (_plan?.Layout.ConsolidationCount ?? 0);
         var execOps = _plan?.MoveGraph.Operations.Count ?? 0;
 
-        if (MaidButton.NavItem("dashboard", "◈", "DASHBOARD", _activeSection == MaidNavSection.Dashboard, isCollapsed, theme))
+        if (MaidButton.NavItem("dashboard", FontAwesomeIcon.Gauge, "DASHBOARD", _activeSection == MaidNavSection.Dashboard, isCollapsed, theme))
         {
             _activeSection = MaidNavSection.Dashboard;
         }
 
-        if (MaidButton.NavItem("organizer", "▦", "ORGANIZER", _activeSection == MaidNavSection.Organizer, isCollapsed, theme, orgMoves > 0 ? orgMoves.ToString() : null))
+        if (MaidButton.NavItem("organizer", FontAwesomeIcon.ThLarge, "ORGANIZER", _activeSection == MaidNavSection.Organizer, isCollapsed, theme, orgMoves > 0 ? orgMoves.ToString() : null))
         {
             _activeSection = MaidNavSection.Organizer;
         }
 
-        if (MaidButton.NavItem("advisor", "✦", "ADVISOR", _activeSection == MaidNavSection.Advisor, isCollapsed, theme, _advisoryCount > 0 ? _advisoryCount.ToString() : null))
+        if (MaidButton.NavItem("advisor", FontAwesomeIcon.BookOpen, "ADVISOR", _activeSection == MaidNavSection.Advisor, isCollapsed, theme, _advisoryCount > 0 ? _advisoryCount.ToString() : null))
         {
             _activeSection = MaidNavSection.Advisor;
         }
 
-        if (MaidButton.NavItem("execution", "⚙", "EXECUTION", _activeSection == MaidNavSection.Execution, isCollapsed, theme, execOps > 0 ? execOps.ToString() : null))
+        if (MaidButton.NavItem("execution", FontAwesomeIcon.Cog, "EXECUTION", _activeSection == MaidNavSection.Execution, isCollapsed, theme, execOps > 0 ? execOps.ToString() : null))
         {
             _activeSection = MaidNavSection.Execution;
         }
 
-        if (MaidButton.NavItem("selling", "¤", "SELLING", _activeSection == MaidNavSection.Selling, isCollapsed, theme, _saleCandidateCount > 0 ? _saleCandidateCount.ToString() : null))
+        if (MaidButton.NavItem("selling", FontAwesomeIcon.Coins, "SELLING", _activeSection == MaidNavSection.Selling, isCollapsed, theme, _saleCandidateCount > 0 ? _saleCandidateCount.ToString() : null))
         {
             _activeSection = MaidNavSection.Selling;
         }
 
-        if (MaidButton.NavItem("settings", "✿", "SETTINGS", _activeSection == MaidNavSection.Settings, isCollapsed, theme))
+        if (MaidButton.NavItem("settings", FontAwesomeIcon.SlidersH, "SETTINGS", _activeSection == MaidNavSection.Settings, isCollapsed, theme))
         {
             _activeSection = MaidNavSection.Settings;
         }
@@ -248,8 +251,11 @@ public sealed class MainWindow : Window
         {
             ImGui.Spacing();
             MaidPanel.DrawLaceSeparator(theme);
-            var toggleLabel = isCollapsed ? "»" : "« Collapse";
-            if (MaidButton.Small($"{toggleLabel}##collapseNav", theme))
+            if (MaidButton.Icon(
+                    isCollapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronLeft,
+                    theme,
+                    "collapseNav",
+                    isCollapsed ? "Expand navigation" : "Collapse navigation"))
             {
                 theme.Settings.SidebarCollapsed = !theme.Settings.SidebarCollapsed;
                 _onPersistSettings();

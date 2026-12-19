@@ -113,7 +113,8 @@ public sealed class DesiredLayoutService
         IReadOnlyList<string> sourceSlotKeys,
         string targetContainerId,
         int? preferredTargetLinearSlot,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        bool allowProtectedMove = false)
     {
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
@@ -196,7 +197,7 @@ public sealed class DesiredLayoutService
             }
 
             var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
-            if (IsStackProtected(key, found.Stack.ItemId))
+            if (IsStackProtected(key, found.Stack.ItemId) && !allowProtectedMove)
             {
                 var name = meta?.Name ?? $"Item #{found.Stack.ItemId}";
                 return DesiredLayoutEditResult.Rejected(
@@ -275,6 +276,31 @@ public sealed class DesiredLayoutService
 
         // Commit edit to desired layout with Undo recording
         RecordUndoSnapshot();
+
+        // If dropping a single stack onto a specific linear slot already claimed by another stack's pin in this container,
+        // swap or clear the other stack's slot pin so explicit slot placement always takes effect.
+        if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
+        {
+            var movingKey = movingStacks[0].SlotKey;
+            _activeOverrides.TryGetValue(movingKey, out var movingPrev);
+            var previousSlotOfMoving = movingPrev?.PreferredTargetLinearSlot;
+
+            var conflictingKeys = _activeOverrides
+                .Where(kvp => !string.Equals(kvp.Key, movingKey, StringComparison.Ordinal)
+                           && string.Equals(kvp.Value.TargetContainerId, targetContainerId, StringComparison.Ordinal)
+                           && kvp.Value.PreferredTargetLinearSlot == preferredTargetLinearSlot.Value)
+                .Select(kvp => kvp.Key)
+                .ToList();
+
+            foreach (var cKey in conflictingKeys)
+            {
+                _activeOverrides[cKey] = _activeOverrides[cKey] with
+                {
+                    PreferredTargetLinearSlot = previousSlotOfMoving,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
 
         for (var i = 0; i < movingStacks.Count; i++)
         {

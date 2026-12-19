@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Intelligence;
@@ -28,6 +29,8 @@ public sealed class AdvisorWindow
         Snapshots = 5,
     }
 
+    private const int CompactGroupThreshold = 5;
+
     private readonly ThemeManager _themeManager;
     private readonly MaidAssetProvider _assets;
     private readonly IMetadataService _metadataService;
@@ -41,6 +44,7 @@ public sealed class AdvisorWindow
 
     private AdvisorFilterTab _selectedTab = AdvisorFilterTab.All;
     private string _searchQuery = string.Empty;
+    private readonly HashSet<string> _collapsedGroups = new(StringComparer.Ordinal);
 
     public AdvisorWindow(
         ThemeManager themeManager,
@@ -131,13 +135,76 @@ public sealed class AdvisorWindow
             return;
         }
 
-        foreach (var entry in filtered)
+        // Group recommendations by kind (e.g. "Armoire storage"). Small groups keep the original
+        // full card design; larger groups switch to compact rows under the same collapsible header.
+        var groups = filtered
+            .GroupBy(e => string.IsNullOrWhiteSpace(e.Card.GroupLabel) ? e.Card.Title : e.Card.GroupLabel, StringComparer.Ordinal)
+            .ToList();
+
+        for (var gIdx = 0; gIdx < groups.Count; gIdx++)
         {
-            if (RecommendationCard.Draw(entry.Card, theme, _assets))
+            var group = groups[gIdx];
+            var groupKey = group.Key;
+            var groupCount = group.Count();
+            using var groupId = ImRaii.PushId($"advgrp_{groupKey}");
+
+            var collapsed = _collapsedGroups.Contains(groupKey);
+            var warningCount = group.Count(e => !string.IsNullOrWhiteSpace(e.Card.Warning));
+            var summary = warningCount > 0
+                ? $"{groupCount} entries · {warningCount} warning(s)"
+                : $"{groupCount} entries";
+
+            if (MaidButton.Icon(
+                    collapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronDown,
+                    theme,
+                    "toggle",
+                    collapsed ? "Expand group" : "Collapse group"))
             {
-                entry.OnAction?.Invoke();
+                if (!_collapsedGroups.Remove(groupKey))
+                {
+                    _collapsedGroups.Add(groupKey);
+                }
+                collapsed = _collapsedGroups.Contains(groupKey);
             }
-            ImGui.Spacing();
+
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidPanel.DrawSectionHeader(groupKey, theme, summary, goldHighlight: warningCount > 0);
+
+            if (!collapsed)
+            {
+                if (groupCount < CompactGroupThreshold)
+                {
+                    foreach (var entry in group)
+                    {
+                        if (RecommendationCard.Draw(entry.Card, theme, _assets))
+                        {
+                            entry.OnAction?.Invoke();
+                        }
+                        ImGui.Spacing();
+                    }
+                }
+                else
+                {
+                    const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp;
+                    using var table = ImRaii.Table("##rows", 3, flags, new Vector2(0, 0));
+                    if (table)
+                    {
+                        ImGui.TableSetupColumn("Icon", ImGuiTableColumnFlags.WidthFixed, MathF.Max(22f, s.InlineIconSize + 4f));
+                        ImGui.TableSetupColumn("Recommendation", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Action", ImGuiTableColumnFlags.WidthFixed, 92f * s.Scale);
+
+                        foreach (var entry in group)
+                        {
+                            RecommendationRow.Draw(entry.Card, theme, _assets, entry.OnAction);
+                        }
+                    }
+                }
+            }
+
+            if (gIdx < groups.Count - 1)
+            {
+                ImGui.Spacing();
+            }
         }
 
         _ = s;
@@ -193,7 +260,9 @@ public sealed class AdvisorWindow
                     {
                         Id = $"stale_{snap.ContainerId}",
                         Title = "Stale retainer snapshot",
-                        CategoryBadge = $"◔ {entry.Freshness.ToString().ToUpperInvariant()}",
+                        GroupLabel = "Retainer snapshots",
+                        CategoryIcon = FontAwesomeIcon.Clock,
+                        CategoryBadge = entry.Freshness.ToString().ToUpperInvariant(),
                         SubjectLabel = snap.DisplayName,
                         Explanation = $"{ageNote} Cached data is shown for awareness, but live verification is required before moving items.",
                         Confidence = 1.0f,
@@ -218,7 +287,9 @@ public sealed class AdvisorWindow
                     {
                         Id = "plan_consolidations",
                         Title = "Split stacks ready for consolidation",
-                        CategoryBadge = "⊕ CONSOLIDATION",
+                        GroupLabel = "Storage & consolidation",
+                        CategoryIcon = FontAwesomeIcon.Compress,
+                        CategoryBadge = "CONSOLIDATION",
                         SubjectLabel = $"{plan.Layout.ConsolidationCount} partial stack(s)",
                         Explanation = $"Merging compatible split stacks across compartments will reclaim {plan.Layout.SlotsFreedByConsolidation} storage slot(s).",
                         Confidence = 0.98f,
@@ -245,7 +316,9 @@ public sealed class AdvisorWindow
                     {
                         Id = "plan_relocations",
                         Title = "Misplaced stacks across compartments",
-                        CategoryBadge = "↗ RELOCATION",
+                        GroupLabel = "Storage & consolidation",
+                        CategoryIcon = FontAwesomeIcon.ArrowRight,
+                        CategoryBadge = "RELOCATION",
                         SubjectLabel = $"{plan.Layout.PhysicalMoveCount} stack(s) across {plan.MoveGraph.RetainersToVisit.Count} retainer(s)",
                         Explanation = "Items are distributed outside their preferred tier or configured retainer role compartments.",
                         Confidence = 0.92f,
@@ -272,7 +345,9 @@ public sealed class AdvisorWindow
                     {
                         Id = "plan_npcsale_opps",
                         Title = "Vendor value opportunity",
-                        CategoryBadge = "¤ APPRAISAL",
+                        GroupLabel = "Value & turn-ins",
+                        CategoryIcon = FontAwesomeIcon.Coins,
+                        CategoryBadge = "APPRAISAL",
                         SubjectLabel = $"{plan.Layout.PlannedNpcSaleCount} low-liquidity / vendor commodity stack(s)",
                         Explanation = "Certain non-protected items meet P7 vendor sale thresholds and may be converted into gil after review.",
                         Confidence = 0.85f,
@@ -294,46 +369,54 @@ public sealed class AdvisorWindow
             _dispositions.TryGetValue(adv.SlotKey, out var disp);
             var confidence = disp?.Confidence ?? 0.85f;
 
-            var (tab, badge, accent, warning) = adv.Category switch
+            var (tab, icon, badge, accent, warning) = adv.Category switch
             {
                 AdvisoryCategory.Armoire => (
                     AdvisorFilterTab.GlamourAndArmoire,
-                    "✧ ARMOIRE",
+                    FontAwesomeIcon.WandSparkles,
+                    "ARMOIRE",
                     MaidColors.Lavender,
                     (string?)null),
                 AdvisoryCategory.GlamourDresser => (
                     AdvisorFilterTab.GlamourAndArmoire,
-                    "✧ GLAMOUR DRESSER",
+                    FontAwesomeIcon.Tshirt,
+                    "GLAMOUR DRESSER",
                     MaidColors.Lavender,
                     null),
                 AdvisoryCategory.OwnershipReview => (
                     AdvisorFilterTab.OwnershipAndDuplicates,
-                    "? OWNERSHIP / DUPLICATE",
+                    FontAwesomeIcon.QuestionCircle,
+                    "OWNERSHIP / DUPLICATE",
                     MaidColors.StatusReview,
                     "Verify tradability and reclaimability before discarding or selling."),
                 AdvisoryCategory.DomanEnclave => (
                     AdvisorFilterTab.ValueAndTurnIns,
-                    "❖ DOMAN ENCLAVE",
+                    FontAwesomeIcon.Gift,
+                    "DOMAN ENCLAVE",
                     MaidColors.Gold,
                     null),
                 AdvisoryCategory.GrandCompanyExpertDelivery => (
                     AdvisorFilterTab.ValueAndTurnIns,
-                    "❖ GC EXPERT DELIVERY",
+                    FontAwesomeIcon.Coins,
+                    "GC EXPERT DELIVERY",
                     MaidColors.Gold,
                     "Manual turn-in only; verify glamour value before trading for seals."),
                 AdvisoryCategory.Desynthesis => (
                     AdvisorFilterTab.ValueAndTurnIns,
-                    "❖ DESYNTHESIS",
+                    FontAwesomeIcon.Hammer,
+                    "DESYNTHESIS",
                     MaidColors.Lavender,
                     null),
                 AdvisoryCategory.CalamitySalvager => (
                     AdvisorFilterTab.OwnershipAndDuplicates,
-                    "✧ SALVAGER RECLAIMABLE",
+                    FontAwesomeIcon.Recycle,
+                    "SALVAGER RECLAIMABLE",
                     MaidColors.StatusCached,
                     "Confirm Calamity Salvager availability in-game before freeing the slot."),
                 _ => (
                     AdvisorFilterTab.OwnershipAndDuplicates,
-                    "✧ ADVISORY",
+                    FontAwesomeIcon.WandSparkles,
+                    "ADVISORY",
                     MaidColors.Lavender,
                     null),
             };
@@ -345,6 +428,8 @@ public sealed class AdvisorWindow
                 {
                     Id = $"adv_{adv.Category}_{adv.SlotKey}",
                     Title = FormatAdvisoryTitle(adv.Category),
+                    GroupLabel = FormatAdvisoryGroup(adv.Category),
+                    CategoryIcon = icon,
                     CategoryBadge = badge,
                     SubjectLabel = adv.Quantity > 1 ? $"{adv.ItemName} ×{adv.Quantity} ({adv.ContainerName})" : $"{adv.ItemName} ({adv.ContainerName})",
                     IconId = meta?.IconId,
@@ -369,6 +454,18 @@ public sealed class AdvisorWindow
 
         return list;
     }
+
+    private static string FormatAdvisoryGroup(AdvisoryCategory category) => category switch
+    {
+        AdvisoryCategory.Armoire => "Armoire storage",
+        AdvisoryCategory.GlamourDresser => "Glamour Dresser",
+        AdvisoryCategory.OwnershipReview => "Ownership & duplicates",
+        AdvisoryCategory.DomanEnclave => "Doman Enclave",
+        AdvisoryCategory.GrandCompanyExpertDelivery => "GC Expert Delivery",
+        AdvisoryCategory.Desynthesis => "Desynthesis",
+        AdvisoryCategory.CalamitySalvager => "Salvager reclaimables",
+        _ => "Manual advisories",
+    };
 
     private static string FormatAdvisoryTitle(AdvisoryCategory category) => category switch
     {

@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Plugin.UI.Theme;
 using RetainerMaid.Plugin.UI.Windows;
@@ -9,12 +10,12 @@ namespace RetainerMaid.Plugin.UI.Components;
 public sealed record ContainerHeaderResult(
     bool ToggleCollapseClicked,
     bool TogglePopOutClicked,
-    bool DroppedOnHeader);
+    bool IsDropHovered);
 
 /// <summary>
 /// Reusable Gothic Maid container compartment header displaying name, configured retainer role,
 /// availability, snapshot freshness, occupied/available slot counts, capacity bar, collapse/pop-out controls,
-/// and header-level drag-and-drop auto-slot assignment (Sections 6.2 &amp; 6.4).
+/// and pointer-based full-header drag-and-drop auto-slot assignment (Sections 6.2 &amp; 6.4).
 /// </summary>
 public static class MaidContainerHeader
 {
@@ -32,7 +33,6 @@ public static class MaidContainerHeader
         var s = theme.Style;
         var toggleCollapse = false;
         var togglePopOut = false;
-        var droppedOnHeader = false;
 
         var titleColor = !container.IsAvailable
             ? MaidColors.StatusUnavailable
@@ -40,11 +40,17 @@ public static class MaidContainerHeader
 
         using var idScope = ImRaii.PushId($"hdr_{container.ContainerId}");
 
+        var headerStartPos = ImGui.GetCursorScreenPos();
+        ImGui.BeginGroup();
+
         // Top row: Collapse toggle + Flourish + Name + Role + Badges + Right controls
         if (!isInsidePopOutWindow)
         {
-            var arrow = isCollapsed ? "▸" : "▾";
-            if (MaidButton.Small($"{arrow}##col", theme))
+            if (MaidButton.Icon(
+                    isCollapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronDown,
+                    theme,
+                    "##col",
+                    isCollapsed ? "Expand compartment" : "Collapse compartment"))
             {
                 toggleCollapse = true;
             }
@@ -53,7 +59,7 @@ public static class MaidContainerHeader
 
         if (theme.ShowDecorations)
         {
-            ImGui.TextColored(container.IsAvailable ? p.AccentPrimary : MaidColors.StatusUnavailable, "♡");
+            MaidIcon.Draw(FontAwesomeIcon.Heart, container.IsAvailable ? p.AccentPrimary : MaidColors.StatusUnavailable);
             ImGui.SameLine(0, 5f * s.Scale);
         }
 
@@ -63,8 +69,7 @@ public static class MaidContainerHeader
 
         ImGui.TextColored(titleColor, headerTitle);
 
-        // Allow clicking the title text to expand/collapse in docked view
-        if (!isInsidePopOutWindow && ImGui.IsItemClicked(ImGuiMouseButton.Left))
+        if (!isInsidePopOutWindow && !hasActiveDrag && ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
             toggleCollapse = true;
         }
@@ -92,13 +97,18 @@ public static class MaidContainerHeader
                 "READ-ONLY",
                 tooltip: "Read-only game compartment shown for inventory and ownership visibility.");
         }
+        else if (hasActiveDrag && container.IsEditable)
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            MaidBadge.Draw(FontAwesomeIcon.ArrowDown, "Drop here to assign", p.AccentPrimary, theme);
+        }
 
         // Right-aligned slot availability + Pop-out / Dock control
         var freeSlots = Math.Max(0, container.Capacity - container.DisplayedOccupiedSlots);
         var slotSummary = container.Capacity > 0
             ? $"{container.DisplayedOccupiedSlots}/{container.Capacity} ({freeSlots} free)"
             : $"{container.DisplayedOccupiedSlots} items";
-        var popLabel = isInsidePopOutWindow || isPoppedOut ? "↙ Dock" : "↗ Pop Out";
+        var popLabel = isInsidePopOutWindow || isPoppedOut ? "Dock" : "Pop Out";
 
         var rightWidth = ImGui.CalcTextSize(slotSummary).X + ImGui.CalcTextSize(popLabel).X + (36f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
@@ -118,51 +128,48 @@ public static class MaidContainerHeader
             togglePopOut = true;
         }
 
-        // Capacity bar row — also acts as generous header drop target for auto-slot assignment!
-        var barStartPos = ImGui.GetCursorScreenPos();
+        // Capacity bar row
         MaidProgressBar.DrawCapacityBar(
             container.DisplayedOccupiedSlots,
             container.Capacity,
             theme,
             originalSlots: container.OriginalOccupiedSlots);
 
-        if (container.IsEditable)
-        {
-            if (ImGui.BeginDragDropTarget())
-            {
-                try
-                {
-                    var barEndMax = ImGui.GetItemRectMax();
-                    ImGui.GetWindowDrawList().AddRect(
-                        barStartPos,
-                        barEndMax,
-                        MaidColors.ToU32(p.AccentPrimary),
-                        s.FrameRounding,
-                        ImDrawFlags.None,
-                        2f);
+        ImGui.EndGroup();
 
-                    var payload = ImGui.AcceptDragDropPayload(DragPayloadType, ImGuiDragDropFlags.None);
-                    if (!payload.IsNull && payload.Delivery)
-                    {
-                        droppedOnHeader = true;
-                    }
-                }
-                finally
-                {
-                    ImGui.EndDragDropTarget();
-                }
-            }
-            else if (hasActiveDrag)
+        // Pointer-based hit-test across the ENTIRE header block (works across scroll & pop-out windows!)
+        var headerEndMax = ImGui.GetItemRectMax();
+        var isDropHovered = false;
+
+        if (hasActiveDrag && container.IsEditable)
+        {
+            var drawList = ImGui.GetWindowDrawList();
+            isDropHovered = ImGui.IsMouseHoveringRect(headerStartPos - new Vector2(2f, 2f), headerEndMax + new Vector2(2f, 2f), clip: true);
+            if (isDropHovered)
             {
-                var barEndMax = ImGui.GetItemRectMax();
-                ImGui.GetWindowDrawList().AddRect(
-                    barStartPos,
-                    barEndMax,
-                    MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.45f)),
+                drawList.AddRectFilled(
+                    headerStartPos - new Vector2(2f, 2f),
+                    headerEndMax + new Vector2(2f, 2f),
+                    MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.16f)),
+                    s.FrameRounding);
+                drawList.AddRect(
+                    headerStartPos - new Vector2(2f, 2f),
+                    headerEndMax + new Vector2(2f, 2f),
+                    MaidColors.ToU32(p.AccentPrimary),
+                    s.FrameRounding,
+                    ImDrawFlags.None,
+                    2f);
+            }
+            else
+            {
+                drawList.AddRect(
+                    headerStartPos - new Vector2(2f, 2f),
+                    headerEndMax + new Vector2(2f, 2f),
+                    MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.35f)),
                     s.FrameRounding);
             }
         }
 
-        return new ContainerHeaderResult(toggleCollapse, togglePopOut, droppedOnHeader);
+        return new ContainerHeaderResult(toggleCollapse, togglePopOut, isDropHovered);
     }
 }
