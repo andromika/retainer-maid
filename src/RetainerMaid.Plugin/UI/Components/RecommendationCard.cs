@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
 
@@ -11,97 +12,178 @@ public sealed class RecommendationCardModel
 {
     public required string Id { get; init; }
     public required string Title { get; init; }
-
-    /// <summary>
-    /// Collapsible Advisor group heading (e.g. "Armoire storage"). Falls back to Title when unset.
-    /// </summary>
-    public string GroupLabel { get; init; } = string.Empty;
-
+    public string GroupLabel { get; init; } = "Recommendations";
+    public required string ActionLabel { get; init; }
+    public required string Description { get; init; }
     public required string CategoryBadge { get; init; }
     public FontAwesomeIcon CategoryIcon { get; init; } = FontAwesomeIcon.None;
-    public required string SubjectLabel { get; init; }
+    public Vector4 AccentColor { get; init; } = MaidColors.Lavender;
     public ushort? IconId { get; init; }
     public bool IsHq { get; init; }
-    public required string Explanation { get; init; }
-    public float Confidence { get; init; } = 1.0f;
-    public required string Evidence { get; init; }
-    public required string RequiredUserAction { get; init; }
+    public string SubjectText { get; init; } = string.Empty;
+    public string SourceText { get; init; } = string.Empty;
+    public string? DestinationText { get; init; }
+    public string QuantityText { get; init; } = string.Empty;
+    public string SlotsImpactText { get; init; } = string.Empty;
+    public string? SlotDetailText { get; init; }
     public string? Warning { get; init; }
-    public required string SuggestedDestinationOrDisposition { get; init; }
-    public Vector4 AccentColor { get; init; } = MaidColors.Lavender;
     public string? ActionButtonLabel { get; init; }
+    public string? NavigationSlotKey { get; init; }
+    public IReadOnlyList<AdvisoryAffectedStack> AffectedStacks { get; init; } = [];
 }
 
 /// <summary>
-/// Fantasy-ledger style recommendation card for the Advisor ("The Maid's Recommendation Book").
+/// Player-facing recommendation card. The item, current location and proposed destination
+/// are presented together on one horizontal row; technical evidence is never rendered here.
 /// </summary>
 public static class RecommendationCard
 {
-    /// <summary>
-    /// Draws a single recommendation card. Returns true if the optional quick-action button was clicked.
-    /// </summary>
     public static bool Draw(
         RecommendationCardModel model,
         MaidTheme theme,
-        MaidAssetProvider assets)
+        MaidAssetProvider assets,
+        bool affectedExpanded,
+        out bool toggleAffected)
     {
         var p = theme.Palette;
         var s = theme.Style;
         var clicked = false;
-
-        var hasWarning = !string.IsNullOrWhiteSpace(model.Warning);
-        var hasButton = !string.IsNullOrWhiteSpace(model.ActionButtonLabel);
+        toggleAffected = false;
 
         using var card = MaidPanel.BeginCard($"##rec_{model.Id}", theme, Vector2.Zero, border: true);
 
-        // Top row: Category badge + Title + Confidence pill
         MaidBadge.Draw(model.CategoryIcon, model.CategoryBadge, model.AccentColor, theme);
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextPrimary, model.Title);
+        ImGui.Spacing();
 
-        var confText = $"Confidence {model.Confidence:P0}";
-        var confW = ImGui.CalcTextSize(confText).X + (16f * s.Scale);
-        var avail = ImGui.GetContentRegionAvail().X;
-        if (avail > confW + 12f)
+        ImGui.TextColored(model.AccentColor, model.ActionLabel.ToUpperInvariant());
+        using (ImRaii.TextWrapPos(0f))
         {
-            ImGui.SameLine(ImGui.GetCursorPosX() + avail - confW);
-            var confCol = model.Confidence >= 0.80f
-                ? MaidColors.StatusFresh
-                : model.Confidence >= 0.55f
-                    ? MaidColors.StatusCached
-                    : MaidColors.StatusReview;
-            MaidBadge.Draw(confText, confCol, theme);
+            ImGui.TextColored(p.TextPrimary, model.Description);
         }
 
-        // Subject row with optional real FFXIV item icon
+        // [Item] [Location] -> [Destination], kept on one horizontal row.
+        var hasMoved = false;
         if (model.IconId is > 0 && assets.TryGetItemIcon(model.IconId.Value, model.IsHq, out var tex) && tex is not null)
         {
             ImGui.Image(tex.Handle, new Vector2(s.InlineIconSize, s.InlineIconSize));
-            ImGui.SameLine(0, 6f * s.Scale);
+            hasMoved = true;
         }
 
-        ImGui.TextColored(p.AccentPrimary, model.SubjectLabel);
-        ImGui.SameLine(0, 10f * s.Scale);
-        MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, model.SuggestedDestinationOrDisposition);
-
-        // Explanation & Evidence
-        using (ImRaii.TextWrapPos(0f))
+        if (!string.IsNullOrWhiteSpace(model.SubjectText))
         {
-            ImGui.TextColored(p.TextPrimary, model.Explanation);
-            ImGui.TextColored(p.TextMuted, $"Evidence: {model.Evidence}   |   Action: {model.RequiredUserAction}");
-
-            if (hasWarning)
+            if (hasMoved)
             {
-                MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.StatusReview, model.Warning!);
+                ImGui.SameLine(0, 6f * s.Scale);
+            }
+
+            ImGui.TextColored(p.AccentPrimary, model.SubjectText);
+            hasMoved = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.SourceText))
+        {
+            if (hasMoved)
+            {
+                ImGui.SameLine(0, 8f * s.Scale);
+            }
+
+            ImGui.TextColored(p.TextSecondary, model.SourceText);
+            hasMoved = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.DestinationText))
+        {
+            if (hasMoved)
+            {
+                ImGui.SameLine(0, 8f * s.Scale);
+            }
+
+            MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, model.DestinationText);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.QuantityText))
+        {
+            ImGui.TextColored(p.TextSecondary, model.QuantityText);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.SlotsImpactText))
+        {
+            ImGui.TextColored(model.AccentColor, model.SlotsImpactText.ToUpperInvariant());
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.SlotDetailText))
+        {
+            using (ImRaii.TextWrapPos(0f))
+            {
+                ImGui.TextColored(p.TextMuted, model.SlotDetailText!);
             }
         }
 
-        if (hasButton)
+        if (!string.IsNullOrWhiteSpace(model.Warning))
         {
-            if (MaidButton.Small(FontAwesomeIcon.ArrowRight, model.ActionButtonLabel!, theme, active: true, id: $"act_{model.Id}"))
+            MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.StatusReview, model.Warning);
+        }
+
+        if (model.AffectedStacks.Count > 0)
+        {
+            ImGui.Spacing();
+            var label = affectedExpanded
+                ? $"Hide affected items##aff_{model.Id}"
+                : $"Show affected items ({model.AffectedStacks.Count})##aff_{model.Id}";
+            if (MaidButton.Small(label, theme, active: affectedExpanded))
             {
-                clicked = true;
+                toggleAffected = true;
             }
+
+            if (affectedExpanded)
+            {
+                using var child = ImRaii.Child($"##affchild_{model.Id}", new Vector2(0, MathF.Min(220f, 28f * model.AffectedStacks.Count + 8f) * s.Scale), true);
+                if (child)
+                {
+                    const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp;
+                    using var table = ImRaii.Table($"##afftbl_{model.Id}", 5, flags);
+                    if (table)
+                    {
+                        ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Count", ImGuiTableColumnFlags.WidthFixed, 70f * s.Scale);
+                        ImGui.TableSetupColumn("Current", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("Proposed", ImGuiTableColumnFlags.WidthStretch);
+                        ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 100f * s.Scale);
+
+                        foreach (var stack in model.AffectedStacks)
+                        {
+                            ImGui.TableNextRow();
+                            ImGui.TableNextColumn();
+                            if (stack.IconId is > 0 && assets.TryGetItemIcon(stack.IconId.Value, stack.IsHq, out var stackTex) && stackTex is not null)
+                            {
+                                ImGui.Image(stackTex.Handle, new Vector2(s.InlineIconSize, s.InlineIconSize));
+                                ImGui.SameLine(0, 4f * s.Scale);
+                            }
+                            ImGui.TextColored(p.TextPrimary, stack.IsHq ? $"{stack.ItemName} HQ" : stack.ItemName);
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextColored(p.TextSecondary, $"×{stack.Quantity}");
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextColored(p.TextSecondary, stack.SourceContainerName);
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextColored(p.TextSecondary, stack.DestinationContainerName ?? "—");
+
+                            ImGui.TableNextColumn();
+                            ImGui.TextColored(p.TextMuted, stack.ProtectionState);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(model.ActionButtonLabel)
+            && MaidButton.Small($"{model.ActionButtonLabel}##act_{model.Id}", theme, active: true))
+        {
+            clicked = true;
         }
 
         return clicked;

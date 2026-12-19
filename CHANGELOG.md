@@ -4,6 +4,18 @@ All notable changes to Retainer Maid are documented in this file.
 
 Status classifications follow: `Implemented`, `Tested`, `Partially implemented`, `Not implemented`, `Unsupported`, `Awaiting technical verification`.
 
+## [0.10.0-dev] - 2026-12-19
+
+### Changed — Advisor Intelligence, Storage Groups & Safety Policy
+- **Player-facing Advisor cards** *(Implemented & Tested in Core; UI not verified in-game)*: `AdvisoryRecommendation` exposes one-word actions, plain-language descriptions, affected item/stack counts, calculated slot impact and affected stack lists. `AdvisorWindow` restores the `[Item] [Location] → [Destination]` horizontal row, baseline filter/group labels, collapsible affected items and group-level `Open Organizer Cabinet`. Single-item cards use `Locate` to select the exact `SlotKey`; technical diagnostics are written to the plugin log and never shown in normal UI.
+- **Aggregation** *(Implemented & Tested)*: Added `AdvisoryAggregationService` and `AdvisoryGroup`. Grouping uses category + action + storage group + destination so unrelated items are not merged. Relocation reports source slots freed and destination slots consumed; consolidation reports the real slot count after compatible stacks merge.
+- **Semantic storage groups** *(Implemented & Tested)*: Added `StorageGroup`, `StorageGroupSettings`, and `StorageGroupResolver` with the exact 15 display names (`Battle Totems` … `Miscellaneous`). Resolution order is ItemId override → built-in catalog → Lumina UI category → Lumina search category → `Miscellaneous`. Used by classification, planning, role matching and Advisor aggregation.
+- **Retainer-aware organization** *(Implemented & Tested; UI toggle added, not verified in-game)*: `RetainerRoleConfig` adds `PreferredStorageGroups` / `SecondaryStorageGroups` (SQLite schema v9 + JSON bundle). `LayoutOptimizationService` scores group role matches and `IsInertiaSatisfied()` is category-aware, so same-tier items in an unrelated role compartment relocate. `OrganizationMode` defaults to `UserDefined`; optional `MaidManaged` fills only empty roles via `MaidManagedOrganizationService` without overwriting explicit assignments. Advisor destinations come from the optimizer plan.
+- **Destructive-action safety** *(Implemented & Tested)*: Added shared `DestructiveActionSafetyService`, `ReacquisitionSettings`/`ReacquisitionAssessor`, `ProtectedItemSettings`, and `ProtectionCatalog`. Preflight checks protection, Armoire/Glamour Dresser ownership (verified/unknown/stale), and reacquisition difficulty; unresolved states block disposal and produce a `Review` card. `NpcSaleCandidateService` reuses the same preflight. Special accessories (Cassie, Bozjan, pre-order earrings, Neophyte Ring) and Field Operation gear are preserved by curated name family plus configurable ItemIds. **Grand Company Expert Delivery and Desynthesis are deferred** and generate no recommendations.
+- **Player inventory policy** *(Implemented & Tested)*: Added `PlayerInventoryPolicy`. Quick-access consumables, tokens/tickets and configured essentials stay in the bag; materia, unused gear, crafting materials, housing, relic and Field Operation items move to storage. Usage-frequency promotion is category-gated. Player inventory is removed from planner candidate tiers for unsuitable items.
+- **Tests & docs**: Added 14 `AdvisorIntelligenceTests`; updated `ARCHITECTURE.md`, `TESTING.md` and `CHANGELOG.md`.
+- **Deferred**: curated GC Expert Delivery and Desynthesis catalogs; in-game verification of the new UI.
+
 ## [0.9.0-dev] - 2026-12-18
 
 ### Added (M9 — Advanced Intelligence: Advisories, Usage Tracking & Templates)

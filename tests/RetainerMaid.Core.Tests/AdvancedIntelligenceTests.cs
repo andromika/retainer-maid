@@ -38,7 +38,7 @@ public sealed class AdvancedIntelligenceTests : IDisposable
     }
 
     [Fact]
-    public void AdvisoryService_GeneratesAllCategories_AndExcludesProtectedEquippedFromDisposalAdvisories()
+    public void AdvisoryService_GeneratesPlayerFacingCategories_AndKeepsDeferredActionsOut()
     {
         var now = DateTimeOffset.UtcNow;
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
@@ -86,17 +86,21 @@ public sealed class AdvancedIntelligenceTests : IDisposable
             dispositions,
             ownership: null);
 
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.Armoire && a.ItemId == 1);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.CalamitySalvager && a.ItemId == 1);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.GlamourDresser && a.ItemId == 2);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.GrandCompanyExpertDelivery && a.ItemId == 2);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.Desynthesis && a.ItemId == 2);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.DomanEnclave && a.ItemId == 3 && a.EstimatedBenefit.Contains("10,000g"));
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.Armoire && a.ItemId == 1 && a.SuggestedAction == "Store");
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.CalamitySalvager && a.ItemId == 1 && a.SuggestedAction == "Review");
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.GlamourDresser && a.ItemId == 2 && a.SuggestedAction == "Store");
+
+        // GC Expert Delivery and Desynthesis stay deferred: no recommendations are generated.
+        Assert.DoesNotContain(advisories, a => a.Category is AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis);
+
+        // Unknown ownership/reacquisition blocks Doman donation and turns it into manual review instead.
+        Assert.DoesNotContain(advisories, a => a.Category == AdvisoryCategory.DomanEnclave);
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.OwnershipReview && a.ItemId == 3);
         Assert.Contains(advisories, a => a.Category == AdvisoryCategory.OwnershipReview && a.ItemId == 5);
 
-        // Equipped / OffLimits raid weapon (#4) must NOT appear in GC Expert Delivery, Doman Enclave, Desynth, or Salvager
+        // Equipped / OffLimits raid weapon (#4) must NOT appear in any disposal or review advisory
         Assert.DoesNotContain(advisories, a => a.ItemId == 4 && a.Category is
-            AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.DomanEnclave or AdvisoryCategory.Desynthesis or AdvisoryCategory.CalamitySalvager);
+            AdvisoryCategory.DomanEnclave or AdvisoryCategory.OwnershipReview or AdvisoryCategory.NpcSale or AdvisoryCategory.CalamitySalvager);
     }
 
     [Fact]

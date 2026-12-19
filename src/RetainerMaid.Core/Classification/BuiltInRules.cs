@@ -4,6 +4,7 @@ using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Classification;
 
@@ -55,6 +56,24 @@ public sealed class ProtectedRuleEvaluator : IRuleEvaluator
             tags.Add(ClassificationTags.Protected);
             tags.Add(ClassificationTags.ModifiedEquipment);
             reasons.Add("modified equipment (materia, dyes, glamour, or spiritbond)");
+        }
+
+        var protection = ProtectionCatalog.Evaluate(stack.ItemId, meta, context.Settings.ProtectedItems);
+        if (protection == ProtectionKind.SpecialAccessory)
+        {
+            tags.Add(ClassificationTags.Protected);
+            reasons.Add("special accessory protected by the catalog");
+        }
+        else if (protection == ProtectionKind.UserProtected)
+        {
+            tags.Add(ClassificationTags.Protected);
+            reasons.Add("protected by user catalog");
+        }
+        else if (protection == ProtectionKind.FieldOperationEquipment)
+        {
+            // Field Operation gear must not be sold/turned in/desynthed, but it may still be relocated.
+            tags.Add(ClassificationTags.FieldOperationEquipment);
+            reasons.Add("Field Operation equipment");
         }
 
         if (tags.Count == 0)
@@ -133,9 +152,43 @@ public sealed class ImmediatelyUsefulRuleEvaluator : IRuleEvaluator
             };
         }
 
+        if (meta is not null && context.UsageProfile is not { Confidence: >= 0.50f })
+        {
+            var itemGroup = StorageGroupResolver.Resolve(
+                itemId,
+                meta.Name,
+                meta.UiCategoryName,
+                meta.IsEquippable,
+                context.StorageGroups,
+                meta.SearchCategoryName);
+            if (PlayerInventoryPolicy.IsCategoryQuickAccessSuitable(meta, itemGroup))
+            {
+                return new RuleEvaluation
+                {
+                    RuleId = Id,
+                    Priority = DefaultPriority,
+                    Tags = [ClassificationTags.ImmediatelyUseful],
+                    Confidence = 0.80f,
+                    Explanation = $"{meta.Name} is a quick-access item for the player bag.",
+                };
+            }
+        }
+
         if (context.UsageProfile is { Confidence: >= 0.50f } usage
             && (usage.Tier == ItemUsageTier.Frequent || usage.UsageScore >= 0.70))
         {
+            var group = StorageGroupResolver.Resolve(
+                itemId,
+                meta?.Name,
+                meta?.UiCategoryName,
+                meta?.IsEquippable == true,
+                context.StorageGroups,
+                meta?.SearchCategoryName);
+            if (!PlayerInventoryPolicy.IsCategoryQuickAccessSuitable(meta, group))
+            {
+                return null;
+            }
+
             return new RuleEvaluation
             {
                 RuleId = Id,
@@ -429,6 +482,12 @@ public sealed class NpcTrashCandidateRuleEvaluator : IRuleEvaluator
         var settings = context.Settings;
 
         if (meta is null || meta.VendorSellPrice == 0)
+        {
+            return null;
+        }
+
+        var npcProtection = ProtectionCatalog.Evaluate(stack.ItemId, meta, settings.ProtectedItems);
+        if (npcProtection != ProtectionKind.None)
         {
             return null;
         }

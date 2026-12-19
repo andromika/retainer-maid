@@ -77,6 +77,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly UsageTrackingSettings _usageSettings = new();
     private readonly UsageTrackingService _usageTrackingService;
     private readonly RetainerTemplateService _templateService = new();
+    private readonly MaidManagedOrganizationService _managedOrganizationService = new();
     private readonly RuleSettings _ruleSettings = new();
     private readonly PlanningSettings _planningSettings = new();
     private readonly HttpClient _httpClient;
@@ -797,6 +798,20 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var overrides = _repository.LoadOverrides(_latestState.CharacterContentId);
+
+        // Keep player-inventory quick-access essentials in sync with the rule settings.
+        _planningSettings.EssentialItemIds.Clear();
+        foreach (var id in _ruleSettings.EssentialItemIds)
+        {
+            _planningSettings.EssentialItemIds.Add(id);
+        }
+        foreach (var id in _ruleSettings.ImmediatelyUsefulItemIds)
+        {
+            _planningSettings.EssentialItemIds.Add(id);
+        }
+
+        _managedOrganizationService.ApplyManagedDefaults(_latestState, _planningSettings);
+
         var dispositions = _dispositionService.EvaluateInventory(
             _latestState,
             _metadataService,
@@ -804,7 +819,8 @@ public sealed class Plugin : IDalamudPlugin
             _latestOwnership,
             overrides,
             _ruleSettings,
-            _latestUsageProfiles);
+            _latestUsageProfiles,
+            _planningSettings.StorageGroups);
 
         var plan = _desiredLayout.SynchronizeState(
             _latestState,
@@ -824,7 +840,28 @@ public sealed class Plugin : IDalamudPlugin
             _metadataService,
             _latestPrices,
             dispositions,
-            _latestOwnership);
+            _latestOwnership,
+            new AdvisoryContext
+            {
+                Plan = _latestPlan,
+                PlanningSettings = _planningSettings,
+                StorageGroups = _planningSettings.StorageGroups,
+                Reacquisition = _ruleSettings.Reacquisition,
+                Rules = _ruleSettings,
+            });
+
+        // Technical evidence stays out of the Advisor UI and is available in the plugin log.
+        foreach (var advisory in _latestAdvisories)
+        {
+            if (!string.IsNullOrWhiteSpace(advisory.DiagnosticExplanation))
+            {
+                _pluginLog.Debug(
+                    "Advisor diagnostic [{Category}] {SlotKey}: {Diagnostic}",
+                    advisory.Category,
+                    advisory.SlotKey,
+                    advisory.DiagnosticExplanation);
+            }
+        }
 
         PublishPlanToAllViews();
     }
@@ -1080,7 +1117,8 @@ public sealed class Plugin : IDalamudPlugin
             _latestDispositions,
             _latestOwnership,
             _latestOverrides,
-            _npcSaleSettings);
+            _npcSaleSettings,
+            _ruleSettings);
         RefreshNpcSaleWindowView();
     }
 
@@ -1420,6 +1458,20 @@ public sealed class Plugin : IDalamudPlugin
             _planningSettings.PlayerInventoryFreeSlotReserve = Math.Clamp(loaded.PlayerInventoryFreeSlotReserve, 0, 140);
             _planningSettings.DefaultMaxUtilization = Math.Clamp(loaded.DefaultMaxUtilization, 0.10, 1.0);
             _planningSettings.AllowPaidRetainerFallbackToFree = loaded.AllowPaidRetainerFallbackToFree;
+            _planningSettings.OrganizationMode = loaded.OrganizationMode;
+            if (loaded.StorageGroups is not null)
+            {
+                _planningSettings.StorageGroups.ItemOverrides.Clear();
+                foreach (var kvp in loaded.StorageGroups.ItemOverrides)
+                {
+                    _planningSettings.StorageGroups.ItemOverrides[kvp.Key] = kvp.Value;
+                }
+                _planningSettings.StorageGroups.UiCategoryMappings.Clear();
+                foreach (var kvp in loaded.StorageGroups.UiCategoryMappings)
+                {
+                    _planningSettings.StorageGroups.UiCategoryMappings[kvp.Key] = kvp.Value;
+                }
+            }
 
             _marketSettings.AllowDataCenterFallback = loaded.AllowDataCenterFallback;
             _marketSettings.MaxBatchSize = Math.Clamp(loaded.MarketMaxBatchSize, 20, 100);
@@ -1455,6 +1507,8 @@ public sealed class Plugin : IDalamudPlugin
                 PlayerInventoryFreeSlotReserve = _planningSettings.PlayerInventoryFreeSlotReserve,
                 DefaultMaxUtilization = _planningSettings.DefaultMaxUtilization,
                 AllowPaidRetainerFallbackToFree = _planningSettings.AllowPaidRetainerFallbackToFree,
+                OrganizationMode = _planningSettings.OrganizationMode,
+                StorageGroups = _planningSettings.StorageGroups,
                 AllowDataCenterFallback = _marketSettings.AllowDataCenterFallback,
                 MarketMaxBatchSize = _marketSettings.MaxBatchSize,
                 MarketMaxRequestsPerSecond = _marketSettings.MaxRequestsPerSecond,
@@ -1501,6 +1555,27 @@ public sealed class Plugin : IDalamudPlugin
 
         target.CustomRules.Clear();
         target.CustomRules.AddRange(source.CustomRules);
+
+        CopyIdSet(source.ImmediatelyUsefulItemIds, target.ImmediatelyUsefulItemIds);
+        CopyIdSet(source.EssentialItemIds, target.EssentialItemIds);
+        CopyIdSet(source.ActiveGoalItemIds, target.ActiveGoalItemIds);
+        CopyIdSet(source.CommodityItemIds, target.CommodityItemIds);
+        CopyIdSet(source.ProtectedItems.UserProtectedItemIds, target.ProtectedItems.UserProtectedItemIds);
+        CopyIdSet(source.ProtectedItems.AdditionalSpecialAccessoryItemIds, target.ProtectedItems.AdditionalSpecialAccessoryItemIds);
+        CopyIdSet(source.ProtectedItems.AdditionalFieldOperationItemIds, target.ProtectedItems.AdditionalFieldOperationItemIds);
+        target.ProtectedItems.ProtectSpecialAccessories = source.ProtectedItems.ProtectSpecialAccessories;
+        target.ProtectedItems.ProtectFieldOperationGear = source.ProtectedItems.ProtectFieldOperationGear;
+        CopyIdSet(source.Reacquisition.VerifiedEasyItemIds, target.Reacquisition.VerifiedEasyItemIds);
+        CopyIdSet(source.Reacquisition.NotEasyItemIds, target.Reacquisition.NotEasyItemIds);
+    }
+
+    private static void CopyIdSet(HashSet<uint> source, HashSet<uint> target)
+    {
+        target.Clear();
+        foreach (var id in source)
+        {
+            target.Add(id);
+        }
     }
 
     private sealed class PersistedGlobalPreferences
@@ -1509,6 +1584,8 @@ public sealed class Plugin : IDalamudPlugin
         public int PlayerInventoryFreeSlotReserve { get; init; } = 35;
         public double DefaultMaxUtilization { get; init; } = 0.95;
         public bool AllowPaidRetainerFallbackToFree { get; init; } = true;
+        public OrganizationMode OrganizationMode { get; init; } = OrganizationMode.UserDefined;
+        public StorageGroupSettings? StorageGroups { get; init; }
         public bool AllowDataCenterFallback { get; init; } = true;
         public int MarketMaxBatchSize { get; init; } = 100;
         public int MarketMaxRequestsPerSecond { get; init; } = 5;

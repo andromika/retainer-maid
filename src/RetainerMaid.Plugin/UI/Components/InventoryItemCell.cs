@@ -49,6 +49,12 @@ public static class InventoryItemCell
         var active = ImGui.IsItemActive();
         var leftClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
 
+        if (string.Equals(organizerState.PendingFocusSlotKey, cell.OriginSlotKey, StringComparison.Ordinal))
+        {
+            ImGui.SetScrollHereY(0.5f);
+            organizerState.ClearPendingFocusSlotKey();
+        }
+
         if (leftClicked)
         {
             var io = ImGui.GetIO();

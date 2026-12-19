@@ -5,6 +5,7 @@ using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Disposition;
 
@@ -19,7 +20,8 @@ public interface IDispositionService
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         RuleSettings settings,
-        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null);
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        StorageGroupSettings? storageGroups = null);
 }
 
 public sealed class DispositionService : IDispositionService
@@ -38,7 +40,8 @@ public sealed class DispositionService : IDispositionService
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
         RuleSettings settings,
-        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null)
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        StorageGroupSettings? storageGroups = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -86,6 +89,7 @@ public sealed class DispositionService : IDispositionService
                 Settings = settings,
                 SameIdentityStackCount = stackCountByIdentity.GetValueOrDefault(idKey, 1),
                 UsageProfile = usageProfile,
+                StorageGroups = storageGroups ?? new StorageGroupSettings(),
             };
 
             var classification = _classificationService.Classify(context);
@@ -164,17 +168,37 @@ public sealed class DispositionService : IDispositionService
             };
         }
 
-        // 3. P1 Immediately Useful -> Keep Accessible
+        var storageGroup = StorageGroupResolver.Resolve(
+            context.ItemStack.ItemId,
+            context.Metadata?.Name,
+            context.Metadata?.UiCategoryName,
+            context.Metadata?.IsEquippable == true,
+            context.StorageGroups,
+            context.Metadata?.SearchCategoryName);
+
+        // 3. P1 Immediately Useful -> Keep Accessible only when it is a genuine quick-access item
         if (classification.HasTag(ClassificationTags.ImmediatelyUseful))
         {
+            if (PlayerInventoryPolicy.IsQuickAccessSuitable(context.Metadata, storageGroup, context.Settings, context.StorageGroups))
+            {
+                return BuildDecision(
+                    classification,
+                    ItemDisposition.KeepAccessible,
+                    FindExplanation(classification, "p1.immediately_useful", "Immediately useful consumable/item."),
+                    topConfidence,
+                    rules,
+                    [],
+                    "Player Inventory / Saddlebag");
+            }
+
             return BuildDecision(
                 classification,
-                ItemDisposition.KeepAccessible,
-                FindExplanation(classification, "p1.immediately_useful", "Immediately useful consumable/item."),
+                ItemDisposition.MoveToFreeRetainer,
+                "This item is not a quick-access item, so it belongs in storage.",
                 topConfidence,
                 rules,
                 [],
-                "Player Inventory / Saddlebag");
+                "Free Retainer");
         }
 
         // 4. P2 Active Goals -> Keep Accessible
@@ -317,6 +341,22 @@ public sealed class DispositionService : IDispositionService
                 rules,
                 [],
                 "Paid Retainer (or Free Fallback)");
+        }
+
+        // 11.5 Player inventory policy: keep the bag clean for quick-access essentials.
+        if (context.Container.Type == ContainerType.PlayerInventory
+            && context.Metadata is not null
+            && context.UserOverride?.PinnedContainerId is null
+            && !PlayerInventoryPolicy.IsQuickAccessSuitable(context.Metadata, storageGroup, context.Settings, context.StorageGroups))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.MoveToFreeRetainer,
+                "This item does not belong in the quick-access bag, so it should move to storage.",
+                topConfidence,
+                rules,
+                [],
+                "Free Retainer / Saddlebag");
         }
 
         // 12. P10 Unknown / Fallback

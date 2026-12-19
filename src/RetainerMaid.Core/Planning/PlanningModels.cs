@@ -13,6 +13,12 @@ public enum StorageTier
     Tier2_PaidRetainer = 4,
 }
 
+public enum OrganizationMode
+{
+    UserDefined = 0,
+    MaidManaged = 1,
+}
+
 public sealed class RetainerRoleConfig
 {
     public required string ContainerId { get; init; }
@@ -26,6 +32,8 @@ public sealed class RetainerRoleConfig
     public HashSet<ItemDisposition> PreferredDispositions { get; init; } = [];
     public HashSet<string> PreferredUiCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> SecondaryCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<StorageGroup> PreferredStorageGroups { get; init; } = [];
+    public HashSet<StorageGroup> SecondaryStorageGroups { get; init; } = [];
 }
 
 public sealed class PlanningSettings
@@ -33,6 +41,9 @@ public sealed class PlanningSettings
     public int PlayerInventoryFreeSlotReserve { get; set; } = 35;
     public double DefaultMaxUtilization { get; set; } = 0.95;
     public bool AllowPaidRetainerFallbackToFree { get; set; } = true;
+    public OrganizationMode OrganizationMode { get; set; } = OrganizationMode.UserDefined;
+    public StorageGroupSettings StorageGroups { get; init; } = new();
+    public HashSet<uint> EssentialItemIds { get; init; } = [];
     public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
 
     public double WeightMove { get; set; } = 1.0;

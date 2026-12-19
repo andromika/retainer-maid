@@ -227,6 +227,36 @@ public sealed class OrganizerState
     public OrganizerFilterState Filters { get; } = new();
     public HashSet<string> SelectedSlotKeys { get; } = new(StringComparer.Ordinal);
     public string? LastClickedSlotKey { get; set; }
+
+    /// <summary>Exact slot key the Organizer should scroll into view on its next draw.</summary>
+    public string? PendingFocusSlotKey { get; private set; }
+
+    /// <summary>
+    /// Locates one physical stack by its exact SlotKey. Item names are deliberately not used
+    /// here because the same name can occur in several containers and slot indices.
+    /// </summary>
+    public void FocusSlotKey(SlotKeyReference reference)
+    {
+        var slotKey = reference.ToSlotKey();
+
+        Filters.Clear();
+        ViewMode = OrganizerViewMode.Original;
+        CollapsedContainerIds.Remove(reference.ContainerId);
+        if (!string.IsNullOrWhiteSpace(reference.SubContainerKey))
+        {
+            SelectedArmourySubKey = reference.SubContainerKey;
+        }
+
+        SelectedSlotKeys.Clear();
+        SelectedSlotKeys.Add(slotKey);
+        LastClickedSlotKey = slotKey;
+        PendingFocusSlotKey = slotKey;
+        MarkDirty();
+        SetFeedback($"Located exact slot {slotKey}.", isError: false);
+    }
+
+    public void ClearPendingFocusSlotKey() => PendingFocusSlotKey = null;
+
     /// <summary>
     /// Slot keys being dragged. Kept as a mutable list so every drag frame can refresh previews
     /// without losing multi-selection context between the source cell and drop targets.

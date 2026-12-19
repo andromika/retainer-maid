@@ -4,6 +4,8 @@ using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Intelligence;
+using RetainerMaid.Core.Configuration;
 
 namespace RetainerMaid.Core.Execution;
 
@@ -16,7 +18,8 @@ public sealed class NpcSaleCandidateService
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> overrides,
-        NpcSaleSettings settings)
+        NpcSaleSettings settings,
+        RuleSettings? ruleSettings = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -48,7 +51,7 @@ public sealed class NpcSaleCandidateService
                 OwnershipAssessment? own = null;
                 ownership?.AssessmentsBySlotKey.TryGetValue(slotKey, out own);
 
-                candidates.Add(EvaluateItem(container, item, meta, priceEval, decision, own, userOverride, settings));
+                candidates.Add(EvaluateItem(container, item, meta, priceEval, decision, own, userOverride, settings, ruleSettings));
             }
         }
 
@@ -70,7 +73,8 @@ public sealed class NpcSaleCandidateService
         DispositionDecision? decision,
         OwnershipAssessment? ownership,
         UserItemOverride? userOverride,
-        NpcSaleSettings settings)
+        NpcSaleSettings settings,
+        RuleSettings? ruleSettings = null)
     {
         ArgumentNullException.ThrowIfNull(container);
         ArgumentNullException.ThrowIfNull(item);
@@ -138,6 +142,22 @@ public sealed class NpcSaleCandidateService
             blockReason = meta is null
                 ? "Item metadata unavailable."
                 : (meta.IsIndisposable ? "Item is indisposable." : "Item has 0 gil NPC vendor value.");
+        }
+        else if (ruleSettings is not null)
+        {
+            var safety = new DestructiveActionSafetyService().Evaluate(
+                DestructiveActionKind.NpcSale,
+                item,
+                container,
+                meta,
+                ownership,
+                decision,
+                userOverride,
+                ruleSettings);
+            if (!safety.IsAllowed)
+            {
+                blockReason = safety.PlayerExplanation;
+            }
         }
         else if (decision?.Action == ItemDisposition.ReviewOwnership
                  || decision?.Classification.HasTag(ClassificationTags.Unknown) == true

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using RetainerMaid.Core.Ownership;
 
 namespace RetainerMaid.Core.Configuration;
 
@@ -43,6 +44,7 @@ public sealed class RuleSettings
     public uint MinCommodityVendorValue { get; set; } = 500;
 
     public HashSet<uint> ImmediatelyUsefulItemIds { get; init; } = [];
+    public HashSet<uint> EssentialItemIds { get; init; } = [];
     public HashSet<uint> ActiveGoalItemIds { get; init; } = [];
     public HashSet<uint> CommodityItemIds { get; init; } = [];
     public HashSet<string> ImmediatelyUsefulUiCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase)
@@ -52,6 +54,12 @@ public sealed class RuleSettings
     };
 
     public List<CustomRuleDefinition> CustomRules { get; init; } = [];
+
+    /// <summary>Special accessory and Field Operation protection catalog additions.</summary>
+    public ProtectedItemSettings ProtectedItems { get; init; } = new();
+
+    /// <summary>ItemIds verified as easy (or not easy) to reacquire for destructive preflight.</summary>
+    public ReacquisitionSettings Reacquisition { get; init; } = new();
 }
 
 public static class RuleConfigurationSerializer

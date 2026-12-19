@@ -98,6 +98,50 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV8(conn);
             }
+
+            if (existingVersion < 9)
+            {
+                ApplyMigrationV9(conn);
+            }
+        }
+    }
+
+    private static void ApplyMigrationV9(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        TryAddColumn(conn, tx, "retainer_role_configs", "preferred_groups_json", "TEXT NOT NULL DEFAULT '[]'");
+        TryAddColumn(conn, tx, "retainer_role_configs", "secondary_groups_json", "TEXT NOT NULL DEFAULT '[]'");
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 9);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    private static void TryAddColumn(SqliteConnection conn, SqliteTransaction tx, string table, string column, string definition)
+    {
+        using var check = conn.CreateCommand();
+        check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({table});";
+        using var reader = check.ExecuteReader();
+        var exists = false;
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+            {
+                exists = true;
+                break;
+            }
+        }
+        reader.Close();
+        if (!exists)
+        {
+            ExecuteNonQuery(conn, $"ALTER TABLE {table} ADD COLUMN {column} {definition};", tx);
         }
     }
 
@@ -1730,12 +1774,12 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                         character_content_id, container_id, role_name, tier, priority,
                         excluded, max_utilization, max_category_share, min_secondary_share,
                         preferred_dispositions_json, preferred_categories_json, secondary_categories_json,
-                        updated_at_utc
+                        preferred_groups_json, secondary_groups_json, updated_at_utc
                     )
                     VALUES (
                         $charId, $containerId, $roleName, $tier, $priority,
                         $excluded, $maxUtil, $maxCatShare, $minSecShare,
-                        $dispJson, $prefCatJson, $secCatJson, $updated
+                        $dispJson, $prefCatJson, $secCatJson, $prefGroupJson, $secGroupJson, $updated
                     );
                     """;
                 cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
@@ -1750,6 +1794,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 cmd.Parameters.AddWithValue("$dispJson", JsonSerializer.Serialize(role.PreferredDispositions.Select(d => (int)d).ToArray()));
                 cmd.Parameters.AddWithValue("$prefCatJson", JsonSerializer.Serialize(role.PreferredUiCategories.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
                 cmd.Parameters.AddWithValue("$secCatJson", JsonSerializer.Serialize(role.SecondaryCategories.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+                cmd.Parameters.AddWithValue("$prefGroupJson", JsonSerializer.Serialize(role.PreferredStorageGroups.Select(g => (int)g).OrderBy(g => g).ToArray()));
+                cmd.Parameters.AddWithValue("$secGroupJson", JsonSerializer.Serialize(role.SecondaryStorageGroups.Select(g => (int)g).OrderBy(g => g).ToArray()));
                 cmd.Parameters.AddWithValue("$updated", nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
                 cmd.ExecuteNonQuery();
             }
@@ -1769,7 +1815,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             cmd.CommandText = """
                 SELECT container_id, role_name, tier, priority, excluded,
                        max_utilization, max_category_share, min_secondary_share,
-                       preferred_dispositions_json, preferred_categories_json, secondary_categories_json
+                       preferred_dispositions_json, preferred_categories_json, secondary_categories_json,
+                       preferred_groups_json, secondary_groups_json
                 FROM retainer_role_configs
                 WHERE character_content_id = $charId;
                 """;
@@ -1783,6 +1830,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 var dispInts = JsonSerializer.Deserialize<int[]>(reader.GetString(8)) ?? [];
                 var prefCats = JsonSerializer.Deserialize<string[]>(reader.GetString(9)) ?? [];
                 var secCats = JsonSerializer.Deserialize<string[]>(reader.GetString(10)) ?? [];
+                var prefGroups = JsonSerializer.Deserialize<int[]>(reader.GetString(11)) ?? [];
+                var secGroups = JsonSerializer.Deserialize<int[]>(reader.GetString(12)) ?? [];
 
                 result[containerId] = new RetainerRoleConfig
                 {
@@ -1797,6 +1846,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     PreferredDispositions = dispInts.Select(i => (ItemDisposition)i).ToHashSet(),
                     PreferredUiCategories = new HashSet<string>(prefCats, StringComparer.OrdinalIgnoreCase),
                     SecondaryCategories = new HashSet<string>(secCats, StringComparer.OrdinalIgnoreCase),
+                    PreferredStorageGroups = prefGroups.Select(g => (StorageGroup)g).ToHashSet(),
+                    SecondaryStorageGroups = secGroups.Select(g => (StorageGroup)g).ToHashSet(),
                 };
             }
 

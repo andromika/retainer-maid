@@ -1,11 +1,22 @@
 using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Configuration;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Intelligence;
+
+public sealed class AdvisoryContext
+{
+    public ReorganizationPlan? Plan { get; init; }
+    public PlanningSettings? PlanningSettings { get; init; }
+    public StorageGroupSettings? StorageGroups { get; init; }
+    public ReacquisitionSettings? Reacquisition { get; init; }
+    public RuleSettings? Rules { get; init; }
+}
 
 public interface IAdvisoryService
 {
@@ -14,17 +25,21 @@ public interface IAdvisoryService
         IMetadataService metadataService,
         IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
-        OwnershipAnalysisResult? ownership);
+        OwnershipAnalysisResult? ownership,
+        AdvisoryContext? context = null);
 }
 
-public sealed class AdvisoryService : IAdvisoryService
+public sealed class AdvisoryService
 {
+    private readonly DestructiveActionSafetyService _safetyService = new();
+
     public IReadOnlyList<AdvisoryRecommendation> GenerateAdvisories(
         CharacterInventoryState state,
         IMetadataService metadataService,
         IReadOnlyDictionary<uint, MarketPriceEvaluation> prices,
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
-        OwnershipAnalysisResult? ownership)
+        OwnershipAnalysisResult? ownership,
+        AdvisoryContext? context = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -32,7 +47,23 @@ public sealed class AdvisoryService : IAdvisoryService
         ArgumentNullException.ThrowIfNull(dispositions);
 
         var recommendations = new List<AdvisoryRecommendation>();
+        var metadataById = metadataService.GetItemMetadataBatch(
+            state.Containers.SelectMany(c => c.Snapshot.Items).Select(i => i.ItemId).Distinct());
+        var ruleSettings = context?.Rules ?? new RuleSettings();
+        var groupSettings = context?.StorageGroups;
+        var plan = context?.Plan;
 
+        var containerById = state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot, StringComparer.Ordinal);
+
+        // 1. Relocation and consolidation recommendations come straight from the optimizer plan
+        // so the Advisor and Layout Optimization Service always agree on destinations.
+        if (plan is not null)
+        {
+            AddRelocationRecommendations(state, plan, containerById, metadataById, groupSettings, context, recommendations);
+            AddConsolidationRecommendations(state, plan, containerById, metadataById, groupSettings, context, recommendations);
+        }
+
+        // 2. Item-level recommendations.
         foreach (var containerEntry in state.Containers)
         {
             var container = containerEntry.Snapshot;
@@ -44,20 +75,29 @@ public sealed class AdvisoryService : IAdvisoryService
             foreach (var item in container.Items)
             {
                 var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
-                var meta = metadataService.GetItemMetadata(item.ItemId);
+                metadataById.TryGetValue(item.ItemId, out var meta);
                 var itemName = meta?.Name ?? $"Item #{item.ItemId}";
                 dispositions.TryGetValue(slotKey, out var decision);
                 OwnershipAssessment? own = null;
                 ownership?.AssessmentsBySlotKey.TryGetValue(slotKey, out own);
 
-                var isProtectedOrEquipped = container.Type == ContainerType.Equipped
-                    || container.Type == ContainerType.RetainerEquipped
+                var isProtectedOrEquipped = container.Type is ContainerType.Equipped or ContainerType.RetainerEquipped
                     || decision?.Action == ItemDisposition.OffLimits
                     || decision?.Classification.HasTag(ClassificationTags.Protected) == true
                     || decision?.Classification.HasTag(ClassificationTags.OffLimits) == true
                     || own?.Flags.HasFlag(OwnershipFlags.Protected) == true;
 
-                // 1. Armoire storage
+                var group = StorageGroupResolver.Resolve(
+                    item.ItemId,
+                    itemName,
+                    meta?.UiCategoryName,
+                    meta?.IsEquippable == true,
+                    groupSettings,
+                    meta?.SearchCategoryName);
+                var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, null, null,
+                    isProtectedOrEquipped ? "Protected" : "None");
+
+                // Armoire storage advisory (informational, not destructive).
                 if (meta is not null
                     && meta.IsArmoireEligible
                     && own?.Evidences.Any(e => e.Source == OwnershipSource.Armoire && e.Status == OwnershipStatus.Owned) != true)
@@ -71,13 +111,21 @@ public sealed class AdvisoryService : IAdvisoryService
                         Quantity = item.Quantity,
                         ContainerId = container.ContainerId,
                         ContainerName = container.DisplayName,
-                        SuggestedAction = "Store in Armoire",
-                        Reason = "Item is Armoire-eligible and not confirmed stored in Cabinet.",
-                        EstimatedBenefit = "Frees 1 permanent storage slot",
+                        SuggestedAction = "Store",
+                        Reason = "This equipment can be stored in the Armoire.",
+                        DiagnosticExplanation = "Armoire-eligible item; Cabinet state not confirmed as stored.",
+                        EstimatedBenefit = "Frees 1 slot",
+                        StorageGroup = group,
+                        DestinationContainerName = "Armoire",
+                        SlotsFreed = 1,
+                        IsSlotImpactKnown = true,
+                        FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
+                        AffectedStacks = [stack with { DestinationContainerName = "Armoire" }],
+                        SafetyStatus = AdvisorySafetyStatus.Informational,
                     });
                 }
 
-                // 2. Glamour Dresser storage / duplicate cleanup
+                // Glamour Dresser storage / duplicate advisory.
                 if (meta is not null
                     && meta.IsEquippable
                     && !meta.IsArmoireEligible
@@ -94,62 +142,25 @@ public sealed class AdvisoryService : IAdvisoryService
                         Quantity = item.Quantity,
                         ContainerId = container.ContainerId,
                         ContainerName = container.DisplayName,
-                        SuggestedAction = isDresserDup ? "Inspect Dresser Duplicate" : "Store in Glamour Dresser",
+                        SuggestedAction = isDresserDup ? "Review" : "Store",
                         Reason = isDresserDup
-                            ? "Already present in Glamour Dresser cache; verify before disposing."
-                            : "Equippable glamour candidate eligible for Glamour Dresser.",
+                            ? "A copy is already in the Glamour Dresser. Check it before you act."
+                            : "This equipment can be stored in the Glamour Dresser.",
+                        DiagnosticExplanation = isDresserDup
+                            ? "GlamourDresserDuplicate tag detected from ownership evidence."
+                            : "Equippable glamour candidate without Armoire eligibility.",
                         EstimatedBenefit = "Frees 1 slot (advisory only)",
+                        StorageGroup = group,
+                        DestinationContainerName = "Glamour Dresser",
+                        SlotsFreed = isDresserDup ? 0 : 1,
+                        IsSlotImpactKnown = true,
+                        FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
+                        AffectedStacks = [stack with { DestinationContainerName = "Glamour Dresser" }],
+                        SafetyStatus = AdvisorySafetyStatus.Informational,
                     });
                 }
 
-                // 3. Grand Company Expert Delivery (protected/equipped/gearset items excluded)
-                if (!isProtectedOrEquipped
-                    && meta is not null
-                    && meta.IsEquippable
-                    && meta.Rarity >= 2
-                    && meta.VendorSellPrice > 0
-                    && decision?.Action != ItemDisposition.PrepareForMarketBoard)
-                {
-                    var approxSeals = Math.Max(150, (int)meta.ItemLevel * 3);
-                    recommendations.Add(new AdvisoryRecommendation
-                    {
-                        Category = AdvisoryCategory.GrandCompanyExpertDelivery,
-                        SlotKey = slotKey,
-                        ItemId = item.ItemId,
-                        ItemName = itemName,
-                        Quantity = item.Quantity,
-                        ContainerId = container.ContainerId,
-                        ContainerName = container.DisplayName,
-                        SuggestedAction = "GC Expert Delivery",
-                        Reason = $"Rare (rarity {meta.Rarity}) equippable item not in any gearset or protected list.",
-                        EstimatedBenefit = $"~{approxSeals:N0} Company Seals (est.)",
-                    });
-                }
-
-                // 4. Doman Enclave Donation (protected/equipped items excluded)
-                if (!isProtectedOrEquipped
-                    && meta is not null
-                    && (meta.VendorSellPrice >= 500
-                        || meta.Name.Contains("Allagan ", StringComparison.OrdinalIgnoreCase)
-                        || meta.Name.Contains("Clear Demimateria", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var donatedGil = (long)meta.VendorSellPrice * 2 * item.Quantity;
-                    recommendations.Add(new AdvisoryRecommendation
-                    {
-                        Category = AdvisoryCategory.DomanEnclave,
-                        SlotKey = slotKey,
-                        ItemId = item.ItemId,
-                        ItemName = itemName,
-                        Quantity = item.Quantity,
-                        ContainerId = container.ContainerId,
-                        ContainerName = container.DisplayName,
-                        SuggestedAction = "Donate at Doman Enclave",
-                        Reason = "High vendor-value commodity suitable for weekly Doman Enclave 200% bonus.",
-                        EstimatedBenefit = $"{donatedGil:N0}g @ 200% (40,000g/wk cap)",
-                    });
-                }
-
-                // 5. Calamity Salvager reclaimability
+                // Calamity Salvager reclaim advisory.
                 if (!isProtectedOrEquipped
                     && meta is not null
                     && meta.IsUntradable
@@ -164,36 +175,24 @@ public sealed class AdvisoryService : IAdvisoryService
                         Quantity = item.Quantity,
                         ContainerId = container.ContainerId,
                         ContainerName = container.DisplayName,
-                        SuggestedAction = "Verify Calamity Salvager Reclaim",
-                        Reason = "Untradable reward/Armoire item; may be reclaimable cheaply via Calamity Salvager.",
+                        SuggestedAction = "Review",
+                        Reason = "This reward may be reclaimable from the Calamity Salvager.",
+                        DiagnosticExplanation = "Untradable Armoire/reclaimable item; verify reclaim availability at the Calamity Salvager.",
                         EstimatedBenefit = "Reclaimable on demand",
+                        StorageGroup = group,
+                        SlotsFreed = 0,
+                        IsSlotImpactKnown = false,
+                        AffectedStacks = [stack],
+                        SafetyStatus = AdvisorySafetyStatus.Informational,
                     });
                 }
 
-                // 6. Desynthesis
-                if (!isProtectedOrEquipped
-                    && meta is not null
-                    && meta.DesynthLevel > 0
-                    && decision?.Action != ItemDisposition.PrepareForMarketBoard)
-                {
-                    recommendations.Add(new AdvisoryRecommendation
-                    {
-                        Category = AdvisoryCategory.Desynthesis,
-                        SlotKey = slotKey,
-                        ItemId = item.ItemId,
-                        ItemName = itemName,
-                        Quantity = item.Quantity,
-                        ContainerId = container.ContainerId,
-                        ContainerName = container.DisplayName,
-                        SuggestedAction = $"Desynthesize (Lv.{meta.DesynthLevel})",
-                        Reason = "Item has a Lumina Desynth level and is not marked Protected or Market Board Sell.",
-                        EstimatedBenefit = "Desynth skill + mats/demimateria",
-                    });
-                }
-
-                // 7. Ownership / Manual Review
+                // Ownership / manual review from dispositions.
                 if (decision is { Action: ItemDisposition.ReviewOwnership or ItemDisposition.ReviewManually })
                 {
+                    var plain = decision.Action == ItemDisposition.ReviewOwnership
+                        ? "Ownership could not be confirmed, so these items need a manual check."
+                        : "This item needs a manual check before any action.";
                     recommendations.Add(new AdvisoryRecommendation
                     {
                         Category = AdvisoryCategory.OwnershipReview,
@@ -203,17 +202,418 @@ public sealed class AdvisoryService : IAdvisoryService
                         Quantity = item.Quantity,
                         ContainerId = container.ContainerId,
                         ContainerName = container.DisplayName,
-                        SuggestedAction = decision.Action.ToString(),
-                        Reason = decision.Reason,
-                        EstimatedBenefit = decision.SuggestedDestination ?? "Manual verification",
+                        SuggestedAction = "Review",
+                        Reason = plain,
+                        DiagnosticExplanation = $"{decision.Action}: {decision.Reason} (rules: {string.Join(", ", decision.SupportingRules)})",
+                        EstimatedBenefit = "Manual check",
+                        StorageGroup = group,
+                        SlotsFreed = 0,
+                        IsSlotImpactKnown = false,
+                        AffectedStacks = [stack],
+                        SafetyStatus = AdvisorySafetyStatus.RequiresManualReview,
                     });
+                }
+
+                // Doman Enclave donation candidates, gated by common preflight.
+                if (!isProtectedOrEquipped
+                    && meta is not null
+                    && (meta.VendorSellPrice >= 500
+                        || meta.Name.Contains("Allagan ", StringComparison.OrdinalIgnoreCase)
+                        || meta.Name.Contains("Clear Demimateria", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var assessment = _safetyService.Evaluate(
+                        DestructiveActionKind.DomanEnclave,
+                        item,
+                        container,
+                        meta,
+                        own,
+                        decision,
+                        null,
+                        ruleSettings,
+                        context?.Reacquisition ?? ruleSettings.Reacquisition);
+
+                    if (assessment.IsAllowed)
+                    {
+                        recommendations.Add(new AdvisoryRecommendation
+                        {
+                            Category = AdvisoryCategory.DomanEnclave,
+                            SlotKey = slotKey,
+                            ItemId = item.ItemId,
+                            ItemName = itemName,
+                            Quantity = item.Quantity,
+                            ContainerId = container.ContainerId,
+                            ContainerName = container.DisplayName,
+                            SuggestedAction = "Donate",
+                            Reason = "This item is a candidate for the Doman Enclave bonus.",
+                            DiagnosticExplanation = assessment.DiagnosticDetails,
+                            EstimatedBenefit = assessment.PlayerExplanation,
+                            StorageGroup = group,
+                            SlotsFreed = 1,
+                            IsSlotImpactKnown = true,
+                            FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
+                            AffectedStacks = [stack],
+                            SafetyStatus = ToSafetyStatus(assessment.Status),
+                        });
+                    }
+                    else if (IsUnknownSafety(assessment.Status))
+                    {
+                        recommendations.Add(new AdvisoryRecommendation
+                        {
+                            Category = AdvisoryCategory.OwnershipReview,
+                            SlotKey = slotKey,
+                            ItemId = item.ItemId,
+                            ItemName = itemName,
+                            Quantity = item.Quantity,
+                            ContainerId = container.ContainerId,
+                            ContainerName = container.DisplayName,
+                            SuggestedAction = "Review",
+                            Reason = assessment.PlayerExplanation,
+                            DiagnosticExplanation = assessment.DiagnosticDetails,
+                            EstimatedBenefit = "Manual check",
+                            StorageGroup = group,
+                            SlotsFreed = 0,
+                            IsSlotImpactKnown = false,
+                            AffectedStacks = [stack],
+                            SafetyStatus = ToSafetyStatus(assessment.Status),
+                        });
+                    }
+                }
+
+                // NPC sale candidates, gated by common preflight.
+                if (!isProtectedOrEquipped
+                    && (decision?.Action == ItemDisposition.PrepareForNpcSale))
+                {
+                    var assessment = _safetyService.Evaluate(
+                        DestructiveActionKind.NpcSale,
+                        item,
+                        container,
+                        meta,
+                        own,
+                        decision,
+                        null,
+                        ruleSettings,
+                        context?.Reacquisition ?? ruleSettings.Reacquisition);
+
+                    if (assessment.IsAllowed)
+                    {
+                        recommendations.Add(new AdvisoryRecommendation
+                        {
+                            Category = AdvisoryCategory.NpcSale,
+                            SlotKey = slotKey,
+                            ItemId = item.ItemId,
+                            ItemName = itemName,
+                            Quantity = item.Quantity,
+                            ContainerId = container.ContainerId,
+                            ContainerName = container.DisplayName,
+                            SuggestedAction = "Sell",
+                            Reason = "These low-value items are candidates for sale to an NPC.",
+                            DiagnosticExplanation = assessment.DiagnosticDetails,
+                            EstimatedBenefit = "NPC sale review",
+                            StorageGroup = group,
+                            SlotsFreed = 1,
+                            IsSlotImpactKnown = true,
+                            FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
+                            AffectedStacks = [stack],
+                            Warning = "NPC sales cannot be undone. Review every item before you confirm.",
+                            SafetyStatus = ToSafetyStatus(assessment.Status),
+                        });
+                    }
+                    else if (IsUnknownSafety(assessment.Status))
+                    {
+                        recommendations.Add(new AdvisoryRecommendation
+                        {
+                            Category = AdvisoryCategory.OwnershipReview,
+                            SlotKey = slotKey,
+                            ItemId = item.ItemId,
+                            ItemName = itemName,
+                            Quantity = item.Quantity,
+                            ContainerId = container.ContainerId,
+                            ContainerName = container.DisplayName,
+                            SuggestedAction = "Review",
+                            Reason = assessment.PlayerExplanation,
+                            DiagnosticExplanation = assessment.DiagnosticDetails,
+                            EstimatedBenefit = "Manual check",
+                            StorageGroup = group,
+                            SlotsFreed = 0,
+                            IsSlotImpactKnown = false,
+                            AffectedStacks = [stack],
+                            SafetyStatus = ToSafetyStatus(assessment.Status),
+                        });
+                    }
                 }
             }
         }
 
         return recommendations
             .OrderBy(r => r.Category)
+            .ThenBy(r => r.StorageGroup)
+            .ThenBy(r => r.DestinationContainerName, StringComparer.Ordinal)
             .ThenBy(r => r.ItemName, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
+
+    private static void AddRelocationRecommendations(
+        CharacterInventoryState state,
+        ReorganizationPlan plan,
+        Dictionary<string, ContainerSnapshot> containerById,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById,
+        StorageGroupSettings? groupSettings,
+        AdvisoryContext? context,
+        List<AdvisoryRecommendation> recommendations)
+    {
+        var planContainerNames = plan.Layout.Containers.ToDictionary(c => c.ContainerId, c => c.DisplayName, StringComparer.Ordinal);
+
+        foreach (var placement in plan.Layout.Placements)
+        {
+            if (placement.ChangeKind != PlannedChangeKind.Moved || placement.IsProtected)
+            {
+                continue;
+            }
+
+            var item = placement.OriginalStack;
+            metadataById.TryGetValue(item.ItemId, out var meta);
+            var itemName = meta?.Name ?? $"Item #{item.ItemId}";
+            containerById.TryGetValue(placement.SourceContainerId, out var sourceSnap);
+            var sourceName = sourceSnap?.DisplayName ?? placement.SourceContainerId;
+            var destName = planContainerNames.GetValueOrDefault(placement.TargetContainerId, placement.TargetContainerId);
+            RoleNameFor(placement.TargetContainerId, context?.PlanningSettings, out var roleName);
+            var destLabel = !string.IsNullOrWhiteSpace(roleName) && !string.Equals(roleName, destName, StringComparison.OrdinalIgnoreCase)
+                ? $"{destName} — {roleName}"
+                : destName;
+
+            var group = StorageGroupResolver.Resolve(
+                item.ItemId, itemName, meta?.UiCategoryName, meta?.IsEquippable == true, groupSettings, meta?.SearchCategoryName);
+            var groupLabel = StorageGroupResolver.DisplayName(group);
+            var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
+            var isPlayerSource = sourceSnap?.Type == ContainerType.PlayerInventory;
+            var isRetainerSource = sourceSnap?.Type == ContainerType.Retainer;
+
+            var stack = MakeAffectedStack(slotKey, item, itemName, meta, sourceSnap, placement.TargetContainerId, destLabel, "None");
+            recommendations.Add(new AdvisoryRecommendation
+            {
+                Category = AdvisoryCategory.Relocation,
+                SlotKey = slotKey,
+                ItemId = item.ItemId,
+                ItemName = itemName,
+                Quantity = item.Quantity,
+                ContainerId = placement.SourceContainerId,
+                ContainerName = sourceName,
+                SuggestedAction = "Relocate",
+                Reason = $"Move these {groupLabel} items into {destLabel} for easier access.",
+                DiagnosticExplanation = $"LayoutOptimizationService placement ({placement.Disposition}): {placement.Reason}",
+                EstimatedBenefit = $"Frees 1 {SourceSlotLabel(sourceSnap)} slot; uses 1 slot in {destName}",
+                StorageGroup = group,
+                DestinationContainerId = placement.TargetContainerId,
+                DestinationContainerName = destLabel,
+                RoleName = roleName,
+                SlotsFreed = 1,
+                SlotsConsumedAtDestination = 1,
+                IsSlotImpactKnown = true,
+                FreesPlayerInventorySlots = isPlayerSource,
+                FreesRetainerSlots = isRetainerSource,
+                SlotImpactNote = $"Frees 1 {SourceSlotLabel(sourceSnap)} slot and uses 1 slot in {destName}.",
+                AffectedStacks = [stack],
+                SafetyStatus = AdvisorySafetyStatus.Informational,
+            });
+        }
+    }
+
+    private static void AddConsolidationRecommendations(
+        CharacterInventoryState state,
+        ReorganizationPlan plan,
+        Dictionary<string, ContainerSnapshot> containerById,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById,
+        StorageGroupSettings? groupSettings,
+        AdvisoryContext? context,
+        List<AdvisoryRecommendation> recommendations)
+    {
+        var planContainerNames = plan.Layout.Containers.ToDictionary(c => c.ContainerId, c => c.DisplayName, StringComparer.Ordinal);
+        var placements = plan.Layout.Placements;
+
+        var consolidated = placements.Where(p => p.ChangeKind == PlannedChangeKind.Consolidated).ToList();
+        if (consolidated.Count == 0)
+        {
+            return;
+        }
+
+        var groups = new Dictionary<(string Target, StorageGroup Group), List<PlannedItemPlacement>>();
+        foreach (var targetGroup in consolidated.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
+        {
+            var identityKeys = targetGroup
+                .Select(p => IdentityOf(p.OriginalStack))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var identity in identityKeys)
+            {
+                var participating = placements
+                    .Where(p => string.Equals(p.TargetContainerId, targetGroup.Key, StringComparison.Ordinal)
+                        && string.Equals(IdentityOf(p.OriginalStack), identity, StringComparison.Ordinal)
+                        && (p.ChangeKind == PlannedChangeKind.Consolidated || p.ChangeKind == PlannedChangeKind.Unchanged))
+                    .ToList();
+                if (participating.Count == 0)
+                {
+                    continue;
+                }
+
+                var firstMeta = metadataById.GetValueOrDefault(participating[0].OriginalStack.ItemId);
+                var group = StorageGroupResolver.Resolve(
+                    participating[0].OriginalStack.ItemId,
+                    firstMeta?.Name,
+                    firstMeta?.UiCategoryName,
+                    firstMeta?.IsEquippable == true,
+                    groupSettings,
+                    firstMeta?.SearchCategoryName);
+                var key = (targetGroup.Key, group);
+                if (!groups.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    groups[key] = list;
+                }
+                list.AddRange(participating);
+            }
+        }
+
+        foreach (var ((targetId, storageGroup), participating) in groups)
+        {
+            var distinctStacks = participating
+                .GroupBy(p => OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex), StringComparer.Ordinal)
+                .Select(g => g.First())
+                .ToList();
+            if (distinctStacks.Count == 0)
+            {
+                continue;
+            }
+
+            var destName = planContainerNames.GetValueOrDefault(targetId, targetId);
+            RoleNameFor(targetId, context?.PlanningSettings, out var roleName);
+            var destLabel = !string.IsNullOrWhiteSpace(roleName) && !string.Equals(roleName, destName, StringComparison.OrdinalIgnoreCase)
+                ? $"{destName} — {roleName}"
+                : destName;
+
+            // Calculate real remaining slots per identity after merge.
+            var slotsFreed = 0;
+            var resultingSlots = 0;
+            foreach (var identityGroup in distinctStacks.GroupBy(p => IdentityOf(p.OriginalStack), StringComparer.Ordinal))
+            {
+                var stacks = identityGroup.ToList();
+                var maxStack = metadataById.GetValueOrDefault(stacks[0].OriginalStack.ItemId)?.StackSize ?? 1;
+                var totalQty = stacks.Sum(p => p.OriginalStack.Quantity);
+                var needed = maxStack > 1 ? (totalQty + maxStack - 1) / maxStack : stacks.Count;
+                resultingSlots += needed;
+                slotsFreed += Math.Max(0, stacks.Count - needed);
+            }
+
+            var affected = new List<AdvisoryAffectedStack>();
+            foreach (var p in distinctStacks)
+            {
+                metadataById.TryGetValue(p.OriginalStack.ItemId, out var meta);
+                containerById.TryGetValue(p.SourceContainerId, out var sourceSnap);
+                var slotKey = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
+                affected.Add(MakeAffectedStack(
+                    slotKey,
+                    p.OriginalStack,
+                    meta?.Name ?? $"Item #{p.OriginalStack.ItemId}",
+                    meta,
+                    sourceSnap,
+                    targetId,
+                    destLabel,
+                    "None"));
+            }
+
+            var first = distinctStacks[0];
+            var firstMeta = metadataById.GetValueOrDefault(first.OriginalStack.ItemId);
+            var firstSource = containerById.GetValueOrDefault(first.SourceContainerId);
+            var slotKeyFirst = OwnershipAssessment.MakeSlotKey(first.OriginalStack.ContainerId, first.OriginalStack.SubContainerKey, first.OriginalStack.SlotIndex);
+
+            recommendations.Add(new AdvisoryRecommendation
+            {
+                Category = AdvisoryCategory.Consolidation,
+                SlotKey = slotKeyFirst,
+                ItemId = first.OriginalStack.ItemId,
+                ItemName = firstMeta?.Name ?? $"Item #{first.OriginalStack.ItemId}",
+                Quantity = distinctStacks.Sum(p => p.OriginalStack.Quantity),
+                ContainerId = first.SourceContainerId,
+                ContainerName = firstSource?.DisplayName ?? first.SourceContainerId,
+                SuggestedAction = "Consolidate",
+                Reason = "Combine compatible stacks to free up storage slots.",
+                DiagnosticExplanation = $"InventoryIdentityService stack compatibility; {distinctStacks.Count} stack(s) merge into {resultingSlots} slot(s) in {destName}.",
+                EstimatedBenefit = slotsFreed > 0 ? $"Frees {slotsFreed} slot(s)" : "No slot change",
+                StorageGroup = storageGroup,
+                DestinationContainerId = targetId,
+                DestinationContainerName = destLabel,
+                RoleName = roleName,
+                SlotsFreed = slotsFreed,
+                SlotsConsumedAtDestination = resultingSlots,
+                IsSlotImpactKnown = true,
+                SlotImpactNote = slotsFreed > 0
+                    ? $"{distinctStacks.Count} stacks become {resultingSlots}; frees {slotsFreed} slot(s)."
+                    : null,
+                AffectedStacks = affected,
+                SafetyStatus = AdvisorySafetyStatus.Informational,
+            });
+        }
+    }
+
+    private static AdvisoryAffectedStack MakeAffectedStack(
+        string slotKey,
+        ItemStack item,
+        string itemName,
+        ItemMetadata? meta,
+        ContainerSnapshot? source,
+        string? destinationId,
+        string? destinationName,
+        string protectionState) => new()
+    {
+        SlotKey = slotKey,
+        ItemId = item.ItemId,
+        ItemName = itemName,
+        IconId = meta?.IconId,
+        Quantity = item.Quantity,
+        IsHq = item.IsHq,
+        SourceContainerId = item.ContainerId,
+        SourceContainerName = source?.DisplayName ?? item.ContainerId,
+        DestinationContainerId = destinationId,
+        DestinationContainerName = destinationName,
+        ProtectionState = protectionState,
+    };
+
+    private static string IdentityOf(ItemStack stack)
+        => string.IsNullOrEmpty(stack.IdentityKey)
+            ? $"item:{stack.ItemId}:{(stack.IsHq ? 1 : 0)}"
+            : stack.IdentityKey;
+
+    private static void RoleNameFor(string containerId, PlanningSettings? settings, out string? roleName)
+    {
+        roleName = null;
+        if (settings is not null && settings.RetainerRoles.TryGetValue(containerId, out var role))
+        {
+            roleName = role.RoleName;
+        }
+    }
+
+    private static string SourceSlotLabel(ContainerSnapshot? source) => source?.Type switch
+    {
+        ContainerType.PlayerInventory => "player inventory",
+        ContainerType.Retainer => "retainer",
+        ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => "saddlebag",
+        _ => "storage",
+    };
+
+    private static bool IsUnknownSafety(DestructiveSafetyStatus status)
+        => status is DestructiveSafetyStatus.UnknownOwnership
+            or DestructiveSafetyStatus.UnknownReacquisitionDifficulty
+            or DestructiveSafetyStatus.RequiresManualReview;
+
+    private static AdvisorySafetyStatus ToSafetyStatus(DestructiveSafetyStatus status) => status switch
+    {
+        DestructiveSafetyStatus.StoredCopyConfirmed => AdvisorySafetyStatus.StoredCopyConfirmed,
+        DestructiveSafetyStatus.ReacquisitionVerified => AdvisorySafetyStatus.ReacquisitionVerified,
+        DestructiveSafetyStatus.Protected => AdvisorySafetyStatus.Protected,
+        DestructiveSafetyStatus.UnknownOwnership => AdvisorySafetyStatus.UnknownOwnership,
+        DestructiveSafetyStatus.UnknownReacquisitionDifficulty => AdvisorySafetyStatus.UnknownReacquisition,
+        DestructiveSafetyStatus.RequiresManualReview => AdvisorySafetyStatus.RequiresManualReview,
+        DestructiveSafetyStatus.UnsupportedAction => AdvisorySafetyStatus.Deferred,
+        _ => AdvisorySafetyStatus.SafeToReview,
+    };
 }

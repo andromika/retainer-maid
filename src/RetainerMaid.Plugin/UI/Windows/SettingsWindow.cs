@@ -389,6 +389,12 @@ public sealed class SettingsWindow
         }
         ImGui.NewLine();
 
+        var managed = _planningSettings.OrganizationMode == OrganizationMode.MaidManaged;
+        if (ImGui.Checkbox("Let the Maid manage retainer categories automatically (only fills empty roles)", ref managed))
+        {
+            _planningSettings.OrganizationMode = managed ? OrganizationMode.MaidManaged : OrganizationMode.UserDefined;
+        }
+
         var snap = configurable.First(c => c.ContainerId == _selectedRoleContainerId);
         if (!_planningSettings.RetainerRoles.TryGetValue(snap.ContainerId, out var role))
         {
@@ -440,6 +446,31 @@ public sealed class SettingsWindow
             ImGui.TableNextRow();
 
             ImGui.TableNextColumn();
+            ImGui.TextColored(p.TextSecondary, "Storage Groups");
+            foreach (var storageGroup in Enum.GetValues<StorageGroup>())
+            {
+                if (storageGroup == StorageGroup.Miscellaneous)
+                {
+                    continue;
+                }
+
+                var mainGroup = role.PreferredStorageGroups.Contains(storageGroup);
+                if (ImGui.Checkbox($"Main##sg_m_{storageGroup}", ref mainGroup))
+                {
+                    if (mainGroup) { role.PreferredStorageGroups.Add(storageGroup); role.SecondaryStorageGroups.Remove(storageGroup); }
+                    else { role.PreferredStorageGroups.Remove(storageGroup); }
+                }
+                ImGui.SameLine();
+                var secGroup = role.SecondaryStorageGroups.Contains(storageGroup);
+                if (ImGui.Checkbox($"Sec##sg_s_{storageGroup}", ref secGroup))
+                {
+                    if (secGroup) { role.SecondaryStorageGroups.Add(storageGroup); role.PreferredStorageGroups.Remove(storageGroup); }
+                    else { role.SecondaryStorageGroups.Remove(storageGroup); }
+                }
+                ImGui.SameLine();
+                ImGui.TextUnformatted(StorageGroupResolver.DisplayName(storageGroup));
+            }
+            ImGui.Spacing();
             ImGui.SetNextItemWidth(200f * s.Scale);
             ImGui.InputTextWithHint("##roleCatFilter", "Filter Lumina categories...", ref _categorySearch, 64);
             using (var catChild = ImRaii.Child("##RoleCatList", new Vector2(0, 220f * s.Scale), true))

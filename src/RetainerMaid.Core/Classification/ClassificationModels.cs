@@ -5,6 +5,7 @@ using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Classification;
 
@@ -38,6 +39,7 @@ public static class ClassificationTags
     public const string Unknown = "Unknown";
     public const string NeedsReview = "NeedsReview";
     public const string UserOverride = "UserOverride";
+    public const string FieldOperationEquipment = "FieldOperationEquipment";
 }
 
 public sealed class ItemEvaluationContext
@@ -52,6 +54,7 @@ public sealed class ItemEvaluationContext
     public RuleSettings Settings { get; init; } = new();
     public int SameIdentityStackCount { get; init; } = 1;
     public ItemUsageProfile? UsageProfile { get; init; }
+    public StorageGroupSettings StorageGroups { get; init; } = new();
 }
 
 public sealed class RuleEvaluation

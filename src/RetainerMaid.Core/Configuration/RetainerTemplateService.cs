@@ -101,6 +101,12 @@ public sealed class RetainerTemplateService
                         MaxUtilization = settings.DefaultMaxUtilization,
                         PreferredDispositions = [ItemDisposition.MoveToFreeRetainer, ItemDisposition.PrepareForMarketBoard, ItemDisposition.MoveToPaidRetainer],
                         PreferredUiCategories = categories,
+                        PreferredStorageGroups = (i % 3) switch
+                        {
+                            0 => [StorageGroup.CraftingMetals, StorageGroup.Lumber],
+                            1 => [StorageGroup.ClothAndLeather],
+                            _ => [StorageGroup.Reagents, StorageGroup.Ingredients, StorageGroup.MarketStaging],
+                        },
                     };
                 }
                 break;
@@ -126,6 +132,9 @@ public sealed class RetainerTemplateService
                         PreferredUiCategories = i == 0
                             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Medicine", "Meal", "Materia" }
                             : new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Miscellany", "Body", "Head", "Hands", "Legs", "Feet" },
+                        PreferredStorageGroups = i == 0
+                            ? [StorageGroup.Consumables, StorageGroup.Materia]
+                            : [StorageGroup.BattleTotems, StorageGroup.GearAndGlamour, StorageGroup.RelicMaterials],
                     };
                 }
                 break;
