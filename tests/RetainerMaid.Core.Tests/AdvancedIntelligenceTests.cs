@@ -44,7 +44,7 @@ public sealed class AdvancedIntelligenceTests : IDisposable
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
         {
             [1] = new() { ItemId = 1, Name = "AF Event Hat", IsArmoireEligible = true, IsEquippable = true, IsUntradable = true, Rarity = 2, VendorSellPrice = 100 },
-            [2] = new() { ItemId = 2, Name = "Glamour Coat", IsEquippable = true, IsArmoireEligible = false, Rarity = 2, ItemLevel = 500, VendorSellPrice = 500, DesynthLevel = 500 },
+            [2] = new() { ItemId = 2, Name = "Glamour Coat", IsEquippable = true, EquipLevel = 90, IsArmoireEligible = false, Rarity = 2, ItemLevel = 500, VendorSellPrice = 500, DesynthLevel = 500 },
             [3] = new() { ItemId = 3, Name = "Allagan Gold Piece", VendorSellPrice = 2500, StackSize = 999 },
             [4] = new() { ItemId = 4, Name = "Protected Raid Weapon", IsEquippable = true, Rarity = 3, ItemLevel = 730, VendorSellPrice = 900, DesynthLevel = 700, IsUntradable = true },
             [5] = new() { ItemId = 5, Name = "Tradeable Minion", IsUntradable = false, VendorSellPrice = 60 },
@@ -93,9 +93,8 @@ public sealed class AdvancedIntelligenceTests : IDisposable
         // GC Expert Delivery and Desynthesis stay deferred: no recommendations are generated.
         Assert.DoesNotContain(advisories, a => a.Category is AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis);
 
-        // Unknown ownership/reacquisition blocks Doman donation and turns it into manual review instead.
-        Assert.DoesNotContain(advisories, a => a.Category == AdvisoryCategory.DomanEnclave);
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.OwnershipReview && a.ItemId == 3);
+        // Unconfirmed ownership/reacquisition is advisory context and does not lock a Doman review.
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.DomanEnclave && a.AffectedStacks.Any(s => s.ItemId == 3));
         Assert.Contains(advisories, a => a.Category == AdvisoryCategory.OwnershipReview && a.ItemId == 5);
 
         // Equipped / OffLimits raid weapon (#4) must NOT appear in any disposal or review advisory

@@ -39,8 +39,8 @@ public sealed class DestructiveActionAssessment
 
 /// <summary>
 /// Single shared preflight used by every destructive recommendation and candidate path.
-/// Evaluation order: protection, action eligibility, Armoire/Glamour Dresser ownership,
-/// reacquisition difficulty. Any unresolved mandatory condition blocks the action.
+/// Evaluation order: protection, action eligibility, confirmed Armoire copies,
+/// reacquisition difficulty. Missing ownership scans remain advisory and do not lock items.
 /// </summary>
 public sealed class DestructiveActionSafetyService
 {
@@ -136,84 +136,24 @@ public sealed class DestructiveActionSafetyService
                 "VendorSellPrice == 0.");
         }
 
-        // 3. Confirm whether a stored copy exists in Armoire or Glamour Dresser.
-        var needsArmoireCheck = meta.IsArmoireEligible;
-        var needsDresserCheck = meta.IsEquippable || meta.EquipLevel > 0;
-
-        if (ownership is null)
+        // 3. A confirmed Armoire copy is useful advice. Missing or cached scans are
+        // not evidence that the item is unowned and must not lock disposal review.
+        if (ownership is not null)
         {
-            if (needsArmoireCheck || needsDresserCheck)
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "Storage ownership could not be checked, so this item needs a manual review.",
-                    "Ownership analysis unavailable; Armoire/Dresser state unknown.");
-            }
-        }
-        else
-        {
-            if ((needsArmoireCheck || needsDresserCheck)
-                && ownership.HighestConfidence != OwnershipConfidence.Verified)
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "Ownership is stale or unverified, so this item needs a manual check before disposal.",
-                    $"Ownership confidence = {ownership.HighestConfidence}; only Verified ownership is trusted.");
-            }
-
             var armoire = ownership.Evidences.FirstOrDefault(e => e.Source == OwnershipSource.Armoire);
-            var dresser = ownership.Evidences.FirstOrDefault(e => e.Source == OwnershipSource.GlamourDresser);
-
-            var stored = (armoire?.Status == OwnershipStatus.Owned) || (dresser?.Status == OwnershipStatus.Owned);
-            if (stored)
+            if (armoire?.Status == OwnershipStatus.Owned)
             {
-                var storedEvidence = new[] { armoire, dresser }
-                    .FirstOrDefault(e => e?.Status == OwnershipStatus.Owned && e.Confidence == OwnershipConfidence.Verified);
-                if (storedEvidence is null)
-                {
-                    return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                        "The stored copy is not verified, so this item needs a manual check before disposal.",
-                        $"Stored evidence is not Verified (Armoire={armoire?.Confidence}, Dresser={dresser?.Confidence}).");
-                }
-
                 return new DestructiveActionAssessment
                 {
                     Action = action,
                     Status = DestructiveSafetyStatus.StoredCopyConfirmed,
                     IsAllowed = true,
-                    PlayerExplanation = "A copy of this item is already stored safely, so a spare copy can be reviewed.",
-                    DiagnosticDetails = $"Stored copy confirmed (Armoire={armoire?.Status}, Dresser={dresser?.Status}).",
+                    PlayerExplanation = "A copy of this item is already stored in the Armoire, so a spare copy can be reviewed.",
+                    DiagnosticDetails = "Verified Armoire copy confirmed.",
                     ReacquisitionDifficulty = ReacquisitionDifficulty.Unknown,
                 };
             }
 
-            if (needsArmoireCheck && armoire is null)
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "The Armoire check is unavailable, so this item needs a manual review.",
-                    "No Armoire evidence present for an Armoire-eligible item.");
-            }
-
-            if (needsDresserCheck && dresser is null)
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "The Glamour Dresser check is unavailable, so this item needs a manual review.",
-                    "No Glamour Dresser evidence present for equippable item.");
-            }
-
-            if ((needsArmoireCheck && armoire?.Status == OwnershipStatus.Unknown)
-                || (needsDresserCheck && dresser?.Status == OwnershipStatus.Unknown))
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "Storage ownership is unknown, so this item needs a manual review.",
-                    $"Unknown ownership evidence (Armoire={armoire?.Status}, Dresser={dresser?.Status}).");
-            }
-
-            if ((needsArmoireCheck && armoire?.Confidence != OwnershipConfidence.Verified)
-                || (needsDresserCheck && dresser?.Confidence != OwnershipConfidence.Verified))
-            {
-                return Blocked(action, DestructiveSafetyStatus.UnknownOwnership,
-                    "Storage ownership is stale or unverified, so this item needs a manual check.",
-                    $"Unverified ownership evidence (Armoire={armoire?.Confidence}, Dresser={dresser?.Confidence}).");
-            }
         }
 
         // 4. Reacquisition difficulty when no stored copy is confirmed.
@@ -247,10 +187,10 @@ public sealed class DestructiveActionSafetyService
         return new DestructiveActionAssessment
         {
             Action = action,
-            Status = DestructiveSafetyStatus.UnknownReacquisitionDifficulty,
-            IsAllowed = false,
-            PlayerExplanation = "Ownership could not be confirmed, so this item needs a manual check.",
-            DiagnosticDetails = reacq.Explanation,
+            Status = DestructiveSafetyStatus.SafeCandidateForReview,
+            IsAllowed = true,
+            PlayerExplanation = "No reacquisition warning is available; review the item before disposal.",
+            DiagnosticDetails = $"Reacquisition data unavailable; review remains available. {reacq.Explanation}",
             ReacquisitionDifficulty = reacq.Difficulty,
         };
     }

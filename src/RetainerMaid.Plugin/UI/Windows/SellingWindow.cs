@@ -307,6 +307,16 @@ public sealed class SellingWindow
                     }
                     var nameCol = item.IsBlocked ? MaidColors.StatusLocked : MaidColors.SellingNpcCandidate;
                     ImGui.TextColored(nameCol, item.IsHq ? $"{item.ItemName} [HQ]" : item.ItemName);
+                    if (meta is { IsEquippable: true, EquipLevel: 1 })
+                    {
+                        ImGui.SameLine(0, 7f * s.Scale);
+                        ImGui.TextColored(p.AccentSecondary, "Lv 1 Glamour");
+                    }
+                    else if (meta is { IsEquippable: true, EquipLevel: > 1 })
+                    {
+                        ImGui.SameLine(0, 7f * s.Scale);
+                        ImGui.TextColored(p.TextMuted, $"Lv {meta.EquipLevel} · iLvl {meta.ItemLevel}");
+                    }
 
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted(item.Quantity.ToString());

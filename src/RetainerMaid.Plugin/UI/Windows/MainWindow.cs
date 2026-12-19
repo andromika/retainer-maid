@@ -167,9 +167,7 @@ public sealed class MainWindow : Window
             ImGui.SameLine(0, 6f * s.Scale);
         }
 
-        ImGui.TextColored(p.TextPrimary, "MAID'S INVENTORY");
-        ImGui.SameLine(0, 10f * s.Scale);
-        ImGui.TextColored(p.TextMuted, "Personal Storage Management");
+        ImGui.TextColored(p.TextPrimary, "Retainer Maid");
 
         // Global Emergency Stop pill right in top header whenever automated movement or NPC sale is running!
         if (_executionView.IsAutomatedRunning || _sellingView.IsNpcSaleRunning)
@@ -299,7 +297,12 @@ public sealed class MainWindow : Window
 
         if (_state is null || _state.CharacterContentId == 0)
         {
-            ImGui.TextColored(p.TextMuted, "Snapshot status: No character loaded   |   Commands: /rmaid, /rmaid plan, /rmaid dryrun, /rmaid guided, /rmaid auto, /rmaid sell, /rmaid settings");
+            ImGui.TextColored(p.TextMuted, "No character loaded");
+            if (ImGui.IsItemHovered())
+            {
+                using var tip = ImRaii.Tooltip();
+                if (tip.Alive) ImGui.TextUnformatted("Commands: /rmaid, /rmaid plan, /rmaid dryrun, /rmaid guided, /rmaid auto, /rmaid sell, /rmaid settings");
+            }
             return;
         }
 

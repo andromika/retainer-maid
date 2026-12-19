@@ -66,8 +66,8 @@ public static class MaidContainerHeader
         }
 
         var headerTitle = !string.IsNullOrWhiteSpace(container.RoleName)
-            ? $"{container.DisplayName.ToUpperInvariant()} — {container.RoleName.ToUpperInvariant()}"
-            : container.DisplayName.ToUpperInvariant();
+            ? $"{container.DisplayName} — {container.RoleName}"
+            : container.DisplayName;
 
         ImGui.TextColored(titleColor, headerTitle);
 

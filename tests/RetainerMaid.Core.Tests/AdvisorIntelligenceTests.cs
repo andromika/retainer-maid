@@ -137,18 +137,18 @@ public sealed class AdvisorIntelligenceTests : IDisposable
     }
 
     [Fact]
-    public void DestructionSafety_BlocksUnknownOwnership_AllowsStoredCopy_AndAllowsVerifiedEasyOnly()
+    public void DestructionSafety_UnknownOwnershipDoesNotLock_AllowsStoredCopy_AndKeepsHardReacquisitionRules()
     {
         var safety = new DestructiveActionSafetyService();
         var rules = new RuleSettings();
         var container = MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, DateTimeOffset.UtcNow, []).Snapshot;
         var item = MakeStack("player:inventory", "Inventory1", 0, 50, 1, DateTimeOffset.UtcNow);
-        var meta = new ItemMetadata { ItemId = 50, Name = "Old Earrings", IsEquippable = true, VendorSellPrice = 10 };
+        var meta = new ItemMetadata { ItemId = 50, Name = "Old Earrings", IsEquippable = true, EquipLevel = 90, IsArmoireEligible = true, VendorSellPrice = 10 };
 
-        // Ownership missing for an equippable item -> unknown ownership -> blocked.
+        // Missing ownership evidence does not prevent review of an Armoire-eligible item.
         var unknown = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, null, null, null, rules);
-        Assert.False(unknown.IsAllowed);
-        Assert.Equal(DestructiveSafetyStatus.UnknownOwnership, unknown.Status);
+        Assert.True(unknown.IsAllowed);
+        Assert.Equal(DestructiveSafetyStatus.SafeCandidateForReview, unknown.Status);
 
         // Confirmed stored copy in Glamour Dresser -> allowed for further review.
         var storedOwnership = new OwnershipAssessment
@@ -158,13 +158,13 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             OverallStatus = OwnershipStatus.Owned,
             HighestConfidence = OwnershipConfidence.Verified,
             Flags = OwnershipFlags.AlreadyOwned,
-            Evidences = [new OwnershipEvidence(OwnershipSource.GlamourDresser, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Stored.")],
+            Evidences = [new OwnershipEvidence(OwnershipSource.Armoire, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Stored.")],
         };
         var stored = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, storedOwnership, null, null, rules);
         Assert.True(stored.IsAllowed);
         Assert.Equal(DestructiveSafetyStatus.StoredCopyConfirmed, stored.Status);
 
-        // Confirmed not stored, unknown reacquisition -> blocked as manual review.
+        // Confirmed not stored, unknown reacquisition stays available for review.
         var notStoredOwnership = new OwnershipAssessment
         {
             ItemId = 50,
@@ -172,10 +172,11 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             OverallStatus = OwnershipStatus.NotOwned,
             HighestConfidence = OwnershipConfidence.Verified,
             Flags = OwnershipFlags.None,
-            Evidences = [new OwnershipEvidence(OwnershipSource.GlamourDresser, OwnershipStatus.NotOwned, OwnershipConfidence.Verified, "Not stored.")],
+            Evidences = [new OwnershipEvidence(OwnershipSource.Armoire, OwnershipStatus.NotOwned, OwnershipConfidence.Verified, "Not stored.")],
         };
         var notEasy = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, notStoredOwnership, null, null, rules);
-        Assert.False(notEasy.IsAllowed);
+        Assert.True(notEasy.IsAllowed);
+        Assert.Equal(DestructiveSafetyStatus.SafeCandidateForReview, notEasy.Status);
 
         // Verified repeatable vendor acquisition -> allowed.
         rules.Reacquisition.VerifiedEasyItemIds.Add(50);
@@ -193,13 +194,13 @@ public sealed class AdvisorIntelligenceTests : IDisposable
     }
 
     [Fact]
-    public void DestructionSafety_BlocksStaleOrUnverifiedOwnership()
+    public void DestructionSafety_CachedOrUnknownOwnershipDoesNotLock()
     {
         var safety = new DestructiveActionSafetyService();
         var rules = new RuleSettings();
         var container = MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, DateTimeOffset.UtcNow, []).Snapshot;
         var item = MakeStack("player:inventory", "Inventory1", 0, 55, 1, DateTimeOffset.UtcNow);
-        var meta = new ItemMetadata { ItemId = 55, Name = "Old Helm", IsEquippable = true, VendorSellPrice = 10 };
+        var meta = new ItemMetadata { ItemId = 55, Name = "Old Helm", IsEquippable = true, EquipLevel = 90, IsArmoireEligible = true, VendorSellPrice = 10 };
 
         var cached = new OwnershipAssessment
         {
@@ -208,11 +209,11 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             OverallStatus = OwnershipStatus.NotOwned,
             HighestConfidence = OwnershipConfidence.Cached,
             Flags = OwnershipFlags.None,
-            Evidences = [new OwnershipEvidence(OwnershipSource.GlamourDresser, OwnershipStatus.NotOwned, OwnershipConfidence.Cached, "Cached scan.")],
+            Evidences = [new OwnershipEvidence(OwnershipSource.Armoire, OwnershipStatus.NotOwned, OwnershipConfidence.Cached, "Cached scan.")],
         };
         var stale = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, cached, null, null, rules);
-        Assert.False(stale.IsAllowed);
-        Assert.Equal(DestructiveSafetyStatus.UnknownOwnership, stale.Status);
+        Assert.True(stale.IsAllowed);
+        Assert.Equal(DestructiveSafetyStatus.SafeCandidateForReview, stale.Status);
 
         var cachedStored = new OwnershipAssessment
         {
@@ -221,11 +222,36 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             OverallStatus = OwnershipStatus.Owned,
             HighestConfidence = OwnershipConfidence.Verified,
             Flags = OwnershipFlags.AlreadyOwned,
-            Evidences = [new OwnershipEvidence(OwnershipSource.GlamourDresser, OwnershipStatus.Owned, OwnershipConfidence.Cached, "Cached stored copy.")],
+            Evidences = [new OwnershipEvidence(OwnershipSource.Armoire, OwnershipStatus.Owned, OwnershipConfidence.Cached, "Cached stored copy.")],
         };
         var unverifiedCopy = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, cachedStored, null, null, rules);
-        Assert.False(unverifiedCopy.IsAllowed);
-        Assert.Equal(DestructiveSafetyStatus.UnknownOwnership, unverifiedCopy.Status);
+        Assert.True(unverifiedCopy.IsAllowed);
+        Assert.Equal(DestructiveSafetyStatus.StoredCopyConfirmed, unverifiedCopy.Status);
+    }
+
+    [Fact]
+    public void DestructionSafety_GlamourDresserEvidenceIsAdvisoryOnly()
+    {
+        var safety = new DestructiveActionSafetyService();
+        var rules = new RuleSettings();
+        rules.Reacquisition.VerifiedEasyItemIds.Add(56);
+        var container = MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, DateTimeOffset.UtcNow, []).Snapshot;
+        var item = MakeStack("player:inventory", "Inventory1", 0, 56, 1, DateTimeOffset.UtcNow);
+        var meta = new ItemMetadata { ItemId = 56, Name = "Level 90 Coat", IsEquippable = true, EquipLevel = 90, VendorSellPrice = 10 };
+        var ownership = new OwnershipAssessment
+        {
+            ItemId = 56,
+            IdentityKey = "stack:56:0",
+            OverallStatus = OwnershipStatus.Unknown,
+            HighestConfidence = OwnershipConfidence.Unverified,
+            Flags = OwnershipFlags.None,
+            Evidences = [new OwnershipEvidence(OwnershipSource.GlamourDresser, OwnershipStatus.Unknown, OwnershipConfidence.Unverified, "Dresser scan unavailable.")],
+        };
+
+        var result = safety.Evaluate(DestructiveActionKind.NpcSale, item, container, meta, ownership, null, null, rules);
+
+        Assert.True(result.IsAllowed);
+        Assert.Equal(DestructiveSafetyStatus.ReacquisitionVerified, result.Status);
     }
 
     [Fact]

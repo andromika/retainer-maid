@@ -115,7 +115,7 @@ public sealed class OwnershipServiceTests : IDisposable
         var t0 = new DateTimeOffset(2026, 12, 18, 8, 0, 0, TimeSpan.Zero);
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
         {
-            [500] = new() { ItemId = 500, Name = "Glam Top", StackSize = 1, EquipLevel = 1, IsUntradable = false },
+            [500] = new() { ItemId = 500, Name = "Glam Top", StackSize = 1, EquipLevel = 90, IsEquippable = true, IsUntradable = false },
         });
 
         var probe = new FakeOwnershipProbe

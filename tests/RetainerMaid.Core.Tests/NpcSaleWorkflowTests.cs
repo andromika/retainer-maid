@@ -36,7 +36,7 @@ public sealed class NpcSaleWorkflowTests : IDisposable
     }
 
     [Fact]
-    public void CandidateFilter_HardBlocksProtectedEquippedGearsetMarketZeroGilUnresolvedAndNonPlayerItems()
+    public void CandidateFilter_HardBlocksProtectedEquippedGearsetMarketZeroGilAndNonPlayerItems()
     {
         var now = DateTimeOffset.UtcNow;
         var playerContainer = MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, now, []);
@@ -105,7 +105,7 @@ public sealed class NpcSaleWorkflowTests : IDisposable
         Assert.True(zeroRes.IsBlocked);
         Assert.Contains("0 gil", zeroRes.BlockReason);
 
-        // Unresolved ownership (unknown UnlockState)
+        // Unknown collectible unlock data is advisory and does not lock a sale review.
         var unresolvedOwn = new OwnershipAssessment
         {
             ItemId = 4,
@@ -119,8 +119,7 @@ public sealed class NpcSaleWorkflowTests : IDisposable
             playerContainer, MakeStack("player:inventory", "Inventory1", 3, 4, 1, false, now), minionMeta,
             new MarketPriceEvaluation { ItemId = 4, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, Record = new MarketPriceRecord { ItemId = 4, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 100, FetchedAtUtc = now } },
             MakeDecision(4, ItemDisposition.PrepareForNpcSale), unresolvedOwn, null, settings);
-        Assert.True(unresRes.IsBlocked);
-        Assert.Contains("Unresolved", unresRes.BlockReason);
+        Assert.False(unresRes.IsBlocked);
 
         // Missing market data on tradable item
         var missingMktRes = NpcSaleCandidateService.EvaluateItem(

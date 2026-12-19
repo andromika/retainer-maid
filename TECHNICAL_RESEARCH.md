@@ -81,6 +81,14 @@ Per `design-doc.md` §3, prior-art projects (Allagan Tools, AutoRetainer, BladUI
 
 ## 4. Recommended Implementation Approach
 
+### Appraisal gear bands
+
+The default ruleset stores current gear, endgame, and endgame raid item-level bands in
+`src/RetainerMaid.Core/InventoryHeuristicEngine/retainer_maid_rules.default.json` under
+`appraisalThresholds` (currently 770, 780, and 790). Update these values when a new gear
+cycle changes the thresholds. `LevelEquip > 1` is gear; `LevelEquip == 1` is true glamour.
+Glamour Dresser duplicate handling is informational advisory only and must remain gear-only.
+
 1. **Strict Assembly Separation**: Keep `RetainerMaid.Core` (`net10.0`) completely independent of Dalamud, `FFXIVClientStructs`, and ImGui so rules, disposition, planning, SQLite persistence, and simulation tests run fast via `dotnet test` without launching the game.
 2. **Conservative Live-Read Guarding**: Never overwrite persisted SQLite snapshots unless a container is verified live-loaded in memory (`IsLoaded` + active retainer check for retainers).
 3. **Explicit Unknowns**: Represent unscanned/unavailable containers and missing metadata explicitly (`SnapshotFreshness.Unknown`, `ContainerAccess.Unknown`) rather than inferring emptiness.

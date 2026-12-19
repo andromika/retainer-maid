@@ -154,6 +154,12 @@ public sealed class SettingsWindow
 
         foreach (var (drawer, icon, label) in drawers)
         {
+            var estimatedWidth = ImGui.CalcTextSize(label).X + MaidIcon.CalcSize(icon).X + (34f * s.Scale);
+            if (ImGui.GetCursorPosX() > 0f
+                && ImGui.GetCursorPosX() + estimatedWidth > ImGui.GetWindowContentRegionMax().X - (8f * s.Scale))
+            {
+                ImGui.NewLine();
+            }
             var clicked = _activeDrawer == drawer
                 ? MaidButton.Primary(icon, label, theme, id: $"drawer_{drawer}")
                 : MaidButton.Neutral(icon, label, theme, id: $"drawer_{drawer}");

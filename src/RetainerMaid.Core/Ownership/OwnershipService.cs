@@ -154,7 +154,7 @@ public sealed class OwnershipService : IOwnershipService
             }
 
             // 4. Glamour Dresser check
-            if (meta is not null && (meta.EquipLevel > 0 || meta.UiCategoryId != 0) && glamourDresserIds is not null)
+            if (meta is { IsEquippable: true, EquipLevel: > 1 } && glamourDresserIds is not null)
             {
                 if (glamourDresserIds.Contains(item.ItemId))
                 {
@@ -168,7 +168,7 @@ public sealed class OwnershipService : IOwnershipService
                             : $"Present in Glamour Dresser (cached {glamourCachedAt:yyyy-MM-dd HH:mm} UTC)."));
                 }
             }
-            else if (glamourDresserIds is null && meta is { IsUnique: true } or { EquipLevel: > 0 })
+            else if (glamourDresserIds is null && (meta is { IsEquippable: true, EquipLevel: > 1 } or { IsUnique: true, EquipLevel: > 1 }))
             {
                 evidences.Add(new OwnershipEvidence(
                     OwnershipSource.GlamourDresser,

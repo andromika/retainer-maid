@@ -15,6 +15,11 @@ A compilable, loadable Dalamud API 15 **read-only inventory scanner and dashboar
 
 ## Milestone Roadmap
 
+### Implementation Heads-Up — ID-Free Inventory Heuristics
+- `Core/InventoryHeuristicEngine/` currently contains the standalone heuristic engine and its default/schema JSON ruleset. Wire this into the plugin as soon as the needed integration points are available: add safe default/user ruleset loading and export/reload; hydrate its metadata from Lumina and live game state without hardcoded static Item IDs; request Universalis metrics asynchronously; build its storage profile from the scanner; then connect its assignments and hard-lock safety checks to organizer planning and the double-confirmed NPC sale flow.
+- Preserve `HardLocked` items from all auto-sell/discard paths, and keep Lumina pre-indexing lightweight on the framework thread. The ruleset is an additive classification/appraisal layer alongside existing services until integrated; do not silently replace existing disposition or planning behavior before parity and safety checks are established.
+- Track integration and tests against the original request: 113 native UI category mappings, 26 split rules, cascade `2 > 3 > 4 > 8 > 9 > 10`, premium saddlebag routing, occupancy spillover, and pre-expiry pullbacks for paid retainers.
+
 ### M1 — Read-Only Inventory Foundation *(Current Milestone)*
 - **Deliverables**: Solution structure (`Core`, `Plugin`, `Core.Tests`), container/snapshot/identity domain models, SQLite persistence (`SqliteSnapshotRepository`), `InventorySnapshotService`, `DalamudInventoryAdapter`, `LuminaItemNameResolver`, read-only `DashboardWindow`, unit & SQLite tests.
 - **Acceptance Criteria**:

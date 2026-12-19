@@ -51,17 +51,19 @@ public static class RecommendationCard
         toggleAffected = false;
 
         using var card = MaidPanel.BeginCard($"##rec_{model.Id}", theme, Vector2.Zero, border: true);
-
+        // A little more room keeps the book-like recommendation cards readable while
+        // preserving the item route as the visual centerpiece.
         MaidBadge.Draw(model.CategoryIcon, model.CategoryBadge, model.AccentColor, theme);
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextPrimary, model.Title);
-        ImGui.Spacing();
-
-        ImGui.TextColored(model.AccentColor, model.ActionLabel.ToUpperInvariant());
-        using (ImRaii.TextWrapPos(0f))
+        var actionWidth = ImGui.CalcTextSize(model.ActionLabel).X;
+        var remain = ImGui.GetContentRegionAvail().X;
+        if (remain > actionWidth + 12f * s.Scale)
         {
-            ImGui.TextColored(p.TextPrimary, model.Description);
+            ImGui.SameLine(ImGui.GetCursorPosX() + remain - actionWidth);
         }
+        ImGui.TextColored(model.AccentColor, model.ActionLabel);
+        ImGui.Spacing();
 
         // [Item] [Location] -> [Destination], kept on one horizontal row.
         var hasMoved = false;
@@ -103,22 +105,28 @@ public static class RecommendationCard
             MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, model.DestinationText);
         }
 
+        ImGui.Spacing();
+        // Metrics form their own quiet ledger row rather than crowding the item route.
         if (!string.IsNullOrWhiteSpace(model.QuantityText))
         {
+            ImGui.SameLine(0, 18f * s.Scale);
             ImGui.TextColored(p.TextSecondary, model.QuantityText);
         }
-
         if (!string.IsNullOrWhiteSpace(model.SlotsImpactText))
         {
-            ImGui.TextColored(model.AccentColor, model.SlotsImpactText.ToUpperInvariant());
+            ImGui.SameLine(0, 16f * s.Scale);
+            ImGui.TextColored(model.AccentColor, model.SlotsImpactText);
         }
-
         if (!string.IsNullOrWhiteSpace(model.SlotDetailText))
         {
-            using (ImRaii.TextWrapPos(0f))
-            {
-                ImGui.TextColored(p.TextMuted, model.SlotDetailText!);
-            }
+            ImGui.SameLine(0, 16f * s.Scale);
+            ImGui.TextColored(p.TextMuted, model.SlotDetailText!);
+        }
+
+        using (ImRaii.TextWrapPos(0f))
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(p.TextSecondary, model.Description);
         }
 
         if (!string.IsNullOrWhiteSpace(model.Warning))
@@ -180,10 +188,14 @@ public static class RecommendationCard
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(model.ActionButtonLabel)
-            && MaidButton.Small($"{model.ActionButtonLabel}##act_{model.Id}", theme, active: true))
+        if (!string.IsNullOrWhiteSpace(model.ActionButtonLabel))
         {
-            clicked = true;
+            var label = model.ActionButtonLabel!;
+            var width = ImGui.CalcTextSize(label).X + 20f * s.Scale;
+            var avail = ImGui.GetContentRegionAvail().X;
+            ImGui.Spacing();
+            if (avail > width + 12f * s.Scale) ImGui.SameLine(ImGui.GetCursorPosX() + avail - width);
+            if (MaidButton.Small($"{label}##act_{model.Id}", theme, active: true)) clicked = true;
         }
 
         return clicked;

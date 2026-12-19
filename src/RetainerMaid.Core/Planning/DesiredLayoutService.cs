@@ -238,6 +238,24 @@ public sealed class DesiredLayoutService
             movingStacks.Add((key, found.Container, found.Stack, meta));
         }
 
+        // Resolve occupied-slot drops against the current visual layout before capacity or
+        // unique-item checks. A one-stack drop is either a valid stack merge or a position swap.
+        var previousSlots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
+        if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
+        {
+            var occupiedDrop = TryHandleOccupiedSlotDrop(
+                movingStacks[0].SlotKey,
+                movingStacks[0].Stack,
+                movingStacks[0].Meta,
+                targetContainerId,
+                preferredTargetLinearSlot.Value,
+                placementsByKey,
+                previousSlots,
+                nowUtc);
+            if (occupiedDrop is not null)
+                return occupiedDrop;
+        }
+
         // Check FFXIV Unique-item constraint within target container
         var plannedItemsInTarget = _currentPlan.Layout.Placements
             .Where(p => string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal))
@@ -306,7 +324,6 @@ public sealed class DesiredLayoutService
 
         // Commit edit to desired layout with Undo recording. Preserve the current visual order
         // before the move so the recompute never sorts the layout.
-        var previousSlots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
         CaptureManualOrderFromPlan(previousSlots);
         RecordUndoSnapshot();
         UpdateManualOrderForMove(
@@ -372,6 +389,137 @@ public sealed class DesiredLayoutService
             : $"{movingStacks.Count} stacks";
 
         return DesiredLayoutEditResult.Ok($"Moved {countLabel} to {targetSnap.DisplayName}.", updatedPlan);
+    }
+
+    private DesiredLayoutEditResult? TryHandleOccupiedSlotDrop(
+        string movingKey,
+        ItemStack movingStack,
+        ItemMetadata? movingMeta,
+        string targetContainerId,
+        int targetSlot,
+        IReadOnlyDictionary<string, PlannedItemPlacement> placementsByKey,
+        IReadOnlyDictionary<string, int> previousSlots,
+        DateTimeOffset nowUtc)
+    {
+        if (!placementsByKey.TryGetValue(movingKey, out var movingPlacement)
+            || movingPlacement.ConsolidateIntoSlotKey is not null
+            || !previousSlots.TryGetValue(movingKey, out var movingCurrentSlot))
+            return null;
+
+        var occupied = _currentPlan!.Layout.Placements
+            .Where(p => string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal)
+                && p.ConsolidateIntoSlotKey is null)
+            .Select(p => (Placement: p, Key: PlannedSlotLayout.KeyOf(p)))
+            .FirstOrDefault(x => x.Key != movingKey && previousSlots.GetValueOrDefault(x.Key, -1) == targetSlot);
+
+        if (occupied.Placement is null)
+            return null;
+
+        var occupiedKey = occupied.Key;
+        if (IsStackProtected(occupiedKey) || occupied.Placement.IsProtected)
+        {
+            return DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.ProtectedItem,
+                "Cannot drop onto a protected stack. Unlock it before swapping or combining items.");
+        }
+
+        var occupiedStack = occupied.Placement.OriginalStack;
+        var occupiedMeta = _metadataService!.GetItemMetadata(occupiedStack.ItemId);
+        var maxStack = Math.Max(1, movingMeta?.StackSize ?? 1);
+        var identity = new InventoryIdentityService();
+        var canStack = movingMeta?.IsUnique != true
+            && occupiedMeta?.IsUnique != true
+            && identity.CanStackTogether(movingStack, occupiedStack, maxStack);
+
+        if (canStack)
+        {
+            if (movingStack.Quantity + occupiedStack.Quantity > maxStack)
+            {
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.InvalidSlotIndex,
+                    $"These stacks exceed the maximum stack size of {maxStack}; no items were moved.");
+            }
+
+            CaptureManualOrderFromPlan(previousSlots);
+            RecordUndoSnapshot();
+            SetManualOverride(movingKey, movingStack, movingMeta, targetContainerId, targetSlot, nowUtc);
+            SetManualOverride(occupiedKey, occupiedStack, occupiedMeta, targetContainerId, targetSlot, nowUtc);
+            UpdateManualOrderForMove([movingKey], targetContainerId, targetSlot, previousSlots);
+            PersistOverrides(nowUtc);
+            PersistManualOrder(nowUtc);
+            var mergedPlan = RecomputePlan(nowUtc, sortPlacements: false);
+            return DesiredLayoutEditResult.Ok(
+                $"Combined {movingMeta?.Name ?? $"Item #{movingStack.ItemId}"} into the occupied stack.",
+                mergedPlan);
+        }
+
+        // Swap the two displayed positions. Pin both sides so a planner recompute cannot
+        // compact or reorder the rest of either container.
+        CaptureManualOrderFromPlan(previousSlots);
+        RecordUndoSnapshot();
+        SetManualOverride(movingKey, movingStack, movingMeta, targetContainerId, targetSlot, nowUtc);
+        SetManualOverride(
+            occupiedKey,
+            occupiedStack,
+            occupiedMeta,
+            movingPlacement.TargetContainerId,
+            movingCurrentSlot,
+            nowUtc);
+
+        foreach (var order in _manualOrder.Values)
+        {
+            order.RemoveAll(k => k == movingKey || k == occupiedKey);
+        }
+        InsertManualOrderAtSlot(targetContainerId, movingKey, targetSlot, previousSlots);
+        InsertManualOrderAtSlot(movingPlacement.TargetContainerId, occupiedKey, movingCurrentSlot, previousSlots);
+
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        var swappedPlan = RecomputePlan(nowUtc, sortPlacements: false);
+        return DesiredLayoutEditResult.Ok(
+            $"Swapped {movingMeta?.Name ?? $"Item #{movingStack.ItemId}"} with {occupiedMeta?.Name ?? $"Item #{occupiedStack.ItemId}"}.",
+            swappedPlan);
+    }
+
+    private void SetManualOverride(
+        string key,
+        ItemStack stack,
+        ItemMetadata? meta,
+        string targetContainerId,
+        int targetSlot,
+        DateTimeOffset nowUtc)
+    {
+        _activeOverrides.TryGetValue(key, out var previous);
+        _activeOverrides[key] = new StackLayoutOverride
+        {
+            OriginSlotKey = key,
+            IdentityKey = ComputeCanonicalIdentity(stack, meta),
+            ItemId = stack.ItemId,
+            IsHq = stack.IsHq,
+            LastKnownQuantity = stack.Quantity,
+            TargetContainerId = targetContainerId,
+            PreferredTargetLinearSlot = targetSlot,
+            IsProtectedOverride = previous?.IsProtectedOverride,
+            IsAmbiguous = false,
+            AmbiguityReason = null,
+            UpdatedAtUtc = nowUtc,
+        };
+    }
+
+    private void InsertManualOrderAtSlot(
+        string containerId,
+        string slotKey,
+        int targetSlot,
+        IReadOnlyDictionary<string, int> previousSlots)
+    {
+        if (!_manualOrder.TryGetValue(containerId, out var order))
+        {
+            order = [];
+            _manualOrder[containerId] = order;
+        }
+
+        var index = order.FindIndex(key => previousSlots.TryGetValue(key, out var slot) && slot > targetSlot);
+        order.Insert(index < 0 ? order.Count : index, slotKey);
     }
 
     /// <summary>

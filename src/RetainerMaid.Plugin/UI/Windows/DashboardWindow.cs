@@ -125,11 +125,17 @@ public sealed class DashboardWindow
 
         var metrics = ComputeMetrics(state, _plan);
 
-        // 1. Contextual Welcome & Mascot Status Banner (never reassuring when critical warnings exist!)
+        // 1. Compact page context; reserve the mascot for empty states and important alerts.
         var (mood, headline, detail, headlineCol) = ChooseContextualGreeting(state, _plan, metrics);
-        MaidPanel.DrawMascotCallout("##DashWelcome", theme, _assets, mood, headline, detail, headlineCol);
-
-        ImGui.Spacing();
+        ImGui.TextColored(p.TextPrimary, "Storage dashboard");
+        ImGui.SameLine(0, 10f * s.Scale);
+        ImGui.TextColored(p.TextMuted, $"{state.CharacterName} @ {state.HomeWorld}");
+        var hasCritical = _plan is not null && (!_plan.Validation.IsValid || !_plan.MoveGraph.IsFeasible);
+        if (hasCritical || metrics.StaleContainers > 0 || metrics.UnavailableWithItems > 0 || _ambiguousOverrideCount > 0)
+        {
+            ImGui.Spacing();
+            MaidPanel.DrawMascotCallout("##DashAlert", theme, _assets, mood, headline, detail, headlineCol);
+        }
 
         // Quick operational actions bar
         if (MaidButton.Secondary("Scan Accessible Containers", theme))
@@ -250,7 +256,7 @@ public sealed class DashboardWindow
             : "N/A";
         DrawMetricCard(
             "##mc1",
-            "INDEXED ITEMS",
+            "Indexed items",
             $"{m.TotalIndexedStacks:N0} stacks",
             $"{m.TotalQuantity:N0} total units indexed",
             p.AccentPrimary,
@@ -260,7 +266,7 @@ public sealed class DashboardWindow
         ImGui.TableNextColumn();
         DrawMetricCard(
             "##mc2",
-            "OCCUPIED STORAGE",
+            "Occupied storage",
             $"{pctStr} ({m.WritableOccupiedSlots}/{m.TotalWritableCapacity})",
             $"{m.AvailableWritableSlots:N0} free writable slots (+{m.ReadOnlyOccupiedSlots} armoury/eq)",
             m.AvailableWritableSlots < 15 ? MaidColors.StatusReview : MaidColors.StatusFresh,
@@ -270,7 +276,7 @@ public sealed class DashboardWindow
         ImGui.TableNextColumn();
         DrawMetricCard(
             "##mc3",
-            "ITEMS TO ORGANIZE",
+            "Items to organize",
             $"{m.MisplacedMoves + m.Consolidations:N0}",
             $"{m.MisplacedMoves} relocations • {m.Consolidations} consolidations (-{m.SlotsFreed} slots)",
             p.AccentSecondary,
@@ -288,7 +294,7 @@ public sealed class DashboardWindow
             : $"Vendor value: {m.EstimatedVendorGil:N0}g";
         DrawMetricCard(
             "##mc4",
-            "ESTIMATED VALUATION",
+            "Estimated valuation",
             marketHeadline,
             marketSub,
             m.UnpricedTradableStacks > 0 ? MaidColors.StatusCached : p.AccentGold,
@@ -299,7 +305,7 @@ public sealed class DashboardWindow
         var attCount = m.RequiresReviewCount + m.DuplicateCandidates + _ambiguousOverrideCount;
         DrawMetricCard(
             "##mc5",
-            "REQUIRES ATTENTION",
+            "Requires attention",
             attCount.ToString("N0"),
             $"{m.DuplicateCandidates} duplicate(s) • {m.RequiresReviewCount} review/unknown",
             attCount > 0 ? MaidColors.StatusReview : MaidColors.StatusFresh,
@@ -309,7 +315,7 @@ public sealed class DashboardWindow
         ImGui.TableNextColumn();
         DrawMetricCard(
             "##mc6",
-            "SNAPSHOT FRESHNESS",
+            "Snapshot freshness",
             $"{m.FreshContainers} Fresh / {m.CachedContainers} Cached",
             $"{m.StaleContainers} Stale • {m.UnknownContainers} Unscanned",
             m.StaleContainers > 0 ? MaidColors.StatusStale : MaidColors.StatusFresh,

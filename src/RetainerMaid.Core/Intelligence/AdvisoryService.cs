@@ -128,6 +128,7 @@ public sealed class AdvisoryService
                 // Glamour Dresser storage / duplicate advisory.
                 if (meta is not null
                     && meta.IsEquippable
+                    && meta.EquipLevel > 1
                     && !meta.IsArmoireEligible
                     && (decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true
                         || (!isProtectedOrEquipped && decision?.Action == ItemDisposition.AdvisoryOnly)))

@@ -336,7 +336,8 @@ public sealed class StorageOptimizationRuleEvaluator : IRuleEvaluator
             reasons.Add("eligible for Armoire storage");
         }
 
-        if (context.Ownership?.Evidences.Any(e => e.Source == OwnershipSource.GlamourDresser && e.Status == OwnershipStatus.Owned) == true
+        if (meta is { IsEquippable: true, EquipLevel: > 1 }
+            && context.Ownership?.Evidences.Any(e => e.Source == OwnershipSource.GlamourDresser && e.Status == OwnershipStatus.Owned) == true
             && context.Container.Type != ContainerType.GlamourDresser)
         {
             tags.Add(ClassificationTags.GlamourDresserDuplicate);

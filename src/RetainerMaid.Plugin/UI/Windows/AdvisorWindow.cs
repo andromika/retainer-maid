@@ -204,15 +204,30 @@ public sealed class AdvisorWindow
 
         foreach (var (tab, label) in tabs)
         {
+            var estimatedWidth = ImGui.CalcTextSize(label).X + (28f * theme.Style.Scale);
+            if (ImGui.GetCursorPosX() > 0f
+                && ImGui.GetCursorPosX() + estimatedWidth > ImGui.GetWindowContentRegionMax().X - (6f * theme.Style.Scale))
+            {
+                ImGui.NewLine();
+            }
             if (MaidButton.Small($"{label}##advt_{tab}", theme, active: _selectedTab == tab))
             {
                 _selectedTab = tab;
             }
-            ImGui.SameLine();
+            ImGui.SameLine(0, 4f * theme.Style.Scale);
         }
 
-        ImGui.SetNextItemWidth(210f * theme.Style.Scale);
+        ImGui.NewLine();
+        ImGui.SetNextItemWidth(MathF.Min(280f * theme.Style.Scale, ImGui.GetContentRegionAvail().X));
         ImGui.InputTextWithHint("##AdvSearch", "Filter ledger...", ref _searchQuery, 128);
+        if (!string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            if (MaidButton.Small("Clear##clearAdvSearch", theme))
+            {
+                _searchQuery = string.Empty;
+            }
+        }
     }
 
     private static bool MatchesTab(AdvisorFilterTab itemTab, AdvisorFilterTab activeTab)

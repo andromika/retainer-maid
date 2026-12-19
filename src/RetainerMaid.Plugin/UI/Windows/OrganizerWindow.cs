@@ -183,9 +183,7 @@ public sealed class OrganizerWindow
                     {
                         if (i > 0)
                         {
-                            ImGui.Spacing();
-                            MaidPanel.DrawLaceSeparator(theme);
-                            ImGui.Spacing();
+                            ImGui.Dummy(new Vector2(0, (s.Density == MaidUiDensity.Compact ? 3f : 6f) * s.Scale));
                         }
 
                         InventoryGrid.DrawContainerCompartment(

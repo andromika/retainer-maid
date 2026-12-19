@@ -30,13 +30,7 @@ public static class MaidPanel
     public static void DrawSectionHeader(string title, MaidTheme theme, string? rightText = null, bool goldHighlight = false)
     {
         var p = theme.Palette;
-        if (theme.ShowDecorations)
-        {
-            MaidIcon.Draw(goldHighlight ? FontAwesomeIcon.Gem : FontAwesomeIcon.Heart, goldHighlight ? p.AccentGold : p.AccentPrimary);
-            ImGui.SameLine(0, 6f * theme.Style.Scale);
-        }
-
-        ImGui.TextColored(p.TextPrimary, title);
+        ImGui.TextColored(goldHighlight ? p.AccentGold : p.TextPrimary, title);
 
         if (!string.IsNullOrWhiteSpace(rightText))
         {
@@ -60,41 +54,14 @@ public static class MaidPanel
         var s = theme.Style.Scale;
         var pos = ImGui.GetCursorScreenPos();
         var width = MathF.Max(24f, ImGui.GetContentRegionAvail().X);
-        var height = theme.ShowDecorations ? 8f * s : 4f * s;
+        var height = 4f * s;
 
         ImGui.Dummy(new Vector2(width, height));
         var drawList = ImGui.GetWindowDrawList();
         var midY = pos.Y + (height * 0.5f);
         var lineCol = MaidColors.ToU32(p.Separator);
 
-        if (!theme.ShowDecorations)
-        {
-            drawList.AddLine(new Vector2(pos.X, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
-            return;
-        }
-
-        var center = pos.X + (width * 0.5f);
-        var gap = 14f * s;
-        if (width > gap * 3f)
-        {
-            drawList.AddLine(new Vector2(pos.X, midY), new Vector2(center - gap, midY), lineCol, 1f);
-            drawList.AddLine(new Vector2(center + gap, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
-
-            var laceCol = MaidColors.ToU32(p.LaceAccent);
-            var r = MathF.Max(1.5f, 2.2f * s);
-            drawList.AddQuadFilled(
-                new Vector2(center, midY - r),
-                new Vector2(center + r, midY),
-                new Vector2(center, midY + r),
-                new Vector2(center - r, midY),
-                laceCol);
-            drawList.AddCircleFilled(new Vector2(center - (gap * 0.55f), midY), MathF.Max(1f, 1.2f * s), laceCol);
-            drawList.AddCircleFilled(new Vector2(center + (gap * 0.55f), midY), MathF.Max(1f, 1.2f * s), laceCol);
-        }
-        else
-        {
-            drawList.AddLine(new Vector2(pos.X, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
-        }
+        drawList.AddLine(new Vector2(pos.X, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
     }
 
     /// <summary>

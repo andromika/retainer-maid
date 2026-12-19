@@ -258,20 +258,20 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.Equal(1, initialSlots["retainer:1|RetainerPage1|2"]);
         Assert.Equal(2, initialSlots["retainer:1|RetainerPage1|0"]);
 
-        // Manual move is immediate and preserves the current layout without sorting.
+        // Dropping on an occupied slot swaps the two stacks without sorting others.
         var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 0, now.AddMilliseconds(100));
         Assert.True(move.Accepted);
         var movedSlots = PlannedSlotLayout.Compute(move.UpdatedPlan!.Layout, state);
         Assert.Equal(0, movedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(1, movedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(2, movedSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, movedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, movedSlots["retainer:1|RetainerPage1|2"]);
 
         // A snapshot/UI refresh does not sort.
         var refreshed = service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now.AddMilliseconds(200));
         var refreshedSlots = PlannedSlotLayout.Compute(refreshed.Layout, state);
         Assert.Equal(0, refreshedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(1, refreshedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(2, refreshedSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, refreshedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, refreshedSlots["retainer:1|RetainerPage1|2"]);
 
         // Undo restores the exact previous sorted arrangement without sorting.
         var undo = service.Undo(now.AddMilliseconds(300));
@@ -286,8 +286,8 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.True(redo.Accepted);
         var redoneSlots = PlannedSlotLayout.Compute(redo.UpdatedPlan!.Layout, state);
         Assert.Equal(0, redoneSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(1, redoneSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(2, redoneSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, redoneSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, redoneSlots["retainer:1|RetainerPage1|2"]);
 
         // Reopening the plugin restores persisted manual ordering without sorting.
         var reopened = new DesiredLayoutService(repository: _repository);
@@ -302,8 +302,8 @@ public sealed class OrganizerInteractionTests : IDisposable
             loadedLayoutOrder: _repository.LoadLayoutOrder(42));
         var reopenedSlots = PlannedSlotLayout.Compute(reopenedPlan.Layout, state);
         Assert.Equal(0, reopenedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(1, reopenedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(2, reopenedSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, reopenedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, reopenedSlots["retainer:1|RetainerPage1|2"]);
     }
 
     [Fact]
@@ -387,6 +387,56 @@ public sealed class OrganizerInteractionTests : IDisposable
         // The two unprotected items are sorted again (AAA 101 before ZZZ 100).
         Assert.True(slots["retainer:1|RetainerPage1|1"] < slots["retainer:1|RetainerPage1|0"]);
     }
+
+    [Fact]
+    public void DropOnMatchingStackableItem_CombinesAtOccupiedSlot()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var first = MakeStack("retainer:1", "RetainerPage1", 0, 100, 5, identityKey: "stack:100:0");
+        var second = MakeStack("retainer:1", "RetainerPage1", 1, 100, 5, identityKey: "stack:100:0");
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [first, second], retainerId: 1),
+        ]);
+        var overrides = new Dictionary<string, StackLayoutOverride>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeSlotOverride(first, 0),
+            ["retainer:1|RetainerPage1|1"] = MakeSlotOverride(second, 1),
+        };
+        var service = new DesiredLayoutService();
+        service.SynchronizeState(
+            state,
+            metadata,
+            new Dictionary<string, DispositionDecision>
+            {
+                ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+                ["retainer:1|RetainerPage1|1"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            },
+            EmptyItemOverrides(),
+            new PlanningSettings(),
+            now,
+            loadedOverrides: overrides);
+
+        var merge = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 1, now.AddSeconds(1));
+
+        Assert.True(merge.Accepted);
+        Assert.Contains(merge.UpdatedPlan!.Layout.Placements, p => p.ConsolidateIntoSlotKey is not null);
+        var slots = PlannedSlotLayout.Compute(merge.UpdatedPlan.Layout, state);
+        Assert.Equal(slots["retainer:1|RetainerPage1|1"], slots["retainer:1|RetainerPage1|0"]);
+    }
+
+    private static StackLayoutOverride MakeSlotOverride(ItemStack stack, int slot) => new()
+    {
+        OriginSlotKey = $"{stack.ContainerId}|{stack.SubContainerKey}|{stack.SlotIndex}",
+        IdentityKey = stack.IdentityKey,
+        ItemId = stack.ItemId,
+        IsHq = stack.IsHq,
+        LastKnownQuantity = stack.Quantity,
+        TargetContainerId = stack.ContainerId,
+        PreferredTargetLinearSlot = slot,
+        UpdatedAtUtc = DateTimeOffset.UtcNow,
+    };
 
     private static IMetadataService MakeMetadata() => new FakeMetadataService(new Dictionary<uint, ItemMetadata>
     {

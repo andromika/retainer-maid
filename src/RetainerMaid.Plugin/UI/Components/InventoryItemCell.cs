@@ -91,10 +91,12 @@ public static class InventoryItemCell
             isDropHovered = true;
             organizerState.HoverDropContainerId = container.ContainerId;
 
-            // Only an empty cell pins an exact destination slot; dropping onto an occupied cell
-            // assigns the batch to the container and lets the planner pick free slots.
-            organizerState.HoverDropLinearSlot =
-                isEmpty && organizerState.DraggingSlotKeys.Count == 1 ? cell.LinearSlotIndex : null;
+            // Single-stack drops always retain the exact hovered destination slot. The planner
+            // handles occupied cells as a merge or position swap; multi-stack drops target only
+            // the container so their relative layout remains deterministic.
+            organizerState.HoverDropLinearSlot = organizerState.DraggingSlotKeys.Count == 1
+                ? cell.LinearSlotIndex
+                : null;
         }
 
         var drawList = ImGui.GetWindowDrawList();

@@ -159,15 +159,6 @@ public sealed class NpcSaleCandidateService
                 blockReason = safety.PlayerExplanation;
             }
         }
-        else if (decision?.Action == ItemDisposition.ReviewOwnership
-                 || decision?.Classification.HasTag(ClassificationTags.Unknown) == true
-                 || (ownership is not null && ownership.Evidences.Any(e =>
-                     e.Status == OwnershipStatus.Unknown
-                     && e.Source is OwnershipSource.UnlockState or OwnershipSource.Gearset))
-                 || (meta.ItemActionType != 0 && ownership is null))
-        {
-            blockReason = "Unresolved ownership or unlock state; verify manually before selling.";
-        }
         else if (!isUntradable && priceEval is not { Reliability: MarketDataReliability.Fresh or MarketDataReliability.Cached })
         {
             blockReason = "Tradable item is missing fresh/cached market data.";

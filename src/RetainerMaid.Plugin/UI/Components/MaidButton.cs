@@ -14,32 +14,49 @@ public static class MaidButton
     public static bool Primary(string label, MaidTheme theme, Vector2 size = default)
     {
         var p = theme.Palette;
+        var s = theme.Style.Scale;
         using var c1 = ImRaii.PushColor(ImGuiCol.Button, p.AccentPrimary);
         using var c2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, p.AccentPrimaryHover);
         using var c3 = ImRaii.PushColor(ImGuiCol.ButtonActive, p.AccentPrimaryActive);
         using var c4 = ImRaii.PushColor(ImGuiCol.Text, p.TextOnAccent);
+        
+        // Adjust padding for consistent look
+        var padding = new Vector2(12f * s, 8f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         return ImGui.Button(label, size);
     }
 
     public static bool Secondary(string label, MaidTheme theme, Vector2 size = default)
     {
         var p = theme.Palette;
+        var s = theme.Style.Scale;
         using var c1 = ImRaii.PushColor(ImGuiCol.Button, MaidColors.WithAlpha(p.AccentSecondary, 0.25f));
         using var c2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, MaidColors.WithAlpha(p.AccentSecondary, 0.40f));
         using var c3 = ImRaii.PushColor(ImGuiCol.ButtonActive, MaidColors.WithAlpha(p.AccentSecondary, 0.55f));
         using var c4 = ImRaii.PushColor(ImGuiCol.Border, p.AccentSecondary);
+        
+        // Adjust padding for consistent look
+        var padding = new Vector2(12f * s, 8f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         return ImGui.Button(label, size);
     }
 
     public static bool Neutral(string label, MaidTheme theme, Vector2 size = default)
     {
-        _ = theme;
+        var s = theme.Style.Scale;
+        // Adjust padding for consistent look
+        var padding = new Vector2(12f * s, 8f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         return ImGui.Button(label, size);
     }
 
     public static bool Small(string label, MaidTheme theme, bool active = false)
     {
         var p = theme.Palette;
+        var s = theme.Style.Scale;
+        var padding = new Vector2(8f * s, 4f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
+        
         if (!active)
         {
             return ImGui.SmallButton(label);
@@ -54,10 +71,15 @@ public static class MaidButton
     public static bool Danger(string label, MaidTheme theme, Vector2 size = default)
     {
         var p = theme.Palette;
+        var s = theme.Style.Scale;
         using var c1 = ImRaii.PushColor(ImGuiCol.Button, p.DangerBg);
         using var c2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, p.DangerHovered);
         using var c3 = ImRaii.PushColor(ImGuiCol.ButtonActive, p.DangerActive);
         using var c4 = ImRaii.PushColor(ImGuiCol.Text, MaidColors.Apron);
+        
+        // Adjust padding for consistent look
+        var padding = new Vector2(12f * s, 8f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         return ImGui.Button(label, size);
     }
 
@@ -174,6 +196,10 @@ public static class MaidButton
 
     private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active)
     {
+        var s = theme.Style.Scale;
+        var padding = new Vector2(8f * s, 4f * s);
+        using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
+        
         if (!active)
         {
             return ImGui.Button(id, size);
@@ -269,13 +295,6 @@ public static class MaidButton
             MaidIcon.DrawAt(drawList, new Vector2(cursorX, iconY), icon, textColorValue);
             cursorX += iconSize.X + (8f * s);
 
-            if (isSelected && theme.ShowDecorations)
-            {
-                var heartSize = MaidIcon.CalcSize(FontAwesomeIcon.Heart);
-                MaidIcon.DrawAt(drawList, new Vector2(cursorX, iconY), FontAwesomeIcon.Heart, p.AccentPrimary);
-                cursorX += heartSize.X + (4f * s);
-            }
-
             drawList.AddText(new Vector2(cursorX, textY), textColor, label);
 
             if (!string.IsNullOrWhiteSpace(badgeText))
@@ -284,6 +303,8 @@ public static class MaidButton
                 var bx = max.X - bw - (10f * s);
                 if (bx > min.X + (90f * s))
                 {
+                    var badgeSize = ImGui.CalcTextSize(badgeText);
+                    drawList.AddRectFilled(new Vector2(bx - 4f * s, textY - 1f * s), new Vector2(bx + badgeSize.X + 4f * s, textY + fontSize + 1f * s), MaidColors.ToU32(MaidColors.WithAlpha(p.AccentSecondary, 0.20f)), theme.Style.FrameRounding);
                     drawList.AddText(new Vector2(bx, textY), MaidColors.ToU32(p.AccentSecondary), badgeText);
                 }
             }

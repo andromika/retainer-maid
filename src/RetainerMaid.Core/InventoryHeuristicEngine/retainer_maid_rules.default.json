@@ -135,7 +135,10 @@
     "v5UltraRareGil": 1000000,
     "endgameMateriaMinTier": 11,
     "overmeldMateriaMinTier": 9,
-    "cheapVendorMaxPrice": 500
+    "cheapVendorMaxPrice": 500,
+    "currentGearMinItemLevel": 770,
+    "endgameGearMinItemLevel": 780,
+    "endgameRaidGearMinItemLevel": 790
   },
   "splitRules": [
     {
@@ -191,11 +194,11 @@
       "priority": 21,
       "macroCategory": "CombatGearWeapons",
       "subCategory": "Relic / Ultimate Weapon or Gear",
-      "conditions": { "luminaRarityIn": [4] },
+      "conditions": { "isRelicOrQuestMat": true, "levelEquipGreaterThan": 1 },
       "baseRarity": 5,
       "baseValue": 5,
       "hardLock": true,
-      "targetStorage": "GlamourDresser",
+      "targetStorage": "ArmouryChest",
       "defaultAction": "HardLock"
     },
     {

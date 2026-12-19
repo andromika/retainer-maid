@@ -2,7 +2,7 @@
   "Author": "Retainer Maid Contributors",
   "Name": "Retainer Maid",
   "InternalName": "RetainerMaid",
-  "AssemblyVersion": "0.7.0.0",
+  "AssemblyVersion": "0.9.0.0",
   "Description": "FFXIV inventory intelligence, business rules, layout optimizer, interactive planner, dry-run simulator, guided mode, and verified automated movement execution (Dalamud API 15).",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,

@@ -52,7 +52,10 @@
         "v5UltraRareGil": { "type": "integer", "minimum": 0 },
         "endgameMateriaMinTier": { "type": "integer", "minimum": 1 },
         "overmeldMateriaMinTier": { "type": "integer", "minimum": 1 },
-        "cheapVendorMaxPrice": { "type": "integer", "minimum": 0 }
+        "cheapVendorMaxPrice": { "type": "integer", "minimum": 0 },
+        "currentGearMinItemLevel": { "type": "integer", "minimum": 1 },
+        "endgameGearMinItemLevel": { "type": "integer", "minimum": 1 },
+        "endgameRaidGearMinItemLevel": { "type": "integer", "minimum": 1 }
       }
     },
     "splitRules": {

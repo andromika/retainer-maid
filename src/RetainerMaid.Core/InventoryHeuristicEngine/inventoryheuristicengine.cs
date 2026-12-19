@@ -106,12 +106,29 @@ public sealed class InventoryHeuristicEngine
             Rarity: rarityTier,
             Value: valueTier,
             CompositeScore: (int)rarityTier + (int)valueTier,
-            HardLocked: hardLock || rarityTier == RarityTier.R5 || valueTier == ValueTier.V5,
+            HardLocked: hardLock,
             RecommendedAction: computedAction,
             TargetStorage: resolvedStorage,
             AssignedRetainerIndex: assignedRetainerIndex,
             RetainerRole: retainerRole,
-            CascadeTierUsed: effectiveTier);
+            CascadeTierUsed: effectiveTier)
+        {
+            ItemClass = DescribeItemClass(item, _config.AppraisalThresholds),
+        };
+    }
+
+    private static string DescribeItemClass(ItemMetadata item, AppraisalThresholds thresholds)
+    {
+        // EquipLevel 1 is cosmetic glamour; only equip-level 2+ counts as gear.
+        if (item.LevelEquip == 1)
+            return "True Glamour (Lv 1)";
+        if (item.LevelEquip <= 1)
+            return "Material / Other";
+
+        if (item.LevelItem >= thresholds.EndgameRaidGearMinItemLevel) return "Endgame Raid Gear";
+        if (item.LevelItem >= thresholds.EndgameGearMinItemLevel) return "Endgame Gear";
+        if (item.LevelItem >= thresholds.CurrentGearMinItemLevel) return "Current Gear";
+        return "Gear";
     }
 
     /// <summary>
@@ -149,7 +166,7 @@ public sealed class InventoryHeuristicEngine
         bool hardLock,
         AppraisalAction defaultAction)
     {
-        if (hardLock || rarity == RarityTier.R5)
+        if (hardLock)
             return (ValueTier.V5, AppraisalAction.HardLock);
 
         if (defaultAction is AppraisalAction.MoveToArmoire or AppraisalAction.MoveToGlamourDresser
@@ -428,7 +445,11 @@ public sealed record AssignmentResult(
     StorageTarget TargetStorage,
     int? AssignedRetainerIndex,
     string? RetainerRole,
-    int CascadeTierUsed);
+    int CascadeTierUsed)
+{
+    /// <summary>Gear/glamour distinction and rolling item-level band for appraisal display.</summary>
+    public string ItemClass { get; init; } = "Other";
+}
 
 #endregion
 
@@ -463,6 +484,10 @@ public sealed class AppraisalThresholds
     public int V4MinGil { get; set; } = 25000;
     public int V5UltraRareGil { get; set; } = 1000000;
     public int CheapVendorMaxPrice { get; set; } = 500;
+    // Update these values each expansion/major gear cycle; they are the live gear bands shown in appraisal.
+    public int CurrentGearMinItemLevel { get; set; } = 770;
+    public int EndgameGearMinItemLevel { get; set; } = 780;
+    public int EndgameRaidGearMinItemLevel { get; set; } = 790;
 }
 
 public sealed class SplitRuleConfig

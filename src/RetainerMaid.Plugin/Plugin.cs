@@ -159,7 +159,9 @@ public sealed class Plugin : IDalamudPlugin
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
 
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", "1.0.0"));
+        var assembly = typeof(Plugin).Assembly;
+        var version = assembly.GetName().Version?.ToString() ?? "0.0.0.0";
+        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("RetainerMaid", version));
         var universalisClient = new UniversalisClient(_httpClient, _marketSettings, logSink);
         _marketDataService = new MarketDataService(universalisClient, _repository, _marketSettings, logSink);
 
@@ -312,6 +314,7 @@ public sealed class Plugin : IDalamudPlugin
         _gameInventory.ItemMovedExplicit += OnItemMovedExplicit;
         _gameInventory.ItemChangedExplicit += OnItemChangedExplicit;
         _clientState.Login += OnLogin;
+        _clientState.Logout += OnLogout;
         _framework.Update += OnFrameworkUpdate;
 
         if (_discoveryAdapter.IsCharacterLoaded)
@@ -328,6 +331,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
+        _clientState.Logout -= OnLogout;
         _gameInventory.ItemChangedExplicit -= OnItemChangedExplicit;
         _gameInventory.ItemMovedExplicit -= OnItemMovedExplicit;
         _gameInventory.ItemRemovedExplicit -= OnItemRemovedExplicit;
@@ -560,6 +564,31 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private void OnLogin() => _scanDebouncer.Debounce();
+
+    private void OnLogout(int logoutType, int logoutCode)
+    {
+        _ = logoutType;
+        _ = logoutCode;
+        EmergencyStopAllActiveTasks();
+
+        // Clear session state when the player logs out; persisted settings and overrides remain intact.
+        _latestState = null;
+        _latestPlan = null;
+        _latestOwnership = null;
+        _latestDispositions = new Dictionary<string, DispositionDecision>();
+        _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
+        _latestAdvisories = [];
+        _latestUsageProfiles = new Dictionary<uint, ItemUsageProfile>();
+        _latestOverrides = new Dictionary<uint, UserItemOverride>();
+        _activeGuidedRun = null;
+        _npcSaleSession = null;
+        _executionView.SetGuidedFeedback(string.Empty, isError: false);
+        _executionView.UpdateGuidedSession(null, null);
+        _executionView.SetDryRunSession(null);
+
+        PublishPlanToAllViews();
+        RefreshNpcSaleWindowView();
+    }
 
     private void OnInventoryChanged(IReadOnlyCollection<InventoryEventArgs> events)
     {

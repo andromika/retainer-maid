@@ -22,7 +22,7 @@ public enum ExecutionWorkOrderMode
 /// <summary>
 /// Safety-critical Execution Work Order interface unifying Dry Run simulation,
 /// Guided step-by-step verified execution, and Automated movement state-machine monitoring
-/// without ever bypassing PlanValidationService or ExecutionCoordinator (Section 9).
+/// without ever bypassing PlanValidationService or ExecutionCoordinator.
 /// </summary>
 public sealed class ExecutionWindow
 {
