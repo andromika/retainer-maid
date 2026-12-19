@@ -38,6 +38,11 @@ public static class MaidColors
     public static readonly Vector4 DiffNewlyAssigned = FromHex(0x75C99A);     // Green
     public static readonly Vector4 DiffUserSelected = Rose;                   // Rose (#E8A0BF)
 
+    // Navigation target highlight: bright gold with dark companion outline for both themes.
+    public static readonly Vector4 NavigationHighlight = FromHex(0xFFD166);
+    public static readonly Vector4 NavigationHighlightSurround = FromHex(0x3B2A6A);
+    public static readonly Vector4 NavigationHighlightFill = FromHex(0xFFD166, 0.30f);
+
     // Section 6.3 — FFXIV Game Item Rarity Colors (Separate visual dimension)
     public static readonly Vector4 RarityCommon = FromHex(0xC8C4CE);          // 1: White/Common
     public static readonly Vector4 RarityUncommon = FromHex(0x6EC787);        // 2: Green/Dungeon

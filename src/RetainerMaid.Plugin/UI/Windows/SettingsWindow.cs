@@ -799,7 +799,7 @@ public sealed class SettingsWindow
 
         var offLimitsItems = _itemOverrides.Values.Where(o => o.IsOffLimits).OrderBy(o => o.ItemId).ToList();
         var lockedStacks = _stackOverrides.Values.Where(o => o.IsProtectedOverride == true).ToList();
-        ImGui.TextColored(p.TextMuted, $"Off-Limits Item Types: {offLimitsItems.Count}   |   Individually Locked Stacks: {lockedStacks.Count}");
+        ImGui.TextColored(p.TextMuted, $"Off-Limits Item Types (destructive safety only): {offLimitsItems.Count}   |   User-Protected Stacks: {lockedStacks.Count}");
 
         foreach (var ov in offLimitsItems)
         {

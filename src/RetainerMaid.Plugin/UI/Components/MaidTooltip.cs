@@ -86,16 +86,25 @@ public static class MaidTooltip
         }
 
         // Protection & User Override notices
-        var isProtected = (placement?.IsProtected == true)
-            || (stackOverride?.IsProtectedOverride == true)
-            || (itemOverride?.IsOffLimits == true)
-            || (disposition?.Action == ItemDisposition.OffLimits);
-        if (isProtected)
+        var isUserProtected = (placement?.IsProtected == true)
+            || (stackOverride?.IsProtectedOverride == true);
+        if (isUserProtected)
         {
             MaidIcon.DrawInline(
                 FontAwesomeIcon.ShieldAlt,
                 MaidColors.StatusProtected,
-                "Protected / Locked — excluded from movement and NPC sale.");
+                "User protected — excluded from manual and automatic movement.");
+        }
+
+        var isSystemProtected = itemOverride?.IsOffLimits == true
+            || disposition?.Action == ItemDisposition.OffLimits
+            || disposition?.Classification.HasTag(RetainerMaid.Core.Classification.ClassificationTags.Protected) == true;
+        if (isSystemProtected)
+        {
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ShieldAlt,
+                MaidColors.StatusReview,
+                "Safety protected — blocked from destructive actions only; movement stays available.");
         }
 
         if (stackOverride?.IsAmbiguous == true)

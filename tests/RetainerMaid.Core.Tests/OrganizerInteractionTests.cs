@@ -1,0 +1,482 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Persistence;
+using RetainerMaid.Core.Planning;
+using Xunit;
+
+namespace RetainerMaid.Core.Tests;
+
+public sealed class OrganizerInteractionTests : IDisposable
+{
+    private readonly string _dbPath;
+    private readonly SqliteSnapshotRepository _repository;
+
+    public OrganizerInteractionTests()
+    {
+        _dbPath = Path.Combine(Path.GetTempPath(), $"retainer-maid-interaction-{Guid.NewGuid():N}.db");
+        _repository = new SqliteSnapshotRepository(_dbPath);
+        _repository.Initialize();
+    }
+
+    public void Dispose()
+    {
+        _repository.Dispose();
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            var path = _dbPath + suffix;
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
+    public void NavigationState_FocusesExactSlot_HighlightsTemporarily_AndClearsOnOtherSelection()
+    {
+        var now = new DateTimeOffset(2026, 12, 19, 12, 0, 0, TimeSpan.Zero);
+        var state = new OrganizerNavigationState { HighlightDuration = TimeSpan.FromSeconds(6) };
+        Assert.True(SlotKeyReference.TryParse("retainer:1|RetainerPage1|40", out var reference));
+
+        state.FocusSlot(reference, "retainer:2", OrganizerNavigationView.Planned, now);
+
+        Assert.Equal("retainer:1|RetainerPage1|40", state.PendingFocusSlotKey);
+        Assert.True(state.IsTargetHighlighted("retainer:1|RetainerPage1|40", now.AddSeconds(1)));
+        Assert.False(state.IsTargetHighlighted("retainer:1|RetainerPage1|41", now.AddSeconds(1)));
+        Assert.True(state.IsContainerHighlighted("retainer:1", now.AddSeconds(1)));
+        Assert.True(state.IsDestinationHighlighted("retainer:2", now.AddSeconds(1)));
+        Assert.False(state.IsDestinationHighlighted("retainer:1", now.AddSeconds(1)));
+        Assert.Equal(OrganizerNavigationView.Planned, state.PreferredView);
+
+        state.Tick(now.AddSeconds(7));
+        Assert.False(state.IsTargetHighlighted("retainer:1|RetainerPage1|40", now.AddSeconds(7)));
+        Assert.False(state.IsContainerHighlighted("retainer:1", now.AddSeconds(7)));
+
+        state.FocusSlot(reference, "retainer:2", OrganizerNavigationView.Planned, now);
+        state.OnSelectionChanged("player:inventory|Inventory1|0");
+        Assert.False(state.IsTargetHighlighted("retainer:1|RetainerPage1|40", now.AddSeconds(1)));
+    }
+
+    [Fact]
+    public void NavigationScrollMath_ScrollsOnlyTheTargetPanel_AndKeepsVisibleItemsStill()
+    {
+        // Target below viewport: scroll down until it is centered and inside the viewport.
+        var deltaBelow = NavigationScrollMath.ComputeScrollDelta(
+            targetMinY: 1200f,
+            targetMaxY: 1240f,
+            viewportTopY: 100f,
+            viewportBottomY: 600f,
+            currentScrollY: 0f,
+            maxScrollY: 2000f,
+            margin: 16f);
+        Assert.True(deltaBelow > 0f);
+        var afterBelowCenter = 1220f - deltaBelow;
+        Assert.InRange(afterBelowCenter, 116f, 584f);
+
+        // Target above viewport: scroll up.
+        var deltaAbove = NavigationScrollMath.ComputeScrollDelta(
+            targetMinY: -300f,
+            targetMaxY: -260f,
+            viewportTopY: 100f,
+            viewportBottomY: 600f,
+            currentScrollY: 500f,
+            maxScrollY: 2000f,
+            margin: 16f);
+        Assert.True(deltaAbove < 0f);
+        Assert.Equal(0f, 500f + deltaAbove);
+
+        // Already visible target: no scroll, so unrelated panel positions stay unchanged.
+        var visibleDelta = NavigationScrollMath.ComputeScrollDelta(
+            targetMinY: 200f,
+            targetMaxY: 240f,
+            viewportTopY: 100f,
+            viewportBottomY: 600f,
+            currentScrollY: 0f,
+            maxScrollY: 2000f,
+            margin: 16f);
+        Assert.Equal(0f, visibleDelta);
+
+        // Outer nested panel does not move when only inner panel needs scrolling.
+        var outerDelta = NavigationScrollMath.ComputeScrollDelta(
+            targetMinY: 250f,
+            targetMaxY: 290f,
+            viewportTopY: 100f,
+            viewportBottomY: 600f,
+            currentScrollY: 0f,
+            maxScrollY: 2000f,
+            margin: 16f);
+        Assert.Equal(0f, outerDelta);
+    }
+
+    [Fact]
+    public void ExactItemSearch_MatchesOnlyExactItemIdAndHqIdentity()
+    {
+        var hq = MakeStack("player:inventory", "Inventory1", 0, 12345, 1, isHq: true);
+        var nq = MakeStack("player:inventory", "Inventory1", 1, 12345, 1, isHq: false);
+        var similarId = MakeStack("player:inventory", "Inventory1", 2, 1234, 1, isHq: true);
+
+        var hqSearch = ExactItemSearch.ForStack(hq);
+        Assert.Equal("#12345 HQ", hqSearch.DisplayText);
+        Assert.True(hqSearch.Matches(hq));
+        Assert.False(hqSearch.Matches(nq));
+        Assert.False(hqSearch.Matches(similarId));
+
+        var anyQuality = new ExactItemSearch(12345);
+        Assert.True(anyQuality.Matches(hq));
+        Assert.True(anyQuality.Matches(nq));
+        Assert.False(anyQuality.Matches(similarId));
+    }
+
+    [Fact]
+    public void SystemProtectedItem_MovesImmediatelyWithoutConfirmation_AndKeepsTargetSlot()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now,
+                [MakeStack("player:inventory", "Inventory1", 0, 100, 5)]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now,
+                [MakeStack("retainer:1", "RetainerPage1", 0, 104, 1, identityKey: "inst:104:0")], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(104, "inst:104:0", ItemDisposition.OffLimits, isProtected: true),
+        };
+
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+
+        // System safety protection (OffLimits / Protected tag) is not a manual movement lock.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:2", 7, now.AddSeconds(1));
+
+        Assert.True(move.Accepted);
+        Assert.Equal(DesiredLayoutRejectionCode.None, move.RejectionCode);
+        Assert.NotNull(move.UpdatedPlan);
+        var placement = move.UpdatedPlan!.Layout.Placements.Single(p => p.OriginalStack.ItemId == 104);
+        Assert.Equal("retainer:2", placement.TargetContainerId);
+        var slots = PlannedSlotLayout.Compute(move.UpdatedPlan.Layout, state);
+        Assert.Equal(7, slots["retainer:1|RetainerPage1|0"]);
+    }
+
+    [Fact]
+    public void UserProtection_BlocksManualAndAutomaticMovement_Persists_AndCanBeRemoved()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var stackA = MakeStack("player:inventory", "Inventory1", 0, 100, 5, identityKey: "inst:100:0");
+        var stackB = MakeStack("player:inventory", "Inventory1", 1, 100, 5, identityKey: "inst:100:1");
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, [stackA, stackB]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(100, "inst:100:0", ItemDisposition.MoveToFreeRetainer),
+            ["player:inventory|Inventory1|1"] = MakeDecision(100, "inst:100:1", ItemDisposition.MoveToFreeRetainer),
+        };
+        const ulong charId = 42;
+        var settings = new PlanningSettings();
+
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        var protect = service.SetStacksProtected(["player:inventory|Inventory1|0"], true, now.AddSeconds(1));
+        Assert.True(protect.Accepted);
+
+        var protectedPlacement = protect.UpdatedPlan!.Layout.Placements
+            .Single(p => p.OriginalStack.IdentityKey == "inst:100:0");
+        Assert.Equal("player:inventory", protectedPlacement.TargetContainerId);
+        Assert.Equal(PlannedChangeKind.Protected, protectedPlacement.ChangeKind);
+        Assert.True(protectedPlacement.IsProtected);
+
+        // The same ItemId in another exact stack is still movable.
+        var blocked = service.TryMoveStacks(["player:inventory|Inventory1|0"], "retainer:2", null, now.AddSeconds(2));
+        Assert.False(blocked.Accepted);
+        Assert.Equal(DesiredLayoutRejectionCode.ProtectedItem, blocked.RejectionCode);
+        var otherMove = service.TryMoveStacks(["player:inventory|Inventory1|1"], "retainer:2", null, now.AddSeconds(2));
+        Assert.True(otherMove.Accepted);
+
+        // Protection persists through SQLite reload.
+        Assert.True(_repository.LoadStackLayoutOverrides(charId)["player:inventory|Inventory1|0"].IsProtectedOverride);
+        var reloaded = new DesiredLayoutService(repository: _repository);
+        var reloadedPlan = reloaded.SynchronizeState(
+            state,
+            metadata,
+            dispositions,
+            EmptyItemOverrides(),
+            settings,
+            now.AddSeconds(3),
+            loadedOverrides: _repository.LoadStackLayoutOverrides(charId),
+            loadedLayoutOrder: _repository.LoadLayoutOrder(charId));
+        Assert.Equal(
+            "player:inventory",
+            reloadedPlan.Layout.Placements.Single(p => p.OriginalStack.IdentityKey == "inst:100:0").TargetContainerId);
+
+        // Remove protection from the same exact stack; movement works again.
+        var unprotect = reloaded.SetStacksProtected(["player:inventory|Inventory1|0"], false, now.AddSeconds(4));
+        Assert.True(unprotect.Accepted);
+        Assert.DoesNotContain(
+            _repository.LoadStackLayoutOverrides(charId).Values,
+            o => o.OriginSlotKey == "player:inventory|Inventory1|0" && o.IsProtectedOverride == true);
+        var afterRemove = reloaded.TryMoveStacks(["player:inventory|Inventory1|0"], "retainer:2", null, now.AddSeconds(5));
+        Assert.True(afterRemove.Accepted);
+    }
+
+    [Fact]
+    public void ManualMove_PreservesVisualOrder_NoSortingOnRefreshUndoOrRedo_AndPersists()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+        };
+        var settings = new PlanningSettings();
+
+        var service = new DesiredLayoutService(repository: _repository);
+        var initialPlan = service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+
+        // A new proposal is sorted once by category: AAA(101), MMM(102), ZZZ(100).
+        var initialSlots = PlannedSlotLayout.Compute(initialPlan.Layout, state);
+        Assert.Equal(0, initialSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, initialSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, initialSlots["retainer:1|RetainerPage1|0"]);
+
+        // Manual move is immediate and preserves the current layout without sorting.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 0, now.AddMilliseconds(100));
+        Assert.True(move.Accepted);
+        var movedSlots = PlannedSlotLayout.Compute(move.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, movedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(1, movedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, movedSlots["retainer:1|RetainerPage1|2"]);
+
+        // A snapshot/UI refresh does not sort.
+        var refreshed = service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now.AddMilliseconds(200));
+        var refreshedSlots = PlannedSlotLayout.Compute(refreshed.Layout, state);
+        Assert.Equal(0, refreshedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(1, refreshedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, refreshedSlots["retainer:1|RetainerPage1|2"]);
+
+        // Undo restores the exact previous sorted arrangement without sorting.
+        var undo = service.Undo(now.AddMilliseconds(300));
+        Assert.True(undo.Accepted);
+        var undoneSlots = PlannedSlotLayout.Compute(undo.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, undoneSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, undoneSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, undoneSlots["retainer:1|RetainerPage1|0"]);
+
+        // Redo restores the exact manual arrangement without sorting.
+        var redo = service.Redo(now.AddMilliseconds(400));
+        Assert.True(redo.Accepted);
+        var redoneSlots = PlannedSlotLayout.Compute(redo.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, redoneSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(1, redoneSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, redoneSlots["retainer:1|RetainerPage1|2"]);
+
+        // Reopening the plugin restores persisted manual ordering without sorting.
+        var reopened = new DesiredLayoutService(repository: _repository);
+        var reopenedPlan = reopened.SynchronizeState(
+            state,
+            metadata,
+            dispositions,
+            EmptyItemOverrides(),
+            settings,
+            now.AddMilliseconds(500),
+            loadedOverrides: _repository.LoadStackLayoutOverrides(42),
+            loadedLayoutOrder: _repository.LoadLayoutOrder(42));
+        var reopenedSlots = PlannedSlotLayout.Compute(reopenedPlan.Layout, state);
+        Assert.Equal(0, reopenedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(1, reopenedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, reopenedSlots["retainer:1|RetainerPage1|2"]);
+    }
+
+    [Fact]
+    public void ReSort_OnlyOnExplicitCall_SortsCurrentLayout_AndKeepsProtectedPositions()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 5),
+                MakeStack("retainer:1", "RetainerPage1", 5, 104, 1, identityKey: "inst:104:0"),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|5"] = MakeDecision(104, "inst:104:0", ItemDisposition.Keep),
+        };
+        var settings = new PlanningSettings();
+
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        service.SetStacksProtected(["retainer:1|RetainerPage1|5"], true, now.AddMilliseconds(10));
+
+        // Manually place ZZZ first; regular refresh/navigation keeps it there.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 0, now.AddMilliseconds(20));
+        Assert.True(move.Accepted);
+        var beforeSort = PlannedSlotLayout.Compute(move.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, beforeSort["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(5, beforeSort["retainer:1|RetainerPage1|5"]);
+
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now.AddMilliseconds(30));
+        Assert.Equal(0, PlannedSlotLayout.Compute(service.CurrentPlan!.Layout, state)["retainer:1|RetainerPage1|0"]);
+
+        var resort = service.ReSort(now.AddMilliseconds(40));
+        Assert.True(resort.Accepted);
+        var afterSort = PlannedSlotLayout.Compute(resort.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, afterSort["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, afterSort["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, afterSort["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(5, afterSort["retainer:1|RetainerPage1|5"]);
+        Assert.True(resort.UpdatedPlan.Layout.Placements.Single(p => p.OriginalStack.IdentityKey == "inst:104:0").IsProtected);
+    }
+
+    [Fact]
+    public void RecalculateProposal_SortsOnce_PreservingUserProtection()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+        };
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+        service.SetStacksProtected(["retainer:1|RetainerPage1|2"], true, now.AddMilliseconds(10));
+        service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 0, now.AddMilliseconds(20));
+
+        var recalculated = service.RecalculateProposal(now.AddMilliseconds(30));
+        Assert.True(recalculated.Accepted);
+        var slots = PlannedSlotLayout.Compute(recalculated.UpdatedPlan!.Layout, state);
+        Assert.Equal(2, slots["retainer:1|RetainerPage1|2"]);
+        Assert.True(recalculated.UpdatedPlan.Layout.Placements.Single(p => p.OriginalStack.ItemId == 102).IsProtected);
+        // The two unprotected items are sorted again (AAA 101 before ZZZ 100).
+        Assert.True(slots["retainer:1|RetainerPage1|1"] < slots["retainer:1|RetainerPage1|0"]);
+    }
+
+    private static IMetadataService MakeMetadata() => new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+    {
+        [100] = new() { ItemId = 100, Name = "Zebra Widget", StackSize = 99, UiCategoryName = "ZZZ" },
+        [101] = new() { ItemId = 101, Name = "Apple Potion", StackSize = 99, UiCategoryName = "AAA" },
+        [102] = new() { ItemId = 102, Name = "Middle Material", StackSize = 99, UiCategoryName = "MMM" },
+        [104] = new() { ItemId = 104, Name = "Protected Helm", StackSize = 1, IsEquippable = true, UiCategoryName = "ZZZ" },
+    });
+
+    private static IReadOnlyDictionary<uint, UserItemOverride> EmptyItemOverrides()
+        => new Dictionary<uint, UserItemOverride>();
+
+    private static CharacterInventoryState MakeState(DateTimeOffset now, List<ContainerStateEntry> containers) => new()
+    {
+        CharacterContentId = 42,
+        CharacterName = "WoL",
+        HomeWorld = "Gilgamesh",
+        EvaluatedAtUtc = now,
+        Containers = containers,
+    };
+
+    private static ContainerStateEntry MakeContainer(
+        string id,
+        string name,
+        ContainerType type,
+        int capacity,
+        DateTimeOffset now,
+        List<ItemStack> items,
+        ulong? retainerId = null) => new()
+    {
+        Freshness = SnapshotFreshness.Fresh,
+        Snapshot = new ContainerSnapshot
+        {
+            ContainerId = id,
+            DisplayName = name,
+            Type = type,
+            Capacity = capacity,
+            IsAvailable = true,
+            Access = ContainerAccess.Live,
+            Capabilities = ContainerCapabilities.ReadCached,
+            RetainerId = retainerId,
+            CapturedAtUtc = now,
+            IsLiveCapture = true,
+            Items = items,
+        },
+    };
+
+    private static ItemStack MakeStack(
+        string containerId,
+        string subKey,
+        int slot,
+        uint itemId,
+        int qty,
+        string? identityKey = null,
+        bool isHq = false) => new()
+    {
+        ContainerId = containerId,
+        SubContainerKey = subKey,
+        SlotIndex = slot,
+        ItemId = itemId,
+        Quantity = qty,
+        IsHq = isHq,
+        CapturedAtUtc = DateTimeOffset.UtcNow,
+        IdentityKey = identityKey ?? $"stack:{itemId}:0",
+    };
+
+    private static DispositionDecision MakeDecision(
+        uint itemId,
+        string identityKey,
+        ItemDisposition action,
+        bool isProtected = false) => new()
+    {
+        ItemId = itemId,
+        IdentityKey = identityKey,
+        Action = action,
+        Reason = "Test",
+        Confidence = 1.0f,
+        Classification = new ClassificationResult
+        {
+            ItemId = itemId,
+            IdentityKey = identityKey,
+            Tags = isProtected ? new HashSet<string> { ClassificationTags.Protected } : new HashSet<string>(),
+            Evaluations = [],
+        },
+    };
+
+    private sealed class FakeMetadataService(Dictionary<uint, ItemMetadata> items) : IMetadataService
+    {
+        public ItemMetadata? GetItemMetadata(uint itemId) => items.GetValueOrDefault(itemId);
+        public IReadOnlyDictionary<uint, ItemMetadata> GetItemMetadataBatch(IEnumerable<uint> itemIds)
+            => itemIds.Distinct().Where(items.ContainsKey).ToDictionary(id => id, id => items[id]);
+    }
+}

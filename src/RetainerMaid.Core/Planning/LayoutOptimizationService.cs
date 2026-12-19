@@ -16,7 +16,8 @@ public interface ILayoutOptimizationService
         PlanningSettings settings,
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
-        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null);
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null,
+        bool sortPlacements = true);
 }
 
 public sealed class LayoutOptimizationService : ILayoutOptimizationService
@@ -29,7 +30,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         PlanningSettings settings,
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
-        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null)
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null,
+        bool sortPlacements = true)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -88,7 +90,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
-        // Step 1: Lock fixed, protected, NPC sale, and non-movable items in place.
+        // Step 1: Keep excluded containers, user-protected stacks, NPC-sale items and static dispositions in place.
         foreach (var slot in allSlots)
         {
             var cInfo = containerMeta[slot.Entry.Snapshot.ContainerId];
@@ -102,9 +104,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             metadataById.TryGetValue(slot.Item.ItemId, out var itemMeta);
 
             var dispAction = decision?.Action ?? ItemDisposition.Unknown;
-            var isProtected = dispAction == ItemDisposition.OffLimits
-                || (decision?.Classification.HasTag(ClassificationTags.Protected) == true)
-                || (stackOverride?.IsProtectedOverride == true);
+            // Only explicit user protection locks movement. System safety classifications
+            // (gearset, rarity, ownership, relic, special catalog) stay in destructive-action safety.
+            var isProtected = stackOverride?.IsProtectedOverride == true;
 
             if (cInfo.Tier == StorageTier.Excluded || isProtected)
             {
@@ -116,7 +118,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     PlannedQuantity = slot.Item.Quantity,
                     ChangeKind = isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
                     Disposition = dispAction,
-                    Reason = isProtected ? "Protected item locked in current location." : "Container is excluded/unavailable.",
+                    Reason = isProtected ? "User-protected item kept in its current location." : "Container is excluded/unavailable.",
                     IsProtected = isProtected,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
@@ -433,9 +435,12 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             };
         }
 
-        // Step 5: Sort and group similar items within each target container's available slots.
+        // Step 5: A new proposal sorts and groups placements once. Later recomputes keep
+        // the current order so manual moves, undo/redo and refreshes never re-sort.
         var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
-        var orderedPlacements = SortAndGroupPlacements(rawPlacements, metadataById);
+        var orderedPlacements = sortPlacements
+            ? SortAndGroupPlacements(rawPlacements, metadataById)
+            : rawPlacements;
 
         var containerSummaries = state.Containers.Select(entry =>
         {
@@ -534,7 +539,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
     /// <summary>
     /// True when a placement must keep the exact slot the plan already assigned to it.
     /// </summary>
-    private static bool IsSlotAnchored(PlannedItemPlacement p)
+    public static bool IsSlotAnchored(PlannedItemPlacement p)
         => p.ChangeKind is PlannedChangeKind.Protected or PlannedChangeKind.PlannedNpcSale
            || p.IsProtected
            || p.PreferredTargetLinearSlot.HasValue
@@ -544,7 +549,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
     /// Grouping order used by both the planner and the Planned view: uncategorized last, then
     /// UI category → search category → disposition → item name → item ID → HQ → quantity.
     /// </summary>
-    private static int CompareForGrouping(
+    public static int CompareForGrouping(
         PlannedItemPlacement a,
         PlannedItemPlacement b,
         IReadOnlyDictionary<uint, ItemMetadata> metadataById)

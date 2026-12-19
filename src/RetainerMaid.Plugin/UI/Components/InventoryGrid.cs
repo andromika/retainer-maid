@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
 using RetainerMaid.Plugin.UI.Windows;
@@ -41,9 +42,13 @@ public static class InventoryGrid
         bool isInsidePopOutWindow = false)
     {
         var p = theme.Palette;
+        var s = theme.Style;
         var isCollapsed = !isInsidePopOutWindow && organizerState.CollapsedContainerIds.Contains(container.ContainerId);
         var isPoppedOut = organizerState.PoppedOutContainerIds.Contains(container.ContainerId);
         var hasActiveDrag = organizerState.IsDragActive;
+
+        var isNavigationHighlighted = organizerState.IsNavigationContainerHighlighted(container.ContainerId);
+        var isNavigationDestination = organizerState.IsNavigationDestinationHighlighted(container.ContainerId);
 
         var headerRes = MaidContainerHeader.Draw(
             container,
@@ -51,7 +56,9 @@ public static class InventoryGrid
             isCollapsed,
             isPoppedOut,
             isInsidePopOutWindow,
-            hasActiveDrag);
+            hasActiveDrag,
+            isNavigationHighlighted,
+            isNavigationDestination);
 
         if (headerRes.ToggleCollapseClicked)
         {
@@ -100,6 +107,19 @@ public static class InventoryGrid
         DrawSubBlocks(container, organizerState, editableTargets, theme, assets, callbacks);
         ImGui.EndGroup();
         var gridMax = ImGui.GetItemRectMax();
+
+        if (isNavigationHighlighted)
+        {
+            var drawList = ImGui.GetWindowDrawList();
+            var borderColor = isNavigationDestination ? MaidColors.NavigationHighlight : MaidColors.NavigationHighlightSurround;
+            drawList.AddRect(
+                gridMin - new Vector2(3f, 3f),
+                gridMax + new Vector2(3f, 3f),
+                MaidColors.ToU32(borderColor),
+                s.FrameRounding,
+                ImDrawFlags.None,
+                isNavigationDestination ? 3f : 2f);
+        }
 
         // Fallback compartment drop target: if hovering anywhere inside this compartment's grid
         // (e.g. gap between cells or block label) and no specific cell claimed the hover, assign to this container!
@@ -151,6 +171,14 @@ public static class InventoryGrid
         // Safe viewport clipping — pointer-based drag state lives in OrganizerState so clipping never aborts drags!
         var winMinY = ImGui.GetWindowPos().Y - 80f;
         var winMaxY = winMinY + ImGui.GetWindowHeight() + 160f;
+        var forceDrawTarget = false;
+        if (organizerState.PendingFocusSlotKey is not null
+            && SlotKeyReference.TryParse(organizerState.PendingFocusSlotKey, out var focusRef)
+            && string.Equals(focusRef.ContainerId, container.ContainerId, StringComparison.Ordinal))
+        {
+            // Never cull the navigation target block; the Organizer scrolls to it this frame.
+            forceDrawTarget = true;
+        }
 
         using var zeroSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(gap, gap));
 
@@ -169,7 +197,7 @@ public static class InventoryGrid
             var totalBlockH = labelH + gridH;
             var screenStartY = ImGui.GetCursorScreenPos().Y;
 
-            if (screenStartY + totalBlockH < winMinY || screenStartY > winMaxY)
+            if (!forceDrawTarget && (screenStartY + totalBlockH < winMinY || screenStartY > winMaxY))
             {
                 ImGui.Dummy(new Vector2(blockW, totalBlockH));
                 continue;

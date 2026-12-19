@@ -271,38 +271,61 @@ public sealed class AdvisorWindow
         {
             var (tab, icon, badge, accent) = StyleFor(group.Category);
             var firstStack = group.AffectedStacks.FirstOrDefault();
-            var singleStackSlotKey = group.AffectedStacks.Count == 1 ? firstStack?.SlotKey : null;
+            if (group.Category == AdvisoryCategory.Consolidation && _plan is not null)
+            {
+                // Target the visible consolidation anchor, never an absorbed ghost stack.
+                var absorbed = _plan.Layout.Placements
+                    .Where(p => !string.IsNullOrWhiteSpace(p.ConsolidateIntoSlotKey))
+                    .Select(p => OwnershipAssessment.MakeSlotKey(
+                        p.OriginalStack.ContainerId,
+                        p.OriginalStack.SubContainerKey,
+                        p.OriginalStack.SlotIndex))
+                    .ToHashSet(StringComparer.Ordinal);
+                firstStack = group.AffectedStacks.FirstOrDefault(s => !absorbed.Contains(s.SlotKey)) ?? firstStack;
+            }
+            var targetSlotKey = firstStack?.SlotKey;
 
             string? actionLabel = null;
             Action? onAction = null;
             if (group.Category is AdvisoryCategory.Relocation or AdvisoryCategory.Consolidation)
             {
                 actionLabel = "Open Organizer Cabinet";
-                onAction = () =>
+                if (targetSlotKey is not null && SlotKeyReference.TryParse(targetSlotKey, out var referenceStorage))
                 {
-                    _organizerState.Filters.Clear();
-                    _organizerState.ViewMode = group.Category == AdvisoryCategory.Consolidation
+                    var destinationId = firstStack?.DestinationContainerId
+                        ?? group.Recommendations.FirstOrDefault()?.DestinationContainerId;
+                    var viewMode = group.Category == AdvisoryCategory.Consolidation
                         ? OrganizerViewMode.Diff
                         : OrganizerViewMode.Planned;
-                    if (group.Category == AdvisoryCategory.Consolidation)
+                    var movementFilter = group.Category == AdvisoryCategory.Consolidation
+                        ? OrganizerMovementFilter.ConsolidatingOnly
+                        : (OrganizerMovementFilter?)null;
+                    onAction = () =>
                     {
-                        _organizerState.Filters.MovementFilter = OrganizerMovementFilter.ConsolidatingOnly;
-                    }
-                    _organizerState.MarkDirty();
-                    _onNavigate(MaidNavSection.Organizer);
-                };
+                        _organizerState.FocusSlotKey(
+                            referenceStorage,
+                            destinationId,
+                            viewMode,
+                            movementFilter);
+                        _onNavigate(MaidNavSection.Organizer);
+                    };
+                }
             }
             else if (group.Category == AdvisoryCategory.NpcSale)
             {
                 actionLabel = "Open Appraisal Counter";
                 onAction = () => _onNavigate(MaidNavSection.Selling);
             }
-            else if (singleStackSlotKey is not null && SlotKeyReference.TryParse(singleStackSlotKey, out var reference))
+            else if (targetSlotKey is not null && SlotKeyReference.TryParse(targetSlotKey, out var referenceLocate))
             {
                 actionLabel = "Locate";
+                var destinationId = firstStack?.DestinationContainerId;
                 onAction = () =>
                 {
-                    _organizerState.FocusSlotKey(reference);
+                    _organizerState.FocusSlotKey(
+                        referenceLocate,
+                        destinationId,
+                        OrganizerViewMode.Original);
                     _onNavigate(MaidNavSection.Organizer);
                 };
             }
@@ -329,7 +352,7 @@ public sealed class AdvisorWindow
                     SlotDetailText = BuildSlotDetailText(group),
                     Warning = group.Warnings.Count > 0 ? string.Join(" ", group.Warnings) : null,
                     ActionButtonLabel = actionLabel,
-                    NavigationSlotKey = singleStackSlotKey,
+                    NavigationSlotKey = targetSlotKey,
                     AffectedStacks = group.AffectedStacks,
                 },
                 onAction));

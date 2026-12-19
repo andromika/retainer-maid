@@ -257,7 +257,19 @@ public sealed class ExecutionSimulationTests : IDisposable
             [10] = new() { ItemId = 10, PinnedContainerId = "retainer:2", UpdatedAtUtc = now },
         };
 
-        var layout = _planner.GenerateLayout(state, metadata, dispositions, overrides, settings, now);
+        var stackOverrides = new Dictionary<string, StackLayoutOverride>
+        {
+            ["player:inventory|Inventory1|1"] = new()
+            {
+                OriginSlotKey = "player:inventory|Inventory1|1",
+                IdentityKey = "inst:999:0",
+                ItemId = 999,
+                LastKnownQuantity = 1,
+                IsProtectedOverride = true,
+            },
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, dispositions, overrides, settings, now, stackOverrides: stackOverrides);
         var graph = _moveGraphService.BuildMoveGraph(state, layout);
         var validation = _validator.Validate(state, layout, graph, dispositions);
 

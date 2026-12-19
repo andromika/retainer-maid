@@ -181,19 +181,32 @@ public sealed class LayoutOptimizationServiceTests
             [501] = new() { ItemId = 501, IsOffLimits = true, PinnedContainerId = "retainer:2", UpdatedAtUtc = now },
         };
 
-        var pinnedLayout = _planner.GenerateLayout(state, metadata, dispositions, pinnedOverrides, new PlanningSettings(), now);
+        // Explicit user protection on stack 501 prevents automatic movement; system OffLimits alone does not.
+        var stackOverrides = new Dictionary<string, StackLayoutOverride>
+        {
+            ["player:inventory|Inventory1|1"] = new()
+            {
+                OriginSlotKey = "player:inventory|Inventory1|1",
+                IdentityKey = "inst:501:0",
+                ItemId = 501,
+                LastKnownQuantity = 1,
+                IsProtectedOverride = true,
+            },
+        };
+
+        var pinnedLayout = _planner.GenerateLayout(state, metadata, dispositions, pinnedOverrides, new PlanningSettings(), now, stackOverrides: stackOverrides);
         Assert.Equal("retainer:2", pinnedLayout.Placements.Single(p => p.OriginalStack.ItemId == 500).TargetContainerId);
-        // Protected item cannot be moved even if PinnedContainerId is set
+        // User-protected item cannot be moved even if PinnedContainerId is set
         Assert.Equal("player:inventory", pinnedLayout.Placements.Single(p => p.OriginalStack.ItemId == 501).TargetContainerId);
         Assert.Equal(1, pinnedLayout.Containers.Single(c => c.ContainerId == "retainer:2").PlannedOccupiedSlots);
 
-        // Clearing pin restores default (retainer:1) while preserving OffLimits protection on 501
+        // Clearing pin restores default (retainer:1) while preserving user protection on 501
         var resetOverrides = new Dictionary<uint, UserItemOverride>
         {
             [501] = new() { ItemId = 501, IsOffLimits = true, PinnedContainerId = null, UpdatedAtUtc = now },
         };
 
-        var resetLayout = _planner.GenerateLayout(state, metadata, dispositions, resetOverrides, new PlanningSettings(), now);
+        var resetLayout = _planner.GenerateLayout(state, metadata, dispositions, resetOverrides, new PlanningSettings(), now, stackOverrides: stackOverrides);
         Assert.Equal("retainer:1", resetLayout.Placements.Single(p => p.OriginalStack.ItemId == 500).TargetContainerId);
         Assert.Equal("player:inventory", resetLayout.Placements.Single(p => p.OriginalStack.ItemId == 501).TargetContainerId);
     }
@@ -228,13 +241,25 @@ public sealed class LayoutOptimizationServiceTests
             ["retainer:1|RetainerPage1|3"] = MakeDecision(500, "inst:500:0", ItemDisposition.OffLimits, isProtected: true),
         };
 
-        var layout = _planner.GenerateLayout(state, metadata, dispositions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+        var stackOverrides = new Dictionary<string, StackLayoutOverride>
+        {
+            ["retainer:1|RetainerPage1|3"] = new()
+            {
+                OriginSlotKey = "retainer:1|RetainerPage1|3",
+                IdentityKey = "inst:500:0",
+                ItemId = 500,
+                LastKnownQuantity = 1,
+                IsProtectedOverride = true,
+            },
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, dispositions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now, stackOverrides: stackOverrides);
 
         var targetOrder = layout.Placements
             .Where(p => p.TargetContainerId == "retainer:1")
             .ToList();
 
-        // The protected stack keeps its anchor slot and leads the container block.
+        // The user-protected stack keeps its anchor slot and leads the container block.
         var protectedPlacement = Assert.Single(targetOrder, p => p.ChangeKind == PlannedChangeKind.Protected);
         Assert.Equal(500u, protectedPlacement.OriginalStack.ItemId);
         Assert.Same(protectedPlacement, targetOrder[0]);

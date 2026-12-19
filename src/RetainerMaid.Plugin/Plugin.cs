@@ -187,12 +187,11 @@ public sealed class Plugin : IDalamudPlugin
         _gridCallbacks = new InventoryGridCallbacks
         {
             OnDropStacks = HandleOrganizerDropStacks,
-            OnConfirmProtectedDrop = ConfirmPendingProtectedDrop,
-            OnCancelProtectedDrop = CancelPendingProtectedDrop,
             OnSetStacksProtected = HandleSetStacksProtected,
             OnRevertStacks = HandleRevertStacks,
             OnToggleItemTypeOffLimits = ToggleOffLimits,
             OnResolveAmbiguousOverride = HandleResolveAmbiguousOverride,
+            OnSearchItem = HandleSearchItem,
         };
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
@@ -216,7 +215,8 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerUndo,
             HandleOrganizerRedo,
             HandleOrganizerResetToProposal,
-            RecomputePlanFromCurrentState,
+            HandleOrganizerRecalculateProposal,
+            HandleOrganizerResort,
             () => NavigateToSection(MaidNavSection.Execution),
             TriggerScanOnFrameworkThread);
 
@@ -736,6 +736,7 @@ public sealed class Plugin : IDalamudPlugin
         var previousState = _latestState;
         _latestState = state;
         IReadOnlyDictionary<string, StackLayoutOverride>? initialStackOverrides = null;
+        IReadOnlyDictionary<string, List<string>>? initialLayoutOrder = null;
 
         if (state.CharacterContentId != 0)
         {
@@ -750,6 +751,7 @@ public sealed class Plugin : IDalamudPlugin
                 }
 
                 initialStackOverrides = _repository.LoadStackLayoutOverrides(state.CharacterContentId);
+                initialLayoutOrder = _repository.LoadLayoutOrder(state.CharacterContentId);
                 _usageTrackingService.PruneOldData(state.CharacterContentId, nowUtc);
             }
 
@@ -778,7 +780,7 @@ public sealed class Plugin : IDalamudPlugin
             _activeGuidedRun = _repository.LoadLatestActiveRun(state.CharacterContentId);
         }
 
-        RecomputeDispositionsAndPlan(nowUtc, initialStackOverrides);
+        RecomputeDispositionsAndPlan(nowUtc, initialStackOverrides, initialLayoutOrder);
         _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
         RefreshAutomatedWindowView();
     }
@@ -790,7 +792,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void RecomputeDispositionsAndPlan(
         DateTimeOffset nowUtc,
-        IReadOnlyDictionary<string, StackLayoutOverride>? loadedStackOverrides = null)
+        IReadOnlyDictionary<string, StackLayoutOverride>? loadedStackOverrides = null,
+        IReadOnlyDictionary<string, List<string>>? loadedLayoutOrder = null)
     {
         if (_latestState is null)
         {
@@ -830,7 +833,8 @@ public sealed class Plugin : IDalamudPlugin
             _planningSettings,
             nowUtc,
             _latestUsageProfiles,
-            loadedStackOverrides);
+            loadedStackOverrides,
+            loadedLayoutOrder);
 
         _latestPlan = plan;
         _latestDispositions = dispositions;
@@ -914,18 +918,8 @@ public sealed class Plugin : IDalamudPlugin
 
     private void HandleOrganizerDropStacks(IReadOnlyList<string> sourceSlotKeys, string targetContainerId, int? preferredTargetSlot)
     {
-        _organizerState.ClearPendingProtectedDrop();
+        // Manual moves apply immediately. No confirmation prompt and no sorting pass.
         var res = _desiredLayout.TryMoveStacks(sourceSlotKeys, targetContainerId, preferredTargetSlot, DateTimeOffset.UtcNow);
-        if (!res.Accepted && res.RejectionCode == DesiredLayoutRejectionCode.ProtectedItem)
-        {
-            _organizerState.PendingProtectedDropKeys = sourceSlotKeys.ToList();
-            _organizerState.PendingProtectedDropContainerId = targetContainerId;
-            _organizerState.PendingProtectedDropSlot = preferredTargetSlot;
-            _organizerState.PendingProtectedDropMessage = res.Message;
-            _organizerState.SetFeedback(null, false);
-            return;
-        }
-
         _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
         if (res.Accepted && res.UpdatedPlan is not null)
         {
@@ -934,30 +928,10 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private void ConfirmPendingProtectedDrop()
+    private void HandleSearchItem(uint itemId, bool isHq)
     {
-        if (!_organizerState.HasPendingProtectedDrop || _organizerState.PendingProtectedDropContainerId is null)
-        {
-            return;
-        }
-
-        var keys = _organizerState.PendingProtectedDropKeys.ToList();
-        var containerId = _organizerState.PendingProtectedDropContainerId;
-        var slot = _organizerState.PendingProtectedDropSlot;
-        _organizerState.ClearPendingProtectedDrop();
-        var res = _desiredLayout.TryMoveStacks(keys, containerId, slot, DateTimeOffset.UtcNow, allowProtectedMove: true);
-        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
-        if (res.Accepted && res.UpdatedPlan is not null)
-        {
-            _latestPlan = res.UpdatedPlan;
-            PublishPlanToAllViews();
-        }
-    }
-
-    private void CancelPendingProtectedDrop()
-    {
-        _organizerState.ClearPendingProtectedDrop();
-        _organizerState.SetFeedback("Move cancelled.", isError: false);
+        _organizerState.SearchItem(itemId, isHq);
+        NavigateToSection(MaidNavSection.Organizer);
     }
 
     private void HandleSetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected)
@@ -1018,6 +992,28 @@ public sealed class Plugin : IDalamudPlugin
     private void HandleOrganizerResetToProposal()
     {
         var res = _desiredLayout.ResetToProposal(DateTimeOffset.UtcNow);
+        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
+        if (res.Accepted && res.UpdatedPlan is not null)
+        {
+            _latestPlan = res.UpdatedPlan;
+            PublishPlanToAllViews();
+        }
+    }
+
+    private void HandleOrganizerRecalculateProposal()
+    {
+        var res = _desiredLayout.RecalculateProposal(DateTimeOffset.UtcNow);
+        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
+        if (res.Accepted && res.UpdatedPlan is not null)
+        {
+            _latestPlan = res.UpdatedPlan;
+            PublishPlanToAllViews();
+        }
+    }
+
+    private void HandleOrganizerResort()
+    {
+        var res = _desiredLayout.ReSort(DateTimeOffset.UtcNow);
         _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
         if (res.Accepted && res.UpdatedPlan is not null)
         {

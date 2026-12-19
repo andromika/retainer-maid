@@ -2031,6 +2031,53 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         return result;
     }
 
+    public void SaveLayoutOrder(ulong characterContentId, IReadOnlyDictionary<string, List<string>> order, DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+        if (characterContentId == 0)
+        {
+            return;
+        }
+
+        var key = $"layout.order.{characterContentId}";
+        var json = JsonSerializer.Serialize(order);
+        SaveSettingJson(key, json, nowUtc);
+    }
+
+    public IReadOnlyDictionary<string, List<string>> LoadLayoutOrder(ulong characterContentId)
+    {
+        if (characterContentId == 0)
+        {
+            return new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        }
+
+        var key = $"layout.order.{characterContentId}";
+        var json = LoadSettingJson(key);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        }
+
+        try
+        {
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json);
+            var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            if (loaded is not null)
+            {
+                foreach (var (containerId, keys) in loaded)
+                {
+                    result[containerId] = keys ?? [];
+                }
+            }
+
+            return result;
+        }
+        catch (JsonException)
+        {
+            return new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        }
+    }
+
     public void SaveSettingJson(string key, string json, DateTimeOffset nowUtc)
     {
         if (string.IsNullOrWhiteSpace(key))

@@ -100,9 +100,12 @@ public sealed class AutomatedExecutionStateMachine
             return false;
         }
 
-        _protectedSlotKeys = dispositions
-            .Where(kvp => kvp.Value.Action == ItemDisposition.OffLimits || kvp.Value.Classification.HasTag(ClassificationTags.Protected))
-            .Select(kvp => kvp.Key)
+        _protectedSlotKeys = plan.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
             .ToHashSet(StringComparer.Ordinal);
 
         var execId = Guid.NewGuid().ToString("N");

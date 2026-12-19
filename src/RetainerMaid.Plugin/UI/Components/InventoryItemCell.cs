@@ -11,12 +11,11 @@ namespace RetainerMaid.Plugin.UI.Components;
 public sealed class InventoryGridCallbacks
 {
     public required Action<IReadOnlyList<string>, string, int?> OnDropStacks { get; init; }
-    public required Action OnConfirmProtectedDrop { get; init; }
-    public required Action OnCancelProtectedDrop { get; init; }
     public required Action<IReadOnlyList<string>, bool> OnSetStacksProtected { get; init; }
     public required Action<IReadOnlyList<string>> OnRevertStacks { get; init; }
     public required Action<uint, bool> OnToggleItemTypeOffLimits { get; init; }
     public required Action<string, string?> OnResolveAmbiguousOverride { get; init; }
+    public required Action<uint, bool> OnSearchItem { get; init; }
 }
 
 /// <summary>
@@ -51,8 +50,8 @@ public static class InventoryItemCell
 
         if (string.Equals(organizerState.PendingFocusSlotKey, cell.OriginSlotKey, StringComparison.Ordinal))
         {
-            ImGui.SetScrollHereY(0.5f);
-            organizerState.ClearPendingFocusSlotKey();
+            // Record the exact cell bounds. OrganizerWindow scrolls only its cabinet child to this rect.
+            organizerState.ReportFocusCellRect(cell.OriginSlotKey!, pos.Y, max.Y);
         }
 
         if (leftClicked)
@@ -190,8 +189,21 @@ public static class InventoryItemCell
             }
         }
 
-        // 7. Cell frame border: Drop Target > Selected (Rose) > Search Match (Lavender) > Default subtle border
-        if (isDropHovered)
+        var isNavigationTarget = !isEmpty && organizerState.IsNavigationTarget(cell.OriginSlotKey);
+
+        // 7. Cell frame border: Navigation target > Drop Target > Selected > User protection > Search Match > Default.
+        if (isNavigationTarget)
+        {
+            drawList.AddRectFilled(pos - new Vector2(3f, 3f), max + new Vector2(3f, 3f), MaidColors.ToU32(MaidColors.NavigationHighlightFill), s.CellRounding + 2f);
+            drawList.AddRect(pos - new Vector2(3f, 3f), max + new Vector2(3f, 3f), MaidColors.ToU32(MaidColors.NavigationHighlightSurround), s.CellRounding + 2f, ImDrawFlags.None, 5f);
+            drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.NavigationHighlight), s.CellRounding, ImDrawFlags.None, 3f);
+            var targetLabel = "TARGET";
+            var targetSize = ImGui.CalcTextSize(targetLabel);
+            var labelPos = new Vector2(pos.X + MathF.Max(0f, (size.X - targetSize.X) * 0.5f), pos.Y + size.Y - targetSize.Y - 1f);
+            drawList.AddRectFilled(labelPos - new Vector2(2f, 0f), labelPos + targetSize + new Vector2(2f, 1f), MaidColors.ToU32(MaidColors.NavigationHighlightSurround), 2f);
+            drawList.AddText(labelPos, MaidColors.ToU32(MaidColors.NavigationHighlight), targetLabel);
+        }
+        else if (isDropHovered)
         {
             drawList.AddRectFilled(pos, max, MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.22f)), s.CellRounding);
             drawList.AddRect(pos, max, MaidColors.ToU32(p.AccentPrimary), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
@@ -199,6 +211,11 @@ public static class InventoryItemCell
         else if (isSelected)
         {
             drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.Rose), s.CellRounding, ImDrawFlags.None, s.SelectedCellBorderThickness);
+        }
+        else if (!isEmpty && cell.IsProtected)
+        {
+            // User protection uses an outline plus the shield badge, not color alone.
+            drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.StatusProtected), s.CellRounding, ImDrawFlags.None, MathF.Max(2f, s.SelectedCellBorderThickness));
         }
         else if (!isEmpty && cell.IsSearchHighlight)
         {
@@ -262,7 +279,11 @@ public static class InventoryItemCell
 
         if (cell.IsProtected)
         {
-            drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusProtected, 0.92f * alpha)));
+            var badgeMin = new Vector2(max.X - (15f * scale), pos.Y + 1f);
+            var badgeMax = new Vector2(max.X - 1f, pos.Y + (14f * scale));
+            drawList.AddRectFilled(badgeMin, badgeMax, MaidColors.ToU32(new Vector4(0.09f, 0.11f, 0.18f, 0.94f * alpha)), 2f);
+            drawList.AddRect(badgeMin, badgeMax, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusProtected, alpha)), 2f, ImDrawFlags.None, 1f);
+            MaidIcon.DrawAt(drawList, badgeMin + new Vector2(2f * scale, 1f * scale), FontAwesomeIcon.ShieldAlt, MaidColors.WithAlpha(MaidColors.StatusProtected, alpha));
             return;
         }
 
@@ -325,7 +346,7 @@ public static class InventoryItemCell
 
         if (!cell.IsProtected && !container.IsReadOnlyType && container.IsAvailable)
         {
-            using var moveMenu = ImRaii.Menu($"Assign {batchLabel} to Compartment");
+            using var moveMenu = ImRaii.Menu($"Move {batchLabel} to Compartment");
             if (moveMenu)
             {
                 foreach (var target in editableTargets)
@@ -346,19 +367,19 @@ public static class InventoryItemCell
             callbacks.OnRevertStacks(targetKeys);
         }
 
+        // Item protection applies to this exact item identity/stack and persists.
         if (!container.IsReadOnlyType)
         {
-            var stackLocked = cell.StackOverride?.IsProtectedOverride == true;
-            if (ImGui.MenuItem(stackLocked ? "Unlock This Stack" : "Lock This Stack in Current Slot"))
+            var isProtected = cell.IsProtected;
+            if (ImGui.MenuItem(isProtected ? "Remove protection" : "Protect item"))
             {
-                callbacks.OnSetStacksProtected(targetKeys, !stackLocked);
+                callbacks.OnSetStacksProtected(targetKeys, !isProtected);
             }
         }
 
-        var itemOffLimits = cell.ItemOverride?.IsOffLimits == true;
-        if (ImGui.MenuItem(itemOffLimits ? $"Remove Off-Limits from All '{itemName}'" : $"Mark All '{itemName}' Off-Limits"))
+        if (ImGui.MenuItem("Search item"))
         {
-            callbacks.OnToggleItemTypeOffLimits(cell.Stack.ItemId, !itemOffLimits);
+            callbacks.OnSearchItem(cell.Stack.ItemId, cell.Stack.IsHq);
         }
 
         if (cell.StackOverride?.IsAmbiguous == true)

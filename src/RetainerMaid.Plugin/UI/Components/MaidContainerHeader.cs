@@ -27,7 +27,9 @@ public static class MaidContainerHeader
         bool isCollapsed,
         bool isPoppedOut,
         bool isInsidePopOutWindow,
-        bool hasActiveDrag)
+        bool hasActiveDrag,
+        bool isNavigationHighlighted = false,
+        bool isNavigationDestination = false)
     {
         var p = theme.Palette;
         var s = theme.Style;
@@ -72,6 +74,16 @@ public static class MaidContainerHeader
         if (!isInsidePopOutWindow && !hasActiveDrag && ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
             toggleCollapse = true;
+        }
+
+        if (isNavigationHighlighted)
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            MaidBadge.Draw(
+                FontAwesomeIcon.Star,
+                isNavigationDestination ? "RECOMMENDED DESTINATION" : "RECOMMENDED SOURCE",
+                isNavigationDestination ? MaidColors.NavigationHighlight : MaidColors.NavigationHighlightSurround,
+                theme);
         }
 
         ImGui.SameLine(0, 8f * s.Scale);
@@ -140,6 +152,23 @@ public static class MaidContainerHeader
         // Pointer-based hit-test across the ENTIRE header block (works across scroll & pop-out windows!)
         var headerEndMax = ImGui.GetItemRectMax();
         var isDropHovered = false;
+
+        if (isNavigationHighlighted)
+        {
+            var navDrawList = ImGui.GetWindowDrawList();
+            navDrawList.AddRectFilled(
+                headerStartPos - new Vector2(4f, 4f),
+                headerEndMax + new Vector2(4f, 4f),
+                MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.NavigationHighlight, 0.18f)),
+                s.FrameRounding);
+            navDrawList.AddRect(
+                headerStartPos - new Vector2(4f, 4f),
+                headerEndMax + new Vector2(4f, 4f),
+                MaidColors.ToU32(isNavigationDestination ? MaidColors.NavigationHighlight : MaidColors.NavigationHighlightSurround),
+                s.FrameRounding,
+                ImDrawFlags.None,
+                isNavigationDestination ? 3f : 2f);
+        }
 
         if (hasActiveDrag && container.IsEditable)
         {

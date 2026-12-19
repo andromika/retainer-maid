@@ -2,6 +2,7 @@ using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Logging;
 using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
 
@@ -41,8 +42,18 @@ public sealed class ExecutionCoordinator
         var run = CreateRunRecord(initialState.CharacterContentId, plan.MoveGraph, ExecutionMode.Simulation, nowUtc);
         _journalRepository.CreateExecutionRun(run);
 
-        return ExecuteSimulationRun(run, initialState, metadataService, dispositions, backend, nowUtc, cancellationToken);
+        var protectedKeys = BuildProtectedSlotKeys(plan);
+        return ExecuteSimulationRun(run, initialState, metadataService, dispositions, backend, nowUtc, cancellationToken, protectedKeys);
     }
+
+    private static HashSet<string> BuildProtectedSlotKeys(ReorganizationPlan plan)
+        => plan.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal);
 
     public SimulationRunResult ResumeSimulation(
         ExecutionRunRecord existingRun,
@@ -303,7 +314,8 @@ public sealed class ExecutionCoordinator
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         SimulatedInventoryBackend backend,
         DateTimeOffset nowUtc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? userProtectedSlotKeys = null)
     {
         var allViolations = new List<string>();
         var completedIds = run.Entries
@@ -394,7 +406,7 @@ public sealed class ExecutionCoordinator
             }
 
             var postState = backend.CaptureCurrentState(nowUtc);
-            var stepViolations = SimulationInvariantChecker.CheckInvariants(initialState, postState, dispositions);
+            var stepViolations = SimulationInvariantChecker.CheckInvariants(initialState, postState, dispositions, userProtectedSlotKeys);
             if (stepViolations.Count > 0)
             {
                 allViolations.AddRange(stepViolations);

@@ -39,28 +39,36 @@ public sealed class PlanValidationService : IPlanValidationService
             errors.Add(moveGraph.InfeasibilityReason ?? "MoveGraph reported infeasible execution plan.");
         }
 
-        // 1. Validate placements & protected items
+        // 1. Validate placements & user-protected items. System safety classifications
+        // are not movement locks; only explicit user protection blocks movement.
+        var userProtectedSourceKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var placement in layout.Placements)
         {
-            if ((placement.IsProtected || placement.Disposition == ItemDisposition.OffLimits)
-                && !string.Equals(placement.SourceContainerId, placement.TargetContainerId, StringComparison.Ordinal))
+            var sourceKey = OwnershipAssessment.MakeSlotKey(
+                placement.OriginalStack.ContainerId,
+                placement.OriginalStack.SubContainerKey,
+                placement.OriginalStack.SlotIndex);
+            if (placement.IsProtected)
             {
-                errors.Add($"Protected item #{placement.OriginalStack.ItemId} cannot be moved from '{placement.SourceContainerId}' to '{placement.TargetContainerId}'.");
+                userProtectedSourceKeys.Add(sourceKey);
+                if (!string.Equals(placement.SourceContainerId, placement.TargetContainerId, StringComparison.Ordinal))
+                {
+                    errors.Add($"Protected item #{placement.OriginalStack.ItemId} cannot be moved from '{placement.SourceContainerId}' to '{placement.TargetContainerId}'.");
+                }
             }
         }
 
-        // 2. Validate operations against protected items, container availability, and mutability
+        // 2. Validate operations against user-protected items, container availability, and mutability
         var touchedContainers = new HashSet<string>(StringComparer.Ordinal);
         foreach (var op in moveGraph.Operations)
         {
             touchedContainers.Add(op.SourceContainerId);
             touchedContainers.Add(op.DestinationContainerId);
 
-            if (op.Kind != MoveOperationKind.DepositFromPlayer)
+            if (op.Kind != MoveOperationKind.DepositFromPlayer && op.SourceSlotIndex >= 0)
             {
                 var slotKey = OwnershipAssessment.MakeSlotKey(op.SourceContainerId, op.SourceSubContainerKey, op.SourceSlotIndex);
-                if (dispositions.TryGetValue(slotKey, out var decision)
-                    && (decision.Action == ItemDisposition.OffLimits || decision.Classification.HasTag(ClassificationTags.Protected)))
+                if (userProtectedSourceKeys.Contains(slotKey))
                 {
                     errors.Add($"Operation {op.OperationId} attempts to move protected item #{op.ItemId} from {slotKey}.");
                 }

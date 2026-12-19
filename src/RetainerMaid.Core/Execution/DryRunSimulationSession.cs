@@ -1,6 +1,7 @@
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Core.Execution;
@@ -122,7 +123,14 @@ public sealed class DryRunSimulationSession
             return false;
         }
 
-        var violations = SimulationInvariantChecker.CheckInvariants(InitialState, CurrentSimulatedState, _dispositions);
+        var protectedKeys = _plan.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal);
+        var violations = SimulationInvariantChecker.CheckInvariants(InitialState, CurrentSimulatedState, _dispositions, protectedKeys);
         InvariantViolations = violations;
 
         if (violations.Count > 0)

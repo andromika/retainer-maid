@@ -22,8 +22,10 @@ public sealed class DesiredLayoutService
     private readonly IStackLayoutOverrideRepository? _repository;
 
     private readonly Dictionary<string, StackLayoutOverride> _activeOverrides = new(StringComparer.Ordinal);
-    private readonly Stack<Dictionary<string, StackLayoutOverride>> _undoStack = new();
-    private readonly Stack<Dictionary<string, StackLayoutOverride>> _redoStack = new();
+    private readonly Dictionary<string, List<string>> _manualOrder = new(StringComparer.Ordinal);
+    private readonly Stack<LayoutEditSnapshot> _undoStack = new();
+    private readonly Stack<LayoutEditSnapshot> _redoStack = new();
+    private bool _proposalSortCompleted;
 
     private CharacterInventoryState? _state;
     private IMetadataService? _metadataService;
@@ -52,6 +54,7 @@ public sealed class DesiredLayoutService
     public int UndoCount => _undoStack.Count;
     public int RedoCount => _redoStack.Count;
     public int AmbiguousOverrideCount => _activeOverrides.Values.Count(o => o.IsAmbiguous);
+    public IReadOnlyDictionary<string, List<string>> ManualOrder => _manualOrder;
 
     /// <summary>
     /// Synchronizes desired-layout context on initial load or snapshot refresh, reconciling
@@ -65,7 +68,8 @@ public sealed class DesiredLayoutService
         PlanningSettings planningSettings,
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
-        IReadOnlyDictionary<string, StackLayoutOverride>? loadedOverrides = null)
+        IReadOnlyDictionary<string, StackLayoutOverride>? loadedOverrides = null,
+        IReadOnlyDictionary<string, List<string>>? loadedLayoutOrder = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -79,6 +83,12 @@ public sealed class DesiredLayoutService
             _undoStack.Clear();
             _redoStack.Clear();
             _activeOverrides.Clear();
+            _manualOrder.Clear();
+            _proposalSortCompleted = false;
+        }
+        else if (_state is null)
+        {
+            _proposalSortCompleted = false;
         }
 
         if (loadedOverrides is not null)
@@ -87,6 +97,20 @@ public sealed class DesiredLayoutService
             foreach (var kvp in loadedOverrides)
             {
                 _activeOverrides[kvp.Key] = kvp.Value;
+            }
+        }
+
+        if (loadedLayoutOrder is not null)
+        {
+            _manualOrder.Clear();
+            foreach (var kvp in loadedLayoutOrder)
+            {
+                _manualOrder[kvp.Key] = kvp.Value.ToList();
+            }
+
+            if (_manualOrder.Values.Any(list => list.Count > 0))
+            {
+                _proposalSortCompleted = true;
             }
         }
 
@@ -102,7 +126,14 @@ public sealed class DesiredLayoutService
             ReconcileOverridesWithSnapshot(state, nowUtc);
         }
 
-        return RecomputePlan(nowUtc);
+        var hasPersistedSlotOrder = _activeOverrides.Values.Any(o =>
+            !o.IsAmbiguous
+            && !string.IsNullOrWhiteSpace(o.TargetContainerId)
+            && o.PreferredTargetLinearSlot.HasValue);
+        var sortOnce = !_proposalSortCompleted && !hasPersistedSlotOrder;
+        var plan = RecomputePlan(nowUtc, sortOnce);
+        _proposalSortCompleted = true;
+        return plan;
     }
 
     /// <summary>
@@ -113,8 +144,7 @@ public sealed class DesiredLayoutService
         IReadOnlyList<string> sourceSlotKeys,
         string targetContainerId,
         int? preferredTargetLinearSlot,
-        DateTimeOffset nowUtc,
-        bool allowProtectedMove = false)
+        DateTimeOffset nowUtc)
     {
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
@@ -197,12 +227,12 @@ public sealed class DesiredLayoutService
             }
 
             var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
-            if (IsStackProtected(key, found.Stack.ItemId) && !allowProtectedMove)
+            if (IsStackProtected(key))
             {
                 var name = meta?.Name ?? $"Item #{found.Stack.ItemId}";
                 return DesiredLayoutEditResult.Rejected(
                     DesiredLayoutRejectionCode.ProtectedItem,
-                    $"Cannot move '{name}': item is protected or locked.");
+                    $"Cannot move '{name}': remove its protection first.");
             }
 
             movingStacks.Add((key, found.Container, found.Stack, meta));
@@ -274,8 +304,16 @@ public sealed class DesiredLayoutService
                 $"Cannot move to '{targetSnap.DisplayName}': capacity exceeded ({currentPlannedInTarget + additionalSlotsNeeded} / {targetSnap.Capacity} slots).");
         }
 
-        // Commit edit to desired layout with Undo recording
+        // Commit edit to desired layout with Undo recording. Preserve the current visual order
+        // before the move so the recompute never sorts the layout.
+        var previousSlots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
+        CaptureManualOrderFromPlan(previousSlots);
         RecordUndoSnapshot();
+        UpdateManualOrderForMove(
+            movingStacks.Select(m => m.SlotKey).ToList(),
+            targetContainerId,
+            preferredTargetLinearSlot,
+            previousSlots);
 
         // If dropping a single stack onto a specific linear slot already claimed by another stack's pin in this container,
         // swap or clear the other stack's slot pin so explicit slot placement always takes effect.
@@ -327,16 +365,17 @@ public sealed class DesiredLayoutService
         }
 
         PersistOverrides(nowUtc);
-        var updatedPlan = RecomputePlan(nowUtc);
+        PersistManualOrder(nowUtc);
+        var updatedPlan = RecomputePlan(nowUtc, sortPlacements: false);
         var countLabel = movingStacks.Count == 1
             ? (movingStacks[0].Meta?.Name ?? $"Item #{movingStacks[0].Stack.ItemId}")
             : $"{movingStacks.Count} stacks";
 
-        return DesiredLayoutEditResult.Ok($"Assigned {countLabel} to {targetSnap.DisplayName}.", updatedPlan);
+        return DesiredLayoutEditResult.Ok($"Moved {countLabel} to {targetSnap.DisplayName}.", updatedPlan);
     }
 
     /// <summary>
-    /// Locks or unlocks specific physical item stacks in place (stack-level protection).
+    /// Protects or unprotects specific physical item stacks (stack-level user protection).
     /// </summary>
     public DesiredLayoutEditResult SetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected, DateTimeOffset nowUtc)
     {
@@ -352,6 +391,7 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "No valid item stacks selected.");
         }
 
+        CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
 
         foreach (var key in valid)
@@ -384,8 +424,11 @@ public sealed class DesiredLayoutService
         }
 
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
-        return DesiredLayoutEditResult.Ok(isProtected ? $"Locked {valid.Count} stack(s) in current slot." : $"Unlocked {valid.Count} stack(s).", plan);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
+        return DesiredLayoutEditResult.Ok(
+            isProtected ? $"Protected {valid.Count} stack(s) from movement." : $"Removed protection from {valid.Count} stack(s).",
+            plan);
     }
 
     /// <summary>
@@ -404,6 +447,7 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Ok("Selected stack(s) already follow the proposal.", _currentPlan);
         }
 
+        CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
         foreach (var key in affected)
         {
@@ -411,7 +455,8 @@ public sealed class DesiredLayoutService
         }
 
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
         return DesiredLayoutEditResult.Ok($"Reverted {affected.Count} stack override(s) to proposal.", plan);
     }
 
@@ -426,6 +471,7 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "Ambiguous override not found.");
         }
 
+        CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
         _activeOverrides.Remove(ambiguousOriginKey);
 
@@ -452,7 +498,8 @@ public sealed class DesiredLayoutService
         }
 
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
         return DesiredLayoutEditResult.Ok(
             string.IsNullOrWhiteSpace(newSlotKey) ? "Dismissed ambiguous stack override." : "Rebound stack override.",
             plan);
@@ -468,11 +515,12 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to undo.");
         }
 
-        _redoStack.Push(CloneOverrides(_activeOverrides));
+        _redoStack.Push(CaptureSnapshot());
         var previous = _undoStack.Pop();
-        RestoreOverrides(previous);
+        RestoreSnapshot(previous);
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
         return DesiredLayoutEditResult.Ok("Undid last layout edit.", plan);
     }
 
@@ -486,74 +534,122 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to redo.");
         }
 
-        _undoStack.Push(CloneOverrides(_activeOverrides));
+        _undoStack.Push(CaptureSnapshot());
         var next = _redoStack.Pop();
-        RestoreOverrides(next);
+        RestoreSnapshot(next);
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
         return DesiredLayoutEditResult.Ok("Redid layout edit.", plan);
     }
 
     /// <summary>
-    /// Restores the optimizer's proposal by clearing destination overrides (preserving explicit protection locks unless requested),
-    /// while recording an Undo checkpoint and never mutating the original inventory snapshot.
+    /// Restores the optimizer's proposal by clearing destination overrides and manual order
+    /// (preserving explicit user protection unless requested), then sorts the new proposal once.
     /// </summary>
     public DesiredLayoutEditResult ResetToProposal(DateTimeOffset nowUtc, bool clearProtectionLocks = false)
     {
         var hasChanges = clearProtectionLocks
-            ? _activeOverrides.Count > 0
-            : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous);
+            ? _activeOverrides.Count > 0 || _manualOrder.Count > 0
+            : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous)
+              || _manualOrder.Values.Any(list => list.Count > 0);
 
         if (!hasChanges)
         {
             return DesiredLayoutEditResult.Ok("Layout already matches optimizer proposal.", _currentPlan);
         }
 
+        CaptureCurrentVisualOrderForUndo();
+        RecordUndoSnapshot();
+        ClearManualOverrides(clearProtectionLocks, nowUtc);
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        _proposalSortCompleted = true;
+        var plan = RecomputePlan(nowUtc, sortPlacements: true);
+        return DesiredLayoutEditResult.Ok("Reset desired layout to optimizer proposal.", plan);
+    }
+
+    /// <summary>
+    /// Explicit Recalculate: builds a fresh proposal from current rules and sorts it once,
+    /// preserving only explicit user protection.
+    /// </summary>
+    public DesiredLayoutEditResult RecalculateProposal(DateTimeOffset nowUtc)
+    {
+        CaptureCurrentVisualOrderForUndo();
+        RecordUndoSnapshot();
+        ClearManualOverrides(clearProtectionLocks: false, nowUtc);
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        _proposalSortCompleted = true;
+        var plan = RecomputePlan(nowUtc, sortPlacements: true);
+        return DesiredLayoutEditResult.Ok("Recalculated layout proposal.", plan);
+    }
+
+    /// <summary>
+    /// Explicit Re-sort: reapplies sorting/grouping rules to the current planned layout only.
+    /// User-protected placements keep their positions and target containers.
+    /// </summary>
+    public DesiredLayoutEditResult ReSort(DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null || _currentPlan is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        var placements = _currentPlan.Layout.Placements;
+        var distinctIds = placements.Select(p => p.OriginalStack.ItemId).Distinct().ToList();
+        var metadataById = _metadataService.GetItemMetadataBatch(distinctIds);
+
+        CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
 
-        if (clearProtectionLocks)
+        // Non-protected placements lose explicit slot pins so sorting can reorder them.
+        foreach (var p in placements)
         {
-            _activeOverrides.Clear();
-        }
-        else
-        {
-            var keysToRemove = new List<string>();
-            var updated = new List<(string Key, StackLayoutOverride Value)>();
-
-            foreach (var (key, ov) in _activeOverrides)
+            if (IsPlacementUserProtected(p))
             {
-                if (ov.IsProtectedOverride == true && !ov.IsAmbiguous)
+                continue;
+            }
+
+            var key = PlannedSlotLayout.KeyOf(p);
+            if (_activeOverrides.TryGetValue(key, out var ov))
+            {
+                if (ov.PreferredTargetLinearSlot.HasValue)
                 {
-                    if (!string.IsNullOrWhiteSpace(ov.TargetContainerId) || ov.PreferredTargetLinearSlot.HasValue)
+                    _activeOverrides[key] = ov with
                     {
-                        updated.Add((key, ov with
-                        {
-                            TargetContainerId = null,
-                            PreferredTargetLinearSlot = null,
-                            UpdatedAtUtc = nowUtc,
-                        }));
-                    }
-                }
-                else
-                {
-                    keysToRemove.Add(key);
+                        PreferredTargetLinearSlot = null,
+                        UpdatedAtUtc = nowUtc,
+                    };
                 }
             }
+        }
 
-            foreach (var k in keysToRemove)
-            {
-                _activeOverrides.Remove(k);
-            }
+        var newOrder = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var group in placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
+        {
+            var list = group.ToList();
+            var protectedKeys = list
+                .Where(p => IsPlacementUserProtected(p) || p.ConsolidateIntoSlotKey is not null)
+                .Select(PlannedSlotLayout.KeyOf)
+                .ToList();
+            var sortable = list
+                .Where(p => !IsPlacementUserProtected(p) && p.ConsolidateIntoSlotKey is null)
+                .ToList();
+            sortable.Sort((a, b) => LayoutOptimizationService.CompareForGrouping(a, b, metadataById));
+            newOrder[group.Key] = [.. protectedKeys, .. sortable.Select(PlannedSlotLayout.KeyOf)];
+        }
 
-            foreach (var (k, v) in updated)
-            {
-                _activeOverrides[k] = v;
-            }
+        _manualOrder.Clear();
+        foreach (var (containerId, keys) in newOrder)
+        {
+            _manualOrder[containerId] = keys;
         }
 
         PersistOverrides(nowUtc);
-        var plan = RecomputePlan(nowUtc);
-        return DesiredLayoutEditResult.Ok("Reset desired layout to optimizer proposal.", plan);
+        PersistManualOrder(nowUtc);
+        var plan = RecomputePlan(nowUtc, sortPlacements: false);
+        return DesiredLayoutEditResult.Ok("Re-sorted the current planned layout.", plan);
     }
 
     public static bool IsWritableStorageType(ContainerType type) => type is
@@ -562,28 +658,14 @@ public sealed class DesiredLayoutService
         or ContainerType.PremiumSaddlebag
         or ContainerType.Retainer;
 
-    private bool IsStackProtected(string slotKey, uint itemId)
-    {
-        if (_activeOverrides.TryGetValue(slotKey, out var stackOv) && stackOv.IsProtectedOverride == true && !stackOv.IsAmbiguous)
-        {
-            return true;
-        }
+    private bool IsStackProtected(string slotKey)
+        => _activeOverrides.TryGetValue(slotKey, out var stackOv)
+           && stackOv.IsProtectedOverride == true
+           && !stackOv.IsAmbiguous;
 
-        if (_itemOverrides.TryGetValue(itemId, out var itemOv) && itemOv.IsOffLimits)
-        {
-            return true;
-        }
-
-        if (_dispositions.TryGetValue(slotKey, out var decision))
-        {
-            if (decision.Action == ItemDisposition.OffLimits || decision.Classification.HasTag(ClassificationTags.Protected))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    private bool IsPlacementUserProtected(PlannedItemPlacement placement)
+        => placement.IsProtected
+           || IsStackProtected(PlannedSlotLayout.KeyOf(placement));
 
     private void ReconcileOverridesWithSnapshot(CharacterInventoryState state, DateTimeOffset nowUtc)
     {
@@ -699,7 +781,7 @@ public sealed class DesiredLayoutService
         }
     }
 
-    private ReorganizationPlan RecomputePlan(DateTimeOffset nowUtc)
+    private ReorganizationPlan RecomputePlan(DateTimeOffset nowUtc, bool sortPlacements)
     {
         if (_state is null || _metadataService is null)
         {
@@ -714,7 +796,13 @@ public sealed class DesiredLayoutService
             _planningSettings,
             nowUtc,
             _usageProfiles,
-            _activeOverrides);
+            _activeOverrides,
+            sortPlacements);
+
+        if (!sortPlacements && _manualOrder.Count > 0)
+        {
+            layout = ApplyManualOrder(layout);
+        }
 
         var moveGraph = _moveGraphService.BuildMoveGraph(_state, layout);
         var validation = _planValidator.Validate(_state, layout, moveGraph, _dispositions);
@@ -728,18 +816,168 @@ public sealed class DesiredLayoutService
         return _currentPlan;
     }
 
+    private ProposedLayout ApplyManualOrder(ProposedLayout layout)
+    {
+        var ordered = new List<PlannedItemPlacement>(layout.Placements.Count);
+        foreach (var group in layout.Placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
+        {
+            if (!_manualOrder.TryGetValue(group.Key, out var order) || order.Count == 0)
+            {
+                ordered.AddRange(group);
+                continue;
+            }
+
+            var byKey = group.ToDictionary(PlannedSlotLayout.KeyOf, p => p, StringComparer.Ordinal);
+            var emitted = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var key in order)
+            {
+                if (byKey.TryGetValue(key, out var placement) && emitted.Add(key))
+                {
+                    ordered.Add(placement);
+                }
+            }
+
+            foreach (var placement in group)
+            {
+                if (emitted.Add(PlannedSlotLayout.KeyOf(placement)))
+                {
+                    ordered.Add(placement);
+                }
+            }
+        }
+
+        return new ProposedLayout
+        {
+            CharacterContentId = layout.CharacterContentId,
+            GeneratedAtUtc = layout.GeneratedAtUtc,
+            Containers = layout.Containers,
+            Placements = ordered,
+            Warnings = layout.Warnings,
+            PhysicalMoveCount = layout.PhysicalMoveCount,
+            ConsolidationCount = layout.ConsolidationCount,
+            SlotsFreedByConsolidation = layout.SlotsFreedByConsolidation,
+            PlannedNpcSaleCount = layout.PlannedNpcSaleCount,
+            RetainerVisitCount = layout.RetainerVisitCount,
+        };
+    }
+
+    private void CaptureCurrentVisualOrderForUndo()
+    {
+        if (_currentPlan is null || _state is null)
+        {
+            return;
+        }
+
+        CaptureManualOrderFromPlan(PlannedSlotLayout.Compute(_currentPlan.Layout, _state));
+    }
+
+    private void CaptureManualOrderFromPlan(IReadOnlyDictionary<string, int> slots)
+    {
+        if (_currentPlan is null)
+        {
+            return;
+        }
+
+        _manualOrder.Clear();
+        foreach (var group in _currentPlan.Layout.Placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
+        {
+            var keys = group
+                .Select(p => (Key: PlannedSlotLayout.KeyOf(p), Slot: slots.GetValueOrDefault(PlannedSlotLayout.KeyOf(p), int.MaxValue)))
+                .OrderBy(x => x.Slot)
+                .Select(x => x.Key)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            _manualOrder[group.Key] = keys;
+        }
+    }
+
+    private void UpdateManualOrderForMove(
+        IReadOnlyList<string> movingKeys,
+        string targetContainerId,
+        int? preferredTargetLinearSlot,
+        IReadOnlyDictionary<string, int> previousSlots)
+    {
+        foreach (var list in _manualOrder.Values)
+        {
+            list.RemoveAll(k => movingKeys.Contains(k, StringComparer.Ordinal));
+        }
+
+        if (!_manualOrder.TryGetValue(targetContainerId, out var targetList))
+        {
+            targetList = [];
+            _manualOrder[targetContainerId] = targetList;
+        }
+
+        var insertIndex = targetList.Count;
+        if (preferredTargetLinearSlot.HasValue)
+        {
+            for (var i = 0; i < targetList.Count; i++)
+            {
+                if (previousSlots.TryGetValue(targetList[i], out var slot) && slot > preferredTargetLinearSlot.Value)
+                {
+                    insertIndex = i;
+                    break;
+                }
+            }
+        }
+
+        targetList.InsertRange(insertIndex, movingKeys);
+    }
+
+    private void ClearManualOverrides(bool clearProtectionLocks, DateTimeOffset nowUtc)
+    {
+        _manualOrder.Clear();
+        if (clearProtectionLocks)
+        {
+            _activeOverrides.Clear();
+            return;
+        }
+
+        var keysToRemove = new List<string>();
+        foreach (var (key, ov) in _activeOverrides)
+        {
+            if (ov.IsProtectedOverride == true && !ov.IsAmbiguous)
+            {
+                _activeOverrides[key] = ov with
+                {
+                    TargetContainerId = null,
+                    PreferredTargetLinearSlot = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+            else
+            {
+                keysToRemove.Add(key);
+            }
+        }
+
+        foreach (var key in keysToRemove)
+        {
+            _activeOverrides.Remove(key);
+        }
+    }
+
+    private LayoutEditSnapshot CaptureSnapshot()
+        => new(CloneOverrides(_activeOverrides), CloneOrder(_manualOrder));
+
     private void RecordUndoSnapshot()
     {
-        _undoStack.Push(CloneOverrides(_activeOverrides));
+        _undoStack.Push(CaptureSnapshot());
         _redoStack.Clear();
     }
 
-    private void RestoreOverrides(Dictionary<string, StackLayoutOverride> source)
+    private void RestoreSnapshot(LayoutEditSnapshot snapshot)
     {
         _activeOverrides.Clear();
-        foreach (var (k, v) in source)
+        foreach (var (k, v) in snapshot.Overrides)
         {
             _activeOverrides[k] = v;
+        }
+
+        _manualOrder.Clear();
+        foreach (var (k, v) in snapshot.Order)
+        {
+            _manualOrder[k] = v.ToList();
         }
     }
 
@@ -753,6 +991,16 @@ public sealed class DesiredLayoutService
         return copy;
     }
 
+    private static Dictionary<string, List<string>> CloneOrder(IReadOnlyDictionary<string, List<string>> source)
+    {
+        var copy = new Dictionary<string, List<string>>(source.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in source)
+        {
+            copy[k] = v.ToList();
+        }
+        return copy;
+    }
+
     private void PersistOverrides(DateTimeOffset nowUtc)
     {
         if (_repository is not null && _state is not null && _state.CharacterContentId != 0)
@@ -760,6 +1008,18 @@ public sealed class DesiredLayoutService
             _repository.ReplaceStackLayoutOverrides(_state.CharacterContentId, _activeOverrides.Values, nowUtc);
         }
     }
+
+    private void PersistManualOrder(DateTimeOffset nowUtc)
+    {
+        if (_repository is not null && _state is not null && _state.CharacterContentId != 0)
+        {
+            _repository.SaveLayoutOrder(_state.CharacterContentId, _manualOrder, nowUtc);
+        }
+    }
+
+    private sealed record LayoutEditSnapshot(
+        Dictionary<string, StackLayoutOverride> Overrides,
+        Dictionary<string, List<string>> Order);
 
     private static Dictionary<string, (ContainerSnapshot Container, ItemStack Stack)> BuildSlotLookup(CharacterInventoryState state)
     {

@@ -45,6 +45,7 @@ public sealed class OrganizerWindow
     private readonly Action _onRedo;
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
+    private readonly Action _onResort;
     private readonly Action _onNavigateToExecution;
     private readonly Action _onScanRequested;
 
@@ -61,6 +62,7 @@ public sealed class OrganizerWindow
         Action onRedo,
         Action onResetToProposal,
         Action onRecalculatePlan,
+        Action onResort,
         Action onNavigateToExecution,
         Action onScanRequested)
     {
@@ -74,6 +76,7 @@ public sealed class OrganizerWindow
         _onRedo = onRedo;
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
+        _onResort = onResort;
         _onNavigateToExecution = onNavigateToExecution;
         _onScanRequested = onScanRequested;
     }
@@ -105,6 +108,7 @@ public sealed class OrganizerWindow
 
         // Keyboard shortcuts for Undo (Ctrl+Z) / Redo (Ctrl+Y) when no text input is active
         HandleKeyboardShortcuts();
+        _organizerState.TickNavigationHighlight();
 
         // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
         DrawTopViewAndSearchStrip(plan, theme);
@@ -194,6 +198,16 @@ public sealed class OrganizerWindow
                             isInsidePopOutWindow: false);
                     }
                 }
+
+                // Scroll only this cabinet child to the navigation target. The target block is forced
+                // to draw even when far off-screen, so mouse-wheel scrolling stays free afterwards.
+                var cabinetPos = ImGui.GetWindowPos();
+                var cabinetSize = ImGui.GetWindowSize();
+                _organizerState.ApplyPendingScrollFocus(
+                    cabinetPos.Y,
+                    cabinetPos.Y + cabinetSize.Y,
+                    ImGui.GetScrollMaxY(),
+                    18f * s.Scale);
             }
         }
 
@@ -249,6 +263,7 @@ public sealed class OrganizerWindow
         if (ImGui.InputTextWithHint("##OrgGlobalSearch", "Search items, category, tag, #ID...", ref query, 128))
         {
             _organizerState.Filters.SearchQuery = query;
+            _organizerState.Filters.ExactSearch = null;
             _organizerState.MarkDirty();
         }
 
@@ -508,24 +523,6 @@ public sealed class OrganizerWindow
 
     private void DrawValidationAndFeedbackBanners(ReorganizationPlan plan, MaidTheme theme)
     {
-        if (_organizerState.HasPendingProtectedDrop)
-        {
-            MaidIcon.DrawInline(
-                FontAwesomeIcon.ExclamationTriangle,
-                MaidColors.StatusReview,
-                $"Locked item move needs confirmation: {_organizerState.PendingProtectedDropMessage}");
-            ImGui.SameLine();
-            if (MaidButton.Small("Move Anyway##conf_prot_move", theme, active: true))
-            {
-                _gridCallbacks.OnConfirmProtectedDrop();
-            }
-            ImGui.SameLine();
-            if (MaidButton.Small("Cancel##conf_prot_cancel", theme))
-            {
-                _gridCallbacks.OnCancelProtectedDrop();
-            }
-        }
-
         if (!string.IsNullOrWhiteSpace(_organizerState.LastFeedbackMessage))
         {
             var col = _organizerState.LastFeedbackIsError ? MaidColors.StatusError : MaidColors.StatusFresh;
@@ -637,6 +634,12 @@ public sealed class OrganizerWindow
         if (MaidButton.Neutral("Recalculate", theme))
         {
             _onRecalculatePlan();
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        if (MaidButton.Neutral("Re-sort##resortLayout", theme))
+        {
+            _onResort();
         }
 
         ImGui.SameLine(0, 12f * s.Scale);

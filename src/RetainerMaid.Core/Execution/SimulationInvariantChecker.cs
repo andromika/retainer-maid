@@ -10,7 +10,8 @@ public static class SimulationInvariantChecker
     public static IReadOnlyList<string> CheckInvariants(
         CharacterInventoryState initial,
         CharacterInventoryState current,
-        IReadOnlyDictionary<string, DispositionDecision> dispositions)
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyCollection<string>? userProtectedSlotKeys = null)
     {
         ArgumentNullException.ThrowIfNull(initial);
         ArgumentNullException.ThrowIfNull(current);
@@ -19,6 +20,7 @@ public static class SimulationInvariantChecker
         var violations = new List<string>();
 
         // 1. Quantity conservation per IdentityKey (no duplication, no loss)
+        _ = dispositions;
         var initialTotals = SumByIdentity(initial);
         var currentTotals = SumByIdentity(current);
 
@@ -54,17 +56,18 @@ public static class SimulationInvariantChecker
             }
         }
 
-        // 3. Protected items must remain in their exact original container with exact quantity
+        // 3. User-protected items must remain in their exact original container with exact quantity.
+        // System safety classifications are not movement locks.
         var currentByContainer = current.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot, StringComparer.Ordinal);
         var protectedExpectedByContainer = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
 
+        if (userProtectedSlotKeys is { Count: > 0 })
         foreach (var entry in initial.Containers)
         {
             foreach (var item in entry.Snapshot.Items)
             {
                 var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
-                if (dispositions.TryGetValue(slotKey, out var d)
-                    && (d.Action == ItemDisposition.OffLimits || d.Classification.HasTag(ClassificationTags.Protected)))
+                if (userProtectedSlotKeys.Contains(slotKey))
                 {
                     if (!protectedExpectedByContainer.TryGetValue(entry.Snapshot.ContainerId, out var map))
                     {
