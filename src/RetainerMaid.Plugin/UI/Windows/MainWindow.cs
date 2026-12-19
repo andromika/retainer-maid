@@ -21,6 +21,7 @@ public sealed class MainWindow : Window
     private readonly OrganizerState _organizerState;
     private readonly DashboardWindow _dashboardView;
     private readonly OrganizerWindow _organizerView;
+    private readonly AssignmentsWindow _assignmentsView;
     private readonly AdvisorWindow _advisorView;
     private readonly ExecutionWindow _executionView;
     private readonly SellingWindow _sellingView;
@@ -40,6 +41,7 @@ public sealed class MainWindow : Window
         OrganizerState organizerState,
         DashboardWindow dashboardView,
         OrganizerWindow organizerView,
+        AssignmentsWindow assignmentsView,
         AdvisorWindow advisorView,
         ExecutionWindow executionView,
         SellingWindow sellingView,
@@ -52,6 +54,7 @@ public sealed class MainWindow : Window
         _organizerState = organizerState;
         _dashboardView = dashboardView;
         _organizerView = organizerView;
+        _assignmentsView = assignmentsView;
         _advisorView = advisorView;
         _executionView = executionView;
         _sellingView = sellingView;
@@ -59,6 +62,7 @@ public sealed class MainWindow : Window
         _onPersistSettings = onPersistSettings;
         _onGlobalEmergencyStop = onGlobalEmergencyStop;
 
+        Flags |= ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         Size = new Vector2(1280, 780);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
@@ -225,6 +229,11 @@ public sealed class MainWindow : Window
             _activeSection = MaidNavSection.Organizer;
         }
 
+        if (MaidButton.NavItem("assignments", FontAwesomeIcon.Tasks, "ASSIGNMENTS", _activeSection == MaidNavSection.Assignments, isCollapsed, theme))
+        {
+            _activeSection = MaidNavSection.Assignments;
+        }
+
         if (MaidButton.NavItem("advisor", FontAwesomeIcon.BookOpen, "ADVISOR", _activeSection == MaidNavSection.Advisor, isCollapsed, theme, _advisoryCount > 0 ? _advisoryCount.ToString() : null))
         {
             _activeSection = MaidNavSection.Advisor;
@@ -272,6 +281,9 @@ public sealed class MainWindow : Window
                 break;
             case MaidNavSection.Organizer:
                 _organizerView.Draw();
+                break;
+            case MaidNavSection.Assignments:
+                _assignmentsView.Draw();
                 break;
             case MaidNavSection.Advisor:
                 _advisorView.Draw();

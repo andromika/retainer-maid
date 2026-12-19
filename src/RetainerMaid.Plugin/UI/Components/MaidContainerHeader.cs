@@ -28,6 +28,8 @@ public static class MaidContainerHeader
         bool isPoppedOut,
         bool isInsidePopOutWindow,
         bool hasActiveDrag,
+        bool canSort,
+        Action<string> onSortContainer,
         bool isNavigationHighlighted = false,
         bool isNavigationDestination = false)
     {
@@ -63,6 +65,14 @@ public static class MaidContainerHeader
         {
             MaidIcon.Draw(FontAwesomeIcon.Heart, container.IsAvailable ? p.AccentPrimary : MaidColors.StatusUnavailable);
             ImGui.SameLine(0, 5f * s.Scale);
+        }
+
+        if (canSort && container.IsEditable)
+        {
+            if (MaidButton.Small("Sort##sort", theme))
+                onSortContainer(container.ContainerId);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Sort this planned container by item ID");
+            ImGui.SameLine(0, 6f * s.Scale);
         }
 
         var headerTitle = !string.IsNullOrWhiteSpace(container.RoleName)
@@ -123,7 +133,7 @@ public static class MaidContainerHeader
         var popLabel = isInsidePopOutWindow || isPoppedOut ? "Dock" : "Pop Out";
 
         var rightWidth = ImGui.CalcTextSize(slotSummary).X + ImGui.CalcTextSize(popLabel).X + (36f * s.Scale);
-        var avail = ImGui.GetContentRegionAvail().X;
+        var avail = MaidPanel.GetContentWidth(theme);
         if (avail > rightWidth + 10f)
         {
             ImGui.SameLine(ImGui.GetCursorPosX() + avail - rightWidth);

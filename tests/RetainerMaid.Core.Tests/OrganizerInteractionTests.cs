@@ -258,25 +258,25 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.Equal(1, initialSlots["retainer:1|RetainerPage1|2"]);
         Assert.Equal(2, initialSlots["retainer:1|RetainerPage1|0"]);
 
-        // Dropping on an occupied slot swaps the two stacks without sorting others.
-        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 0, now.AddMilliseconds(100));
+        // Dropping on the occupied second slot swaps the visible stacks without moving the third.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 1, now.AddMilliseconds(100));
         Assert.True(move.Accepted);
-        var movedSlots = PlannedSlotLayout.Compute(move.UpdatedPlan!.Layout, state);
-        Assert.Equal(0, movedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(2, movedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(1, movedSlots["retainer:1|RetainerPage1|2"]);
+        var movedSlots = PlannedSlotLayout.ComputeOrganizerVisual(move.UpdatedPlan!.Layout, state);
+        Assert.Equal(1, movedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(0, movedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, movedSlots["retainer:1|RetainerPage1|2"]);
 
         // A snapshot/UI refresh does not sort.
         var refreshed = service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now.AddMilliseconds(200));
-        var refreshedSlots = PlannedSlotLayout.Compute(refreshed.Layout, state);
-        Assert.Equal(0, refreshedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(2, refreshedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(1, refreshedSlots["retainer:1|RetainerPage1|2"]);
+        var refreshedSlots = PlannedSlotLayout.ComputeOrganizerVisual(refreshed.Layout, state);
+        Assert.Equal(1, refreshedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(0, refreshedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, refreshedSlots["retainer:1|RetainerPage1|2"]);
 
-        // Undo restores the exact previous sorted arrangement without sorting.
+        // Undo restores the exact previous visible arrangement without sorting.
         var undo = service.Undo(now.AddMilliseconds(300));
         Assert.True(undo.Accepted);
-        var undoneSlots = PlannedSlotLayout.Compute(undo.UpdatedPlan!.Layout, state);
+        var undoneSlots = PlannedSlotLayout.ComputeOrganizerVisual(undo.UpdatedPlan!.Layout, state);
         Assert.Equal(0, undoneSlots["retainer:1|RetainerPage1|1"]);
         Assert.Equal(1, undoneSlots["retainer:1|RetainerPage1|2"]);
         Assert.Equal(2, undoneSlots["retainer:1|RetainerPage1|0"]);
@@ -284,10 +284,10 @@ public sealed class OrganizerInteractionTests : IDisposable
         // Redo restores the exact manual arrangement without sorting.
         var redo = service.Redo(now.AddMilliseconds(400));
         Assert.True(redo.Accepted);
-        var redoneSlots = PlannedSlotLayout.Compute(redo.UpdatedPlan!.Layout, state);
-        Assert.Equal(0, redoneSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(2, redoneSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(1, redoneSlots["retainer:1|RetainerPage1|2"]);
+        var redoneSlots = PlannedSlotLayout.ComputeOrganizerVisual(redo.UpdatedPlan!.Layout, state);
+        Assert.Equal(1, redoneSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(0, redoneSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, redoneSlots["retainer:1|RetainerPage1|2"]);
 
         // Reopening the plugin restores persisted manual ordering without sorting.
         var reopened = new DesiredLayoutService(repository: _repository);
@@ -300,10 +300,10 @@ public sealed class OrganizerInteractionTests : IDisposable
             now.AddMilliseconds(500),
             loadedOverrides: _repository.LoadStackLayoutOverrides(42),
             loadedLayoutOrder: _repository.LoadLayoutOrder(42));
-        var reopenedSlots = PlannedSlotLayout.Compute(reopenedPlan.Layout, state);
-        Assert.Equal(0, reopenedSlots["retainer:1|RetainerPage1|0"]);
-        Assert.Equal(2, reopenedSlots["retainer:1|RetainerPage1|1"]);
-        Assert.Equal(1, reopenedSlots["retainer:1|RetainerPage1|2"]);
+        var reopenedSlots = PlannedSlotLayout.ComputeOrganizerVisual(reopenedPlan.Layout, state);
+        Assert.Equal(1, reopenedSlots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(0, reopenedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(2, reopenedSlots["retainer:1|RetainerPage1|2"]);
     }
 
     [Fact]
@@ -346,12 +346,92 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var resort = service.ReSort(now.AddMilliseconds(40));
         Assert.True(resort.Accepted);
-        var afterSort = PlannedSlotLayout.Compute(resort.UpdatedPlan!.Layout, state);
+        var afterSort = PlannedSlotLayout.ComputeOrganizerVisual(resort.UpdatedPlan!.Layout, state);
         Assert.Equal(0, afterSort["retainer:1|RetainerPage1|1"]);
         Assert.Equal(1, afterSort["retainer:1|RetainerPage1|2"]);
         Assert.Equal(2, afterSort["retainer:1|RetainerPage1|0"]);
         Assert.Equal(5, afterSort["retainer:1|RetainerPage1|5"]);
         Assert.True(resort.UpdatedPlan.Layout.Placements.Single(p => p.OriginalStack.IdentityKey == "inst:104:0").IsProtected);
+    }
+
+    [Fact]
+    public void ReSort_RemovesEmptySpaces_CreatedByManualMove()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = MakeMetadata();
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+        };
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+
+        // Dropping an item into a far slot leaves gaps in the planned grid.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 5, now.AddMilliseconds(10));
+        Assert.True(move.Accepted);
+        var movedSlots = PlannedSlotLayout.ComputeOrganizerVisual(move.UpdatedPlan!.Layout, state);
+        Assert.Equal(5, movedSlots["retainer:1|RetainerPage1|0"]);
+
+        // Re-sort compacts the container again: no empty spaces before the last item.
+        var resort = service.ReSort(now.AddMilliseconds(20));
+        Assert.True(resort.Accepted);
+        var sortedSlots = PlannedSlotLayout.ComputeOrganizerVisual(resort.UpdatedPlan!.Layout, state);
+        var usedSlots = sortedSlots.Values.OrderBy(s => s).ToList();
+        Assert.Equal([0, 1, 2], usedSlots);
+        Assert.Equal(0, sortedSlots["retainer:1|RetainerPage1|1"]);
+        Assert.Equal(1, sortedSlots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(2, sortedSlots["retainer:1|RetainerPage1|0"]);
+    }
+
+    [Fact]
+    public void ReSort_SortsByUiCategoryIdThenItemId_NotByName()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [200] = new() { ItemId = 200, Name = "Zeta", StackSize = 99, UiCategoryId = 50, UiCategoryName = "Same Category" },
+            [201] = new() { ItemId = 201, Name = "Alpha", StackSize = 99, UiCategoryId = 50, UiCategoryName = "Same Category" },
+            [150] = new() { ItemId = 150, Name = "Misc", StackSize = 99, UiCategoryId = 48, UiCategoryName = "Lumber" },
+        });
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 200, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 201, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 150, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, now, [], retainerId: 2),
+        ]);
+        var dispositions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(200, "stack:200:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(201, "stack:201:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(150, "stack:150:0", ItemDisposition.Keep),
+        };
+        var service = new DesiredLayoutService(repository: _repository);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+
+        // User swaps ZZZ items so 201 is before 200.
+        var move = service.TryMoveStacks(["retainer:1|RetainerPage1|1"], "retainer:1", 2, now.AddMilliseconds(10));
+        Assert.True(move.Accepted);
+
+        var resort = service.ReSort(now.AddMilliseconds(20));
+        Assert.True(resort.Accepted);
+        var slots = PlannedSlotLayout.ComputeOrganizerVisual(resort.UpdatedPlan!.Layout, state);
+        Assert.Equal(0, slots["retainer:1|RetainerPage1|2"]);
+        Assert.Equal(1, slots["retainer:1|RetainerPage1|0"]);
+        Assert.Equal(2, slots["retainer:1|RetainerPage1|1"]);
     }
 
     [Fact]

@@ -206,7 +206,7 @@ public sealed class InventoryHeuristicEngine
         if (price < t.V1MaxGil && velocity < t.V1MaxVelocityPerDay)
             return (ValueTier.V1, AppraisalAction.NpcAutoSell);
 
-        if (item.IsVendorBuyable && item.VendorBuyPrice <= t.CheapVendorMaxPrice && price < t.V3MinGil)
+        if (item.IsVendorBuyable == true && item.VendorBuyPrice <= t.CheapVendorMaxPrice && price < t.V3MinGil)
             return (ValueTier.V1, AppraisalAction.NpcAutoSell);
 
         if (price <= t.V2MaxGil)
@@ -401,10 +401,10 @@ public sealed record ItemMetadata(
     bool IsAlreadyOwnedByPlayer,
     bool HasRecipe,
     bool IsUsedInAnyRecipe,
-    bool IsGatherable,
-    bool IsTimedOrFolkloreNode,
-    bool IsMobDrop,
-    bool IsVendorBuyable,
+    bool? IsGatherable,
+    bool? IsTimedOrFolkloreNode,
+    bool? IsMobDrop,
+    bool? IsVendorBuyable,
     uint VendorBuyPrice,
     bool IsUnlockableCollection,
     bool IsTreasureMap,

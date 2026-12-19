@@ -57,7 +57,7 @@ public static class RecommendationCard
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextPrimary, model.Title);
         var actionWidth = ImGui.CalcTextSize(model.ActionLabel).X;
-        var remain = ImGui.GetContentRegionAvail().X;
+        var remain = MaidPanel.GetContentWidth(theme);
         if (remain > actionWidth + 12f * s.Scale)
         {
             ImGui.SameLine(ImGui.GetCursorPosX() + remain - actionWidth);
@@ -137,51 +137,28 @@ public static class RecommendationCard
         if (model.AffectedStacks.Count > 0)
         {
             ImGui.Spacing();
-            var label = affectedExpanded
-                ? $"Hide affected items##aff_{model.Id}"
-                : $"Show affected items ({model.AffectedStacks.Count})##aff_{model.Id}";
-            if (MaidButton.Small(label, theme, active: affectedExpanded))
+            if (model.AffectedStacks.Count == 1)
             {
-                toggleAffected = true;
+                DrawAffectedStackRoute(model.AffectedStacks[0], assets, theme);
             }
-
-            if (affectedExpanded)
+            else
             {
-                using var child = ImRaii.Child($"##affchild_{model.Id}", new Vector2(0, MathF.Min(220f, 28f * model.AffectedStacks.Count + 8f) * s.Scale), true);
-                if (child)
+                var label = affectedExpanded
+                    ? $"Hide affected items##aff_{model.Id}"
+                    : $"Show affected items ({model.AffectedStacks.Count})##aff_{model.Id}";
+                if (MaidButton.Small(label, theme, active: affectedExpanded))
                 {
-                    const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp;
-                    using var table = ImRaii.Table($"##afftbl_{model.Id}", 5, flags);
-                    if (table)
-                    {
-                        ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-                        ImGui.TableSetupColumn("Count", ImGuiTableColumnFlags.WidthFixed, 70f * s.Scale);
-                        ImGui.TableSetupColumn("Current", ImGuiTableColumnFlags.WidthStretch);
-                        ImGui.TableSetupColumn("Proposed", ImGuiTableColumnFlags.WidthStretch);
-                        ImGui.TableSetupColumn("State", ImGuiTableColumnFlags.WidthFixed, 100f * s.Scale);
+                    toggleAffected = true;
+                }
 
+                if (affectedExpanded)
+                {
+                    using var child = ImRaii.Child($"##affchild_{model.Id}", new Vector2(0, MathF.Min(220f, 26f * model.AffectedStacks.Count + 8f) * s.Scale), true);
+                    if (child)
+                    {
                         foreach (var stack in model.AffectedStacks)
                         {
-                            ImGui.TableNextRow();
-                            ImGui.TableNextColumn();
-                            if (stack.IconId is > 0 && assets.TryGetItemIcon(stack.IconId.Value, stack.IsHq, out var stackTex) && stackTex is not null)
-                            {
-                                ImGui.Image(stackTex.Handle, new Vector2(s.InlineIconSize, s.InlineIconSize));
-                                ImGui.SameLine(0, 4f * s.Scale);
-                            }
-                            ImGui.TextColored(p.TextPrimary, stack.IsHq ? $"{stack.ItemName} HQ" : stack.ItemName);
-
-                            ImGui.TableNextColumn();
-                            ImGui.TextColored(p.TextSecondary, $"×{stack.Quantity}");
-
-                            ImGui.TableNextColumn();
-                            ImGui.TextColored(p.TextSecondary, stack.SourceContainerName);
-
-                            ImGui.TableNextColumn();
-                            ImGui.TextColored(p.TextSecondary, stack.DestinationContainerName ?? "—");
-
-                            ImGui.TableNextColumn();
-                            ImGui.TextColored(p.TextMuted, stack.ProtectionState);
+                            DrawAffectedStackRoute(stack, assets, theme);
                         }
                     }
                 }
@@ -192,12 +169,35 @@ public static class RecommendationCard
         {
             var label = model.ActionButtonLabel!;
             var width = ImGui.CalcTextSize(label).X + 20f * s.Scale;
-            var avail = ImGui.GetContentRegionAvail().X;
+            var avail = MaidPanel.GetContentWidth(theme);
             ImGui.Spacing();
             if (avail > width + 12f * s.Scale) ImGui.SameLine(ImGui.GetCursorPosX() + avail - width);
             if (MaidButton.Small($"{label}##act_{model.Id}", theme, active: true)) clicked = true;
         }
 
         return clicked;
+    }
+
+    private static void DrawAffectedStackRoute(AdvisoryAffectedStack stack, MaidAssetProvider assets, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var hasPrevious = false;
+        if (stack.IconId is > 0 && assets.TryGetItemIcon(stack.IconId.Value, stack.IsHq, out var texture) && texture is not null)
+        {
+            ImGui.Image(texture.Handle, new Vector2(s.InlineIconSize, s.InlineIconSize));
+            hasPrevious = true;
+        }
+
+        if (hasPrevious)
+        {
+            ImGui.SameLine(0, 5f * s.Scale);
+        }
+
+        ImGui.TextColored(p.AccentPrimary, stack.IsHq ? $"{stack.ItemName} HQ" : stack.ItemName);
+        ImGui.SameLine(0, 8f * s.Scale);
+        ImGui.TextColored(p.TextSecondary, stack.SourceContainerName);
+        ImGui.SameLine(0, 6f * s.Scale);
+        MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, stack.DestinationContainerName ?? "—");
     }
 }

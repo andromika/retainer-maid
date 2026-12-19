@@ -10,6 +10,13 @@ namespace RetainerMaid.Core.Planning;
 /// </summary>
 public static class PlannedSlotLayout
 {
+    public static IReadOnlyDictionary<string, int> ComputeOrganizerVisual(ProposedLayout layout, CharacterInventoryState state)
+    {
+        // The plan placement order and explicit slot pins fully determine the visual layout,
+        // and remaining stacks fill free slots without gaps.
+        return Compute(layout, state);
+    }
+
     public static IReadOnlyDictionary<string, int> Compute(
         ProposedLayout layout,
         CharacterInventoryState state)

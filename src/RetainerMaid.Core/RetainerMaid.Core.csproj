@@ -10,4 +10,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="InventoryHeuristicEngine\retainer_maid_rules.default.json" />
+  </ItemGroup>
 </Project>

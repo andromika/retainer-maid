@@ -148,8 +148,8 @@ public static class MaidButton
         var isSmall = variant == MaidButtonVariant.Small;
         var iconSize = MaidIcon.CalcSize(icon);
         var labelSize = ImGui.CalcTextSize(label);
-        var paddingX = (isSmall ? 7f : 10f) * s;
-        var paddingY = (isSmall ? 2f : 6f) * s;
+        var paddingX = (isSmall ? 8f : 12f) * s;
+        var paddingY = (isSmall ? 4f : 8f) * s;
         var gap = (isSmall ? 4f : 6f) * s;
         var contentHeight = MathF.Max(iconSize.Y, labelSize.Y);
         var contentWidth = iconSize.X + gap + labelSize.X;
@@ -226,7 +226,7 @@ public static class MaidButton
     {
         var p = theme.Palette;
         var s = theme.Style.Scale;
-        var width = ImGui.GetContentRegionAvail().X;
+        var width = MaidPanel.GetContentWidth(theme);
         var height = (theme.Style.Density == MaidUiDensity.Compact ? 30f : 36f) * s;
 
         var pos = ImGui.GetCursorScreenPos();

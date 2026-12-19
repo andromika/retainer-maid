@@ -19,7 +19,8 @@ public static class MaidProgressBar
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var availWidth = width <= 0f ? MathF.Max(40f, ImGui.GetContentRegionAvail().X + (width < -1f ? width : 0f)) : width;
+        var contentWidth = MaidPanel.GetContentWidth(theme);
+        var availWidth = width <= 0f ? MathF.Max(40f, contentWidth + (width < -1f ? width : 0f)) : width;
         var height = MathF.Max(12f, s.CapacityBarHeight);
         var fraction = capacitySlots > 0 ? Math.Clamp((float)occupiedSlots / capacitySlots, 0f, 1f) : 0f;
 
@@ -83,7 +84,7 @@ public static class MaidProgressBar
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var availWidth = MathF.Max(60f, ImGui.GetContentRegionAvail().X);
+        var availWidth = MathF.Max(60f, MaidPanel.GetContentWidth(theme));
         var height = MathF.Max(14f, s.CapacityBarHeight + (2f * s.Scale));
         var fraction = total > 0 ? Math.Clamp((float)completed / total, 0f, 1f) : 0f;
 

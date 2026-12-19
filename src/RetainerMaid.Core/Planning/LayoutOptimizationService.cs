@@ -546,8 +546,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
            || p.ConsolidateIntoSlotKey is not null;
 
     /// <summary>
-    /// Grouping order used by both the planner and the Planned view: uncategorized last, then
-    /// UI category → search category → disposition → item name → item ID → HQ → quantity.
+    /// Arrangement order used by both the initial proposal and Re-sort: ItemUICategory
+    /// (Lumina row ID, uncategorized last), then item ID ascending, with stack tie breakers.
     /// </summary>
     public static int CompareForGrouping(
         PlannedItemPlacement a,
@@ -557,45 +557,40 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         var metaA = metadataById.GetValueOrDefault(a.OriginalStack.ItemId);
         var metaB = metadataById.GetValueOrDefault(b.OriginalStack.ItemId);
 
-        var uncategorizedA = string.IsNullOrWhiteSpace(metaA?.UiCategoryName) ? 1 : 0;
-        var uncategorizedB = string.IsNullOrWhiteSpace(metaB?.UiCategoryName) ? 1 : 0;
-        var uncategorized = uncategorizedA.CompareTo(uncategorizedB);
-        if (uncategorized != 0)
+        // Sort by the actual Lumina ItemUICategory row ID when available. Names can differ
+        // for the same category, so the row ID keeps every item of a category together.
+        var categoryIdA = metaA?.UiCategoryId ?? 0;
+        var categoryIdB = metaB?.UiCategoryId ?? 0;
+        if (categoryIdA != 0 && categoryIdB != 0)
         {
-            return uncategorized;
+            var categoryId = categoryIdA.CompareTo(categoryIdB);
+            if (categoryId != 0)
+            {
+                return categoryId;
+            }
         }
-
-        var category = string.Compare(
-            metaA?.UiCategoryName ?? "Uncategorized",
-            metaB?.UiCategoryName ?? "Uncategorized",
-            StringComparison.OrdinalIgnoreCase);
-        if (category != 0)
+        else if (categoryIdA != categoryIdB)
         {
-            return category;
+            return categoryIdA == 0 ? 1 : -1;
         }
-
-        var searchCategory = string.Compare(
-            metaA?.SearchCategoryName ?? string.Empty,
-            metaB?.SearchCategoryName ?? string.Empty,
-            StringComparison.OrdinalIgnoreCase);
-        if (searchCategory != 0)
+        else
         {
-            return searchCategory;
-        }
+            var uncategorizedA = string.IsNullOrWhiteSpace(metaA?.UiCategoryName) ? 1 : 0;
+            var uncategorizedB = string.IsNullOrWhiteSpace(metaB?.UiCategoryName) ? 1 : 0;
+            var uncategorized = uncategorizedA.CompareTo(uncategorizedB);
+            if (uncategorized != 0)
+            {
+                return uncategorized;
+            }
 
-        var disposition = a.Disposition.CompareTo(b.Disposition);
-        if (disposition != 0)
-        {
-            return disposition;
-        }
-
-        var name = string.Compare(
-            metaA?.Name ?? $"Item {a.OriginalStack.ItemId}",
-            metaB?.Name ?? $"Item {b.OriginalStack.ItemId}",
-            StringComparison.OrdinalIgnoreCase);
-        if (name != 0)
-        {
-            return name;
+            var category = string.Compare(
+                metaA?.UiCategoryName ?? "Uncategorized",
+                metaB?.UiCategoryName ?? "Uncategorized",
+                StringComparison.OrdinalIgnoreCase);
+            if (category != 0)
+            {
+                return category;
+            }
         }
 
         var itemId = a.OriginalStack.ItemId.CompareTo(b.OriginalStack.ItemId);
@@ -604,8 +599,19 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             return itemId;
         }
 
-        var hq = b.OriginalStack.IsHq.CompareTo(a.OriginalStack.IsHq);
-        return hq != 0 ? hq : b.OriginalStack.Quantity.CompareTo(a.OriginalStack.Quantity);
+        var hq = a.OriginalStack.IsHq.CompareTo(b.OriginalStack.IsHq);
+        if (hq != 0)
+        {
+            return hq;
+        }
+
+        var identity = string.Compare(a.OriginalStack.IdentityKey, b.OriginalStack.IdentityKey, StringComparison.Ordinal);
+        if (identity != 0)
+        {
+            return identity;
+        }
+
+        return a.OriginalStack.SlotIndex.CompareTo(b.OriginalStack.SlotIndex);
     }
 
     private static Dictionary<string, ContainerMeta> ClassifyContainers(

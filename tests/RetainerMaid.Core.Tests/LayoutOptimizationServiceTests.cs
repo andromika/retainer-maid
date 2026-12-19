@@ -264,7 +264,7 @@ public sealed class LayoutOptimizationServiceTests
         Assert.Equal(500u, protectedPlacement.OriginalStack.ItemId);
         Assert.Same(protectedPlacement, targetOrder[0]);
 
-        // Everything movable is grouped by UI category, then item name: both Medicine stacks
+        // Everything movable is sorted by UI category, then item ID: both Medicine stacks
         // sit together and before the Misc stack, regardless of their original slot order.
         var sortedBlock = targetOrder
             .Where(p => p.ChangeKind != PlannedChangeKind.Protected)

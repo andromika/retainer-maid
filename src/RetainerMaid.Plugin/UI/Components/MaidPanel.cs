@@ -14,6 +14,13 @@ namespace RetainerMaid.Plugin.UI.Components;
 /// </summary>
 public static class MaidPanel
 {
+    [ThreadStatic]
+    private static float _activeCardRightInset;
+
+    /// <summary>Available width after applying the right inset of the active card.</summary>
+    public static float GetContentWidth(MaidTheme theme)
+        => MathF.Max(24f, ImGui.GetContentRegionAvail().X - _activeCardRightInset);
+
     public static IDisposable BeginCard(string id, MaidTheme theme, Vector2 minSize = default, bool border = true)
     {
         return new AutoSizedCardScope(id, theme, minSize, border, theme.Palette.CardBg);
@@ -30,12 +37,17 @@ public static class MaidPanel
     public static void DrawSectionHeader(string title, MaidTheme theme, string? rightText = null, bool goldHighlight = false)
     {
         var p = theme.Palette;
+        if (theme.ShowDecorations)
+        {
+            MaidIcon.Draw(FontAwesomeIcon.Heart, MaidColors.WithAlpha(p.AccentPrimary, 0.78f));
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+        }
         ImGui.TextColored(goldHighlight ? p.AccentGold : p.TextPrimary, title);
 
         if (!string.IsNullOrWhiteSpace(rightText))
         {
             var textWidth = ImGui.CalcTextSize(rightText).X;
-            var avail = ImGui.GetContentRegionAvail().X;
+            var avail = GetContentWidth(theme);
             if (avail > textWidth + 16f)
             {
                 ImGui.SameLine(ImGui.GetCursorPosX() + avail - textWidth);
@@ -45,23 +57,43 @@ public static class MaidPanel
     }
 
     /// <summary>
-    /// Draws a subtle Victorian lace-inspired scalloped hairline separator when decorations are enabled,
-    /// or a clean hairline rule when disabled.
+    /// Draws the shared lace divider, with a quiet plain rule when decorations are disabled.
     /// </summary>
     public static void DrawLaceSeparator(MaidTheme theme)
     {
         var p = theme.Palette;
         var s = theme.Style.Scale;
         var pos = ImGui.GetCursorScreenPos();
-        var width = MathF.Max(24f, ImGui.GetContentRegionAvail().X);
-        var height = 4f * s;
+        var width = GetContentWidth(theme);
+        var height = theme.ShowDecorations ? 10f * s : 4f * s;
 
         ImGui.Dummy(new Vector2(width, height));
         var drawList = ImGui.GetWindowDrawList();
         var midY = pos.Y + (height * 0.5f);
-        var lineCol = MaidColors.ToU32(p.Separator);
+        var lineCol = MaidColors.ToU32(theme.ShowDecorations ? p.LaceAccent : p.Separator);
 
-        drawList.AddLine(new Vector2(pos.X, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
+        if (!theme.ShowDecorations)
+        {
+            drawList.AddLine(new Vector2(pos.X, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
+            return;
+        }
+
+        var centerX = pos.X + (width * 0.5f);
+        var flourishHalfWidth = MathF.Min(width * 0.18f, 30f * s);
+        drawList.AddLine(new Vector2(pos.X, midY), new Vector2(centerX - flourishHalfWidth, midY), lineCol, 1f);
+        drawList.AddLine(new Vector2(centerX + flourishHalfWidth, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
+
+        var dotCol = MaidColors.ToU32(p.AccentPrimary);
+        var dotRadius = 1.35f * s;
+        // Centered, symmetrical dotwork: a small quatrefoil with dotted tails.
+        drawList.AddCircleFilled(new Vector2(centerX, midY), 2f * s, dotCol, 12);
+        foreach (var side in new[] { -1f, 1f })
+        {
+            drawList.AddCircleFilled(new Vector2(centerX + side * 5f * s, midY), dotRadius, dotCol, 8);
+            drawList.AddCircleFilled(new Vector2(centerX + side * 10f * s, midY - 2f * s), dotRadius, dotCol, 8);
+            drawList.AddCircleFilled(new Vector2(centerX + side * 15f * s, midY), dotRadius, dotCol, 8);
+            drawList.AddCircleFilled(new Vector2(centerX + side * 20f * s, midY + 2f * s), dotRadius, dotCol, 8);
+        }
     }
 
     /// <summary>
@@ -112,6 +144,7 @@ public static class MaidPanel
         private readonly Vector4 _bg;
         private readonly Vector2 _startPos;
         private readonly Vector2 _pad;
+        private readonly float _previousRightInset;
         private readonly float _cardWidth;
         private readonly bool _ownsChannels;
         private readonly ImDrawListPtr _drawList;
@@ -124,12 +157,20 @@ public static class MaidPanel
             _minSize = minSize;
             _border = border;
             _bg = bg;
-            _pad = theme.Style.CardPadding;
+            // Keep a small extra inset so text and right aligned controls don't sit
+            // directly against the card edge.
+            _pad = new Vector2(theme.Style.CardPadding.X + (2f * theme.Style.Scale), theme.Style.CardPadding.Y);
+            _previousRightInset = _activeCardRightInset;
             _idScope = ImRaii.PushId(id);
 
             _startPos = ImGui.GetCursorScreenPos();
-            var availW = MathF.Max(40f, ImGui.GetContentRegionAvail().X);
+            var availW = MathF.Max(40f, GetContentWidth(theme));
+            if (_channelDepth == 0 && ImGui.GetScrollMaxY() > 0f)
+            {
+                availW = MathF.Max(40f, availW - (4f * theme.Style.Scale));
+            }
             _cardWidth = minSize.X > 0f ? MathF.Min(minSize.X, availW) : availW;
+            _activeCardRightInset += _pad.X;
             _drawList = ImGui.GetWindowDrawList();
 
             _ownsChannels = _channelDepth == 0;
@@ -195,6 +236,7 @@ public static class MaidPanel
             }
 
             _idScope.Dispose();
+            _activeCardRightInset = _previousRightInset;
         }
     }
 }

@@ -43,6 +43,7 @@ public sealed class PlanningSettings
     public bool AllowPaidRetainerFallbackToFree { get; set; } = true;
     public OrganizationMode OrganizationMode { get; set; } = OrganizationMode.UserDefined;
     public StorageGroupSettings StorageGroups { get; init; } = new();
+    public Dictionary<string, int> CategoryRetainerAssignments { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<uint> EssentialItemIds { get; init; } = [];
     public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
 

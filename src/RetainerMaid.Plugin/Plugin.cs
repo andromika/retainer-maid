@@ -16,6 +16,7 @@ using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Heuristics;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
@@ -89,6 +90,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardView;
     private readonly OrganizerWindow _organizerView;
+    private readonly AssignmentsWindow _assignmentsView;
     private readonly AdvisorWindow _advisorView;
     private readonly ExecutionWindow _executionView;
     private readonly SellingWindow _sellingView;
@@ -192,6 +194,7 @@ public sealed class Plugin : IDalamudPlugin
             OnSetStacksProtected = HandleSetStacksProtected,
             OnRevertStacks = HandleRevertStacks,
             OnToggleItemTypeOffLimits = ToggleOffLimits,
+            OnSortContainer = HandleOrganizerSortContainer,
             OnResolveAmbiguousOverride = HandleResolveAmbiguousOverride,
             OnSearchItem = HandleSearchItem,
         };
@@ -218,9 +221,18 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerRedo,
             HandleOrganizerResetToProposal,
             HandleOrganizerRecalculateProposal,
-            HandleOrganizerResort,
             () => NavigateToSection(MaidNavSection.Execution),
             TriggerScanOnFrameworkThread);
+
+        _assignmentsView = new AssignmentsWindow(
+            _themeManager,
+            _assetProvider,
+            _metadataService,
+            _organizerState,
+            LoadInventoryHeuristics(),
+            _planningSettings,
+            PersistAllSettings,
+            HandleOrganizerDropStacks);
 
         _advisorView = new AdvisorWindow(
             _themeManager,
@@ -286,6 +298,7 @@ public sealed class Plugin : IDalamudPlugin
             _organizerState,
             _dashboardView,
             _organizerView,
+            _assignmentsView,
             _advisorView,
             _executionView,
             _sellingView,
@@ -321,6 +334,15 @@ public sealed class Plugin : IDalamudPlugin
         {
             TriggerScanOnFrameworkThread();
         }
+    }
+
+    private static InventoryHeuristicEngine LoadInventoryHeuristics()
+    {
+        const string resourceName = "RetainerMaid.Core.InventoryHeuristicEngine.retainer_maid_rules.default.json";
+        using var stream = typeof(InventoryHeuristicEngine).Assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Embedded heuristic rules '{resourceName}' were not found.");
+        using var reader = new StreamReader(stream);
+        return InventoryHeuristicEngine.FromJson(reader.ReadToEnd());
     }
 
     public void Dispose()
@@ -901,6 +923,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void PublishPlanToAllViews()
     {
+        _assignmentsView.UpdateHeuristicContext(_latestPrices, _latestOwnership);
         _organizerState.UpdateData(
             _latestState,
             _latestPlan,
@@ -1040,9 +1063,9 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private void HandleOrganizerResort()
+    private void HandleOrganizerSortContainer(string containerId)
     {
-        var res = _desiredLayout.ReSort(DateTimeOffset.UtcNow);
+        var res = _desiredLayout.SortContainerByItemId(containerId, DateTimeOffset.UtcNow);
         _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
         if (res.Accepted && res.UpdatedPlan is not null)
         {
@@ -1497,6 +1520,15 @@ public sealed class Plugin : IDalamudPlugin
                     _planningSettings.StorageGroups.UiCategoryMappings[kvp.Key] = kvp.Value;
                 }
             }
+            if (loaded.CategoryRetainerAssignments is not null)
+            {
+                _planningSettings.CategoryRetainerAssignments.Clear();
+                foreach (var kvp in loaded.CategoryRetainerAssignments)
+                {
+                    if (!string.IsNullOrWhiteSpace(kvp.Key) && kvp.Value is >= 1 and <= 10)
+                        _planningSettings.CategoryRetainerAssignments[kvp.Key] = kvp.Value;
+                }
+            }
 
             _marketSettings.AllowDataCenterFallback = loaded.AllowDataCenterFallback;
             _marketSettings.MaxBatchSize = Math.Clamp(loaded.MarketMaxBatchSize, 20, 100);
@@ -1534,6 +1566,7 @@ public sealed class Plugin : IDalamudPlugin
                 AllowPaidRetainerFallbackToFree = _planningSettings.AllowPaidRetainerFallbackToFree,
                 OrganizationMode = _planningSettings.OrganizationMode,
                 StorageGroups = _planningSettings.StorageGroups,
+                CategoryRetainerAssignments = _planningSettings.CategoryRetainerAssignments,
                 AllowDataCenterFallback = _marketSettings.AllowDataCenterFallback,
                 MarketMaxBatchSize = _marketSettings.MaxBatchSize,
                 MarketMaxRequestsPerSecond = _marketSettings.MaxRequestsPerSecond,
@@ -1611,6 +1644,7 @@ public sealed class Plugin : IDalamudPlugin
         public bool AllowPaidRetainerFallbackToFree { get; init; } = true;
         public OrganizationMode OrganizationMode { get; init; } = OrganizationMode.UserDefined;
         public StorageGroupSettings? StorageGroups { get; init; }
+        public Dictionary<string, int>? CategoryRetainerAssignments { get; init; }
         public bool AllowDataCenterFallback { get; init; } = true;
         public int MarketMaxBatchSize { get; init; } = 100;
         public int MarketMaxRequestsPerSecond { get; init; } = 5;

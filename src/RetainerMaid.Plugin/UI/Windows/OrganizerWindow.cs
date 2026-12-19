@@ -45,7 +45,6 @@ public sealed class OrganizerWindow
     private readonly Action _onRedo;
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
-    private readonly Action _onResort;
     private readonly Action _onNavigateToExecution;
     private readonly Action _onScanRequested;
 
@@ -62,7 +61,6 @@ public sealed class OrganizerWindow
         Action onRedo,
         Action onResetToProposal,
         Action onRecalculatePlan,
-        Action onResort,
         Action onNavigateToExecution,
         Action onScanRequested)
     {
@@ -76,7 +74,6 @@ public sealed class OrganizerWindow
         _onRedo = onRedo;
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
-        _onResort = onResort;
         _onNavigateToExecution = onNavigateToExecution;
         _onScanRequested = onScanRequested;
     }
@@ -129,7 +126,13 @@ public sealed class OrganizerWindow
         MaidPanel.DrawLaceSeparator(theme);
 
         // 3. Scrollable Cabinet Compartments (reserving space at bottom for persistent summary toolbar)
-        var footerReserve = (s.Density == MaidUiDensity.Compact ? 54f : 62f) * s.Scale;
+        // The toolbar is fixed below the flexible cabinet. Reserve its measured row
+        // components (divider, summary, and actions) so the main window never needs to scroll.
+        var footerReserve = (theme.ShowDecorations ? 10f : 4f) * s.Scale
+            + (2f * s.ItemSpacing.Y)
+            + ImGui.GetTextLineHeightWithSpacing()
+            + ImGui.GetFrameHeightWithSpacing()
+            + (4f * s.Scale);
         using (var cabinetScroll = ImRaii.Child("##OrganizerCabinetScroll", new Vector2(0, -footerReserve), false))
         {
             if (cabinetScroll)
@@ -632,12 +635,6 @@ public sealed class OrganizerWindow
         if (MaidButton.Neutral("Recalculate", theme))
         {
             _onRecalculatePlan();
-        }
-
-        ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Neutral("Re-sort##resortLayout", theme))
-        {
-            _onResort();
         }
 
         ImGui.SameLine(0, 12f * s.Scale);

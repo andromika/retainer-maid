@@ -13,10 +13,11 @@ public enum MaidNavSection
 {
     Dashboard = 0,
     Organizer = 1,
-    Advisor = 2,
-    Execution = 3,
-    Selling = 4,
-    Settings = 5,
+    Assignments = 2,
+    Advisor = 3,
+    Execution = 4,
+    Selling = 5,
+    Settings = 6,
 }
 
 public enum OrganizerViewMode
@@ -764,17 +765,6 @@ public sealed class OrganizerState
             var targetPlacements = _plan.Layout.Placements
                 .Where(p => string.Equals(p.TargetContainerId, snap.ContainerId, StringComparison.Ordinal))
                 .ToList();
-            // A manually dragged stack vacates its previous physical slot. Keep that gap
-            // reserved in the planned grid so consolidation overflow or fallback placement
-            // cannot silently pull another stack into it.
-            var userVacatedSlots = _plan.Layout.Placements
-                .Where(p => string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal)
-                    && (p.PreferredTargetLinearSlot.HasValue
-                        || !string.Equals(p.TargetContainerId, snap.ContainerId, StringComparison.Ordinal)))
-                .Select(p => MapSubSlotToLinear(snap.Type, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex, -1, totalSlots))
-                .Where(slot => slot >= 0 && slot < totalSlots)
-                .ToHashSet();
-
             var mergedExtraByAnchor = new Dictionary<string, int>(StringComparer.Ordinal);
             var absorbedIntoAnchor = new HashSet<string>(StringComparer.Ordinal);
 
@@ -788,14 +778,10 @@ public sealed class OrganizerState
                 }
             }
 
-            var slotMap = PlannedSlotLayout.Compute(_plan.Layout, _state!);
+            var slotMap = PlannedSlotLayout.ComputeOrganizerVisual(_plan.Layout, _state!);
             var overflowItems = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty)>();
 
-            var visualPlacementOrder = targetPlacements
-                .OrderByDescending(p => string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal)
-                    && p.PreferredTargetLinearSlot is null)
-                .ToList();
-            foreach (var p in visualPlacementOrder)
+            foreach (var p in targetPlacements)
             {
                 var originKey = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
                 if (absorbedIntoAnchor.Contains(originKey))
@@ -809,24 +795,11 @@ public sealed class OrganizerState
                 var primaryQty = Math.Min(maxStack, totalQty);
                 var overflowQty = totalQty - primaryQty;
 
-                // Keep stacks that remain in this compartment at their captured slot unless
-                // the user explicitly pinned them elsewhere. This preserves visible holes after
-                // a move instead of pulling unrelated inventory into the vacated slot.
-                var targetSlot = string.Equals(p.SourceContainerId, snap.ContainerId, StringComparison.Ordinal)
-                    && p.PreferredTargetLinearSlot is null
-                    ? MapSubSlotToLinear(snap.Type, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex, -1, totalSlots)
-                    : slotMap.TryGetValue(originKey, out var mapped) ? mapped : -1;
-                if (targetSlot < 0 || targetSlot >= totalSlots || cells[targetSlot] is not null
-                    || (userVacatedSlots.Contains(targetSlot) && p.PreferredTargetLinearSlot != targetSlot))
-                {
-                    targetSlot = 0;
-                    while (targetSlot < totalSlots && (cells[targetSlot] is not null || userVacatedSlots.Contains(targetSlot)))
-                    {
-                        targetSlot++;
-                    }
-                }
-
-                if (targetSlot < totalSlots)
+                // Use the shared planned slot map for every stack. Explicit pins and
+                // protected stacks keep their slot; all other stacks fill from the first
+                // free slot so the visible planned grid has no unnecessary gaps.
+                var targetSlot = slotMap.TryGetValue(originKey, out var mapped) ? mapped : -1;
+                if (targetSlot >= 0 && targetSlot < totalSlots && cells[targetSlot] is null)
                 {
                     var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, targetSlot, _selectedArmourySubKey);
                     cells[targetSlot] = BuildOccupiedCell(
@@ -853,7 +826,7 @@ public sealed class OrganizerState
             foreach (var overflow in overflowItems)
             {
                 var freeSlot = 0;
-                while (freeSlot < totalSlots && (cells[freeSlot] is not null || userVacatedSlots.Contains(freeSlot)))
+                while (freeSlot < totalSlots && cells[freeSlot] is not null)
                 {
                     freeSlot++;
                 }

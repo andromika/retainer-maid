@@ -240,7 +240,7 @@ public sealed class DesiredLayoutService
 
         // Resolve occupied-slot drops against the current visual layout before capacity or
         // unique-item checks. A one-stack drop is either a valid stack merge or a position swap.
-        var previousSlots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
+        var previousSlots = PlannedSlotLayout.ComputeOrganizerVisual(_currentPlan.Layout, _state);
         if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
         {
             var occupiedDrop = TryHandleOccupiedSlotDrop(
@@ -326,6 +326,7 @@ public sealed class DesiredLayoutService
         // before the move so the recompute never sorts the layout.
         CaptureManualOrderFromPlan(previousSlots);
         RecordUndoSnapshot();
+        PinUnchangedPlacements(previousSlots, movingStacks.Select(m => m.SlotKey).ToHashSet(StringComparer.Ordinal), nowUtc);
         UpdateManualOrderForMove(
             movingStacks.Select(m => m.SlotKey).ToList(),
             targetContainerId,
@@ -504,6 +505,36 @@ public sealed class DesiredLayoutService
             AmbiguityReason = null,
             UpdatedAtUtc = nowUtc,
         };
+    }
+
+    private void PinUnchangedPlacements(
+        IReadOnlyDictionary<string, int> visualSlots,
+        IReadOnlySet<string> movingKeys,
+        DateTimeOffset nowUtc)
+    {
+        if (_currentPlan is null || _metadataService is null)
+        {
+            return;
+        }
+
+        foreach (var placement in _currentPlan.Layout.Placements)
+        {
+            var key = PlannedSlotLayout.KeyOf(placement);
+            if (movingKeys.Contains(key)
+                || placement.ConsolidateIntoSlotKey is not null
+                || !visualSlots.TryGetValue(key, out var slot))
+            {
+                continue;
+            }
+
+            SetManualOverride(
+                key,
+                placement.OriginalStack,
+                _metadataService.GetItemMetadata(placement.OriginalStack.ItemId),
+                placement.TargetContainerId,
+                slot,
+                nowUtc);
+        }
     }
 
     private void InsertManualOrderAtSlot(
@@ -798,6 +829,38 @@ public sealed class DesiredLayoutService
         PersistManualOrder(nowUtc);
         var plan = RecomputePlan(nowUtc, sortPlacements: false);
         return DesiredLayoutEditResult.Ok("Re-sorted the current planned layout.", plan);
+    }
+
+    public DesiredLayoutEditResult SortContainerByItemId(string containerId, DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null || _currentPlan is null)
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+
+        var placements = _currentPlan.Layout.Placements
+            .Where(p => string.Equals(p.TargetContainerId, containerId, StringComparison.Ordinal))
+            .ToList();
+        if (placements.Count == 0)
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "This container has no planned items to sort.");
+
+        CaptureCurrentVisualOrderForUndo();
+        RecordUndoSnapshot();
+        var keys = placements.OrderBy(p => p.OriginalStack.ItemId)
+            .ThenBy(p => p.OriginalStack.IsHq)
+            .ThenBy(p => p.OriginalStack.SlotIndex)
+            .Select(PlannedSlotLayout.KeyOf)
+            .ToList();
+        _manualOrder[containerId] = keys;
+
+        foreach (var placement in placements.Where(p => !IsPlacementUserProtected(p)))
+        {
+            var key = PlannedSlotLayout.KeyOf(placement);
+            if (_activeOverrides.TryGetValue(key, out var ov) && ov.PreferredTargetLinearSlot.HasValue)
+                _activeOverrides[key] = ov with { PreferredTargetLinearSlot = null, UpdatedAtUtc = nowUtc };
+        }
+
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        return DesiredLayoutEditResult.Ok($"Sorted {placements.Count} items by item ID.", RecomputePlan(nowUtc, sortPlacements: false));
     }
 
     public static bool IsWritableStorageType(ContainerType type) => type is

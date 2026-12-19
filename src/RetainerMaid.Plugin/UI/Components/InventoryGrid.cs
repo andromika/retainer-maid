@@ -57,6 +57,8 @@ public static class InventoryGrid
             isPoppedOut,
             isInsidePopOutWindow,
             hasActiveDrag,
+            organizerState.ViewMode == OrganizerViewMode.Planned,
+            callbacks.OnSortContainer,
             isNavigationHighlighted,
             isNavigationDestination);
 
@@ -162,7 +164,7 @@ public static class InventoryGrid
         var gap = s.InventoryCellGap;
         var quadGap = s.InventoryQuadrantGap;
 
-        var availWidth = MathF.Max(cellSize * 5f, ImGui.GetContentRegionAvail().X);
+        var availWidth = MathF.Max(cellSize * 5f, MaidPanel.GetContentWidth(theme));
         var sampleCols = container.Blocks.Count > 0 ? container.Blocks[0].Columns : 5;
         var singleBlockWidth = (sampleCols * cellSize) + (Math.Max(0, sampleCols - 1) * gap);
         var maxFitBlocksPerRow = Math.Max(1, (int)MathF.Floor((availWidth + quadGap) / (singleBlockWidth + quadGap)));

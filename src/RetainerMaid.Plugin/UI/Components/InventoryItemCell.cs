@@ -14,6 +14,7 @@ public sealed class InventoryGridCallbacks
     public required Action<IReadOnlyList<string>, bool> OnSetStacksProtected { get; init; }
     public required Action<IReadOnlyList<string>> OnRevertStacks { get; init; }
     public required Action<uint, bool> OnToggleItemTypeOffLimits { get; init; }
+    public required Action<string> OnSortContainer { get; init; }
     public required Action<string, string?> OnResolveAmbiguousOverride { get; init; }
     public required Action<uint, bool> OnSearchItem { get; init; }
 }
