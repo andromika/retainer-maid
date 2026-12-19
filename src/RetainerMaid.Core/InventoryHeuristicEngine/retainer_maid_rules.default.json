@@ -1,0 +1,570 @@
+{
+  "$schema": "./retainer_maid_rules.schema.json",
+  "version": "1.0.0",
+  "macroCategories": [
+    {
+      "id": "ConsumablesUtility",
+      "displayName": "Consumables & Combat Utility",
+      "nativeUiCategories": ["Meal", "Medicine", "Catalyst", "Fishing Tackle"],
+      "zeroSlot": false,
+      "defaultStorage": "PersonalBagActive",
+      "accessFrequency": "VeryHigh"
+    },
+    {
+      "id": "RawGatherablesMobDrops",
+      "displayName": "Raw Gatherables & Mob Drops",
+      "nativeUiCategories": ["Stone", "Seafood", "Ingredient", "Bone"],
+      "zeroSlot": false,
+      "defaultStorage": "RetainerRawMats",
+      "accessFrequency": "High"
+    },
+    {
+      "id": "RefinedSubcombines",
+      "displayName": "Refined Crafting Subcombines",
+      "nativeUiCategories": ["Reagent", "Cloth", "Lumber", "Metal", "Leather", "Part"],
+      "zeroSlot": false,
+      "defaultStorage": "RetainerRefinedMats",
+      "accessFrequency": "High"
+    },
+    {
+      "id": "CrystalsShards",
+      "displayName": "Crystals & Shards",
+      "nativeUiCategories": ["Crystal"],
+      "zeroSlot": true,
+      "defaultStorage": "CrystalPouch",
+      "accessFrequency": "Continuous"
+    },
+    {
+      "id": "MateriaCosmetics",
+      "displayName": "Materia & Cosmetics (Dyes)",
+      "nativeUiCategories": ["Materia", "Dye"],
+      "zeroSlot": false,
+      "defaultStorage": "SaddlebagFree",
+      "accessFrequency": "MediumHigh"
+    },
+    {
+      "id": "CombatGearWeapons",
+      "displayName": "Combat Gear & Weapons",
+      "nativeUiCategories": [
+        "Body", "Head", "Legs", "Feet", "Hands", "Earrings", "Ring", "Necklace", "Bracelets", "Shield",
+        "Gladiator's Arm", "Lancer's Arm", "Marauder's Arm", "Pugilist's Arm", "Archer's Arm",
+        "Two-handed Conjurer's Arm", "Arcanist's Grimoire", "Rogue's Arm", "Two-handed Thaumaturge's Arm",
+        "Dark Knight's Arm", "Machinist's Arm", "Astrologian's Arm", "Scholar's Arm", "Samurai's Arm",
+        "Red Mage's Arm", "Gunbreaker's Arm", "Dancer's Arm", "Reaper's Arm", "Sage's Arm",
+        "Pictomancer's Arm", "Viper's Arm", "One-handed Thaumaturge's Arm", "One-handed Conjurer's Arm",
+        "Beastmaster's Arm", "Blue Mage's Arm"
+      ],
+      "zeroSlot": false,
+      "defaultStorage": "ArmouryChest",
+      "accessFrequency": "High"
+    },
+    {
+      "id": "DoHDoLToolsGear",
+      "displayName": "DoH/DoL Tools & Gear",
+      "nativeUiCategories": [
+        "Blacksmith's Primary Tool", "Alchemist's Primary Tool", "Carpenter's Primary Tool",
+        "Culinarian's Primary Tool", "Fisher's Primary Tool", "Goldsmith's Primary Tool",
+        "Leatherworker's Primary Tool", "Armorer's Primary Tool", "Weaver's Primary Tool",
+        "Botanist's Primary Tool", "Miner's Primary Tool",
+        "Culinarian's Secondary Tool", "Leatherworker's Secondary Tool", "Miner's Secondary Tool",
+        "Alchemist's Secondary Tool", "Weaver's Secondary Tool", "Carpenter's Secondary Tool",
+        "Botanist's Secondary Tool", "Goldsmith's Secondary Tool", "Blacksmith's Secondary Tool",
+        "Armorer's Secondary Tool", "Fisher's Secondary Tool"
+      ],
+      "zeroSlot": false,
+      "defaultStorage": "ArmouryChest",
+      "accessFrequency": "High"
+    },
+    {
+      "id": "GlamourOutfitsArmoire",
+      "displayName": "Glamour (Lv1), Outfits & Armoire",
+      "nativeUiCategories": ["Outfits"],
+      "zeroSlot": false,
+      "defaultStorage": "GlamourDresser",
+      "accessFrequency": "LowMedium"
+    },
+    {
+      "id": "HousingGardening",
+      "displayName": "Housing & Gardening",
+      "nativeUiCategories": [
+        "Tabletop", "Furnishing", "Outdoor Furnishing", "Wall-mounted", "Painting", "Table",
+        "Gardening", "Exterior Wall", "Interior Wall", "Flooring", "Ceiling Light", "Rug",
+        "Construction Permit", "Roof", "Fence", "Placard", "Exterior Wall Decoration",
+        "Window", "Roof Decoration", "Door"
+      ],
+      "zeroSlot": false,
+      "defaultStorage": "HousingStoreroom",
+      "accessFrequency": "Low"
+    },
+    {
+      "id": "CollectiblesUnlocks",
+      "displayName": "Collectibles & Unlocks",
+      "nativeUiCategories": ["Orchestrion Roll", "Minion", "Triple Triad Card"],
+      "zeroSlot": false,
+      "defaultStorage": "PersonalBagStaging",
+      "accessFrequency": "Immediate"
+    },
+    {
+      "id": "TokensCurrenciesProgression",
+      "displayName": "Tokens, Currencies & Progression",
+      "nativeUiCategories": ["Miscellany", "Other", "Currency", "Soul Crystal"],
+      "zeroSlot": false,
+      "defaultStorage": "RetainerCoreVault",
+      "accessFrequency": "MediumHigh"
+    },
+    {
+      "id": "FcWorkshopLegacy",
+      "displayName": "FC Workshop & Legacy / Unobtainable",
+      "nativeUiCategories": [
+        "Unobtainable", "Seasonal Miscellany", "Demimateria",
+        "Submersible Stern", "Submersible Bow", "Submersible Hull", "Submersible Bridge",
+        "Airship Aftcastle", "Airship Rigging", "Airship Forecastle", "Airship Hull"
+      ],
+      "zeroSlot": false,
+      "defaultStorage": "FreeCompanyChest",
+      "accessFrequency": "VeryLow"
+    }
+  ],
+  "appraisalThresholds": {
+    "v1MaxGil": 500,
+    "v1MaxVelocityPerDay": 5.0,
+    "v2MaxGil": 1000,
+    "v3MinGil": 1000,
+    "v3MinVelocityPerDay": 10.0,
+    "v4MinGil": 25000,
+    "v5UltraRareGil": 1000000,
+    "endgameMateriaMinTier": 11,
+    "overmeldMateriaMinTier": 9,
+    "cheapVendorMaxPrice": 500
+  },
+  "splitRules": [
+    {
+      "id": "zero_slot_currency",
+      "priority": 10,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "System Currency",
+      "conditions": { "uiCategories": ["Currency"] },
+      "baseRarity": 2,
+      "baseValue": 5,
+      "hardLock": true,
+      "targetStorage": "SystemCurrencyTab",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "zero_slot_soul_crystal",
+      "priority": 11,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Soul Crystal",
+      "conditions": { "uiCategories": ["Soul Crystal"] },
+      "baseRarity": 5,
+      "baseValue": 5,
+      "hardLock": true,
+      "targetStorage": "SoulCrystalTab",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "zero_slot_crystals",
+      "priority": 12,
+      "macroCategory": "CrystalsShards",
+      "subCategory": "Elemental Shards / Crystals / Clusters",
+      "conditions": { "uiCategories": ["Crystal"] },
+      "baseRarity": 1,
+      "baseValue": 3,
+      "hardLock": false,
+      "targetStorage": "CrystalPouch",
+      "defaultAction": "ListMarketBoardFast"
+    },
+    {
+      "id": "hard_lock_unobtainable",
+      "priority": 20,
+      "macroCategory": "FcWorkshopLegacy",
+      "subCategory": "Unobtainable / 1.0 Legacy",
+      "conditions": { "uiCategories": ["Unobtainable"] },
+      "baseRarity": 5,
+      "baseValue": 5,
+      "hardLock": true,
+      "targetStorage": "RetainerCoreVault",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "hard_lock_relic_purple",
+      "priority": 21,
+      "macroCategory": "CombatGearWeapons",
+      "subCategory": "Relic / Ultimate Weapon or Gear",
+      "conditions": { "luminaRarityIn": [4] },
+      "baseRarity": 5,
+      "baseValue": 5,
+      "hardLock": true,
+      "targetStorage": "GlamourDresser",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "armoire_eligible_gear",
+      "priority": 30,
+      "macroCategory": "GlamourOutfitsArmoire",
+      "subCategory": "Armoire-Eligible Gear",
+      "conditions": { "isInArmoireCabinet": true, "isInPlayerGearset": false },
+      "baseRarity": 4,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "Armoire",
+      "defaultAction": "MoveToArmoire"
+    },
+    {
+      "id": "active_gearset_protected",
+      "priority": 35,
+      "macroCategory": "CombatGearWeapons",
+      "subCategory": "Active Gearset Equipment",
+      "conditions": { "isInPlayerGearset": true },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": true,
+      "targetStorage": "ArmouryChest",
+      "defaultAction": "KeepActiveInBagOrArmoury"
+    },
+    {
+      "id": "lv1_cosmetic_glamour",
+      "priority": 40,
+      "macroCategory": "GlamourOutfitsArmoire",
+      "subCategory": "Glamour (Lv1 Cosmetic)",
+      "conditions": { "levelEquipEquals": 1, "hasZeroCombatStats": true, "isInPlayerGearset": false },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "GlamourDresser",
+      "defaultAction": "MoveToGlamourDresser"
+    },
+    {
+      "id": "outfits_coffer_glam",
+      "priority": 41,
+      "macroCategory": "GlamourOutfitsArmoire",
+      "subCategory": "Bundled Glamour Outfits",
+      "conditions": { "uiCategories": ["Outfits"] },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "GlamourDresser",
+      "defaultAction": "MoveToGlamourDresser"
+    },
+    {
+      "id": "misc_unlockables",
+      "priority": 50,
+      "macroCategory": "CollectiblesUnlocks",
+      "subCategory": "Unlockables (Mounts/Emotes/Hairstyles/Rolls/Minions)",
+      "conditions": { "isUnlockableCollection": true },
+      "baseRarity": 4,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "PersonalBagStaging",
+      "defaultAction": "UseOrUnlockImmediate"
+    },
+    {
+      "id": "triple_triad_cards",
+      "priority": 51,
+      "macroCategory": "CollectiblesUnlocks",
+      "subCategory": "Triple Triad Cards",
+      "conditions": { "uiCategories": ["Triple Triad Card"] },
+      "baseRarity": 3,
+      "baseValue": 2,
+      "hardLock": false,
+      "targetStorage": "PersonalBagStaging",
+      "defaultAction": "TradeForMgp"
+    },
+    {
+      "id": "raid_trial_totems",
+      "priority": 60,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Raid & Extreme Trial Totems / Books",
+      "conditions": { "uiCategories": ["Miscellany", "Other"], "isUntradable": true, "isSpecialShopToken": true },
+      "baseRarity": 4,
+      "baseValue": 5,
+      "hardLock": true,
+      "targetStorage": "RetainerCoreVault",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "relic_quest_progression",
+      "priority": 61,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Relic & Quest Progression Mats",
+      "conditions": { "uiCategories": ["Miscellany", "Other"], "isUntradable": true, "isRelicOrQuestMat": true },
+      "baseRarity": 4,
+      "baseValue": 4,
+      "hardLock": true,
+      "targetStorage": "RetainerCoreVault",
+      "defaultAction": "HardLock"
+    },
+    {
+      "id": "treasure_maps",
+      "priority": 62,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Timeworn Treasure Maps",
+      "conditions": { "isTreasureMap": true },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "SaddlebagFree",
+      "defaultAction": "KeepInRetainerOrSaddlebag"
+    },
+    {
+      "id": "coffers_lockboxes",
+      "priority": 63,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Gear Coffers & Lockboxes",
+      "conditions": { "isCofferOrLockbox": true },
+      "baseRarity": 3,
+      "baseValue": 3,
+      "hardLock": false,
+      "targetStorage": "PersonalBagStaging",
+      "defaultAction": "UseOrUnlockImmediate"
+    },
+    {
+      "id": "buffs_manuals_tickets",
+      "priority": 64,
+      "macroCategory": "TokensCurrenciesProgression",
+      "subCategory": "Buffs, Manuals & Aetheryte Tickets",
+      "conditions": { "isBuffOrManualOrTicket": true },
+      "baseRarity": 2,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "PersonalBagActive",
+      "defaultAction": "KeepActiveInBagOrArmoury"
+    },
+    {
+      "id": "clear_demimateria_npc",
+      "priority": 70,
+      "macroCategory": "FcWorkshopLegacy",
+      "subCategory": "Clear Demimateria (NPC Gil Fodder)",
+      "conditions": { "uiCategories": ["Demimateria"], "isClearDemimateria": true },
+      "baseRarity": 1,
+      "baseValue": 2,
+      "hardLock": false,
+      "targetStorage": "DisposeImmediate",
+      "defaultAction": "NpcAutoSell"
+    },
+    {
+      "id": "crafting_demimateria",
+      "priority": 71,
+      "macroCategory": "RefinedSubcombines",
+      "subCategory": "Crafting Demimateria (Field/Battle/Mastercraft)",
+      "conditions": { "uiCategories": ["Demimateria"], "isClearDemimateria": false },
+      "baseRarity": 3,
+      "baseValue": 3,
+      "hardLock": false,
+      "targetStorage": "RetainerEndgameMats",
+      "defaultAction": "ListMarketBoardFast"
+    },
+    {
+      "id": "endgame_materia",
+      "priority": 80,
+      "macroCategory": "MateriaCosmetics",
+      "subCategory": "Current Endgame Materia (XI-XII)",
+      "conditions": { "uiCategories": ["Materia"], "minMateriaTier": 11 },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "SaddlebagFree",
+      "defaultAction": "KeepInRetainerOrSaddlebag"
+    },
+    {
+      "id": "legacy_materia",
+      "priority": 81,
+      "macroCategory": "MateriaCosmetics",
+      "subCategory": "Legacy Low-Tier Materia (I-VIII)",
+      "conditions": { "uiCategories": ["Materia"], "maxMateriaTier": 8 },
+      "baseRarity": 1,
+      "baseValue": 1,
+      "hardLock": false,
+      "targetStorage": "DisposeImmediate",
+      "defaultAction": "TransmuteOrNpcSell"
+    },
+    {
+      "id": "rare_venture_dye",
+      "priority": 85,
+      "macroCategory": "MateriaCosmetics",
+      "subCategory": "Rare Venture / General-Purpose Dye",
+      "conditions": { "uiCategories": ["Dye"], "isVendorBuyable": false },
+      "baseRarity": 4,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "SaddlebagFree",
+      "defaultAction": "ListMarketBoardPatient"
+    },
+    {
+      "id": "vendor_dye_purge",
+      "priority": 86,
+      "macroCategory": "MateriaCosmetics",
+      "subCategory": "Common Vendor Dye",
+      "conditions": { "uiCategories": ["Dye"], "isVendorBuyable": true },
+      "baseRarity": 1,
+      "baseValue": 1,
+      "hardLock": false,
+      "targetStorage": "DisposeImmediate",
+      "defaultAction": "NpcAutoSell"
+    },
+    {
+      "id": "timed_folklore_gatherables",
+      "priority": 90,
+      "macroCategory": "RawGatherablesMobDrops",
+      "subCategory": "Timed / Ephemeral / Folklore Gatherables",
+      "conditions": { "isGatherable": true, "isTimedOrFolkloreNode": true },
+      "baseRarity": 3,
+      "baseValue": 4,
+      "hardLock": false,
+      "targetStorage": "RetainerEndgameMats",
+      "defaultAction": "ListMarketBoardFast"
+    },
+    {
+      "id": "mob_drop_materials",
+      "priority": 91,
+      "macroCategory": "RawGatherablesMobDrops",
+      "subCategory": "Monster / Combat Retainer Drops",
+      "conditions": { "hasRecipe": false, "isMobDrop": true },
+      "baseRarity": 2,
+      "baseValue": 3,
+      "hardLock": false,
+      "targetStorage": "RetainerRawMats",
+      "defaultAction": "ListMarketBoardFast"
+    },
+    {
+      "id": "refined_subcombines",
+      "priority": 92,
+      "macroCategory": "RefinedSubcombines",
+      "subCategory": "Refined Crafting Subcombines",
+      "conditions": { "hasRecipe": true, "isUsedInAnyRecipe": true },
+      "baseRarity": 2,
+      "baseValue": 3,
+      "hardLock": false,
+      "targetStorage": "RetainerRefinedMats",
+      "defaultAction": "ListMarketBoardFast"
+    },
+    {
+      "id": "dungeon_gc_desynth_fodder",
+      "priority": 95,
+      "macroCategory": "CombatGearWeapons",
+      "subCategory": "Dungeon / GC Seal / Desynth Fodder",
+      "conditions": { "isUntradable": true, "isInPlayerGearset": false, "isInArmoireCabinet": false, "luminaRarityIn": [2, 3], "levelEquipGreaterThan": 1 },
+      "baseRarity": 2,
+      "baseValue": 2,
+      "hardLock": false,
+      "targetStorage": "PersonalBagStaging",
+      "defaultAction": "GcExpertDeliveryOrDesynth"
+    }
+  ],
+  "retainerCascade": {
+    "2": {
+      "label": "Free Base (2 Retainers + Free Saddlebag)",
+      "retainerCount": 2,
+      "hasPremiumSaddlebag": false,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": []
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault & Endgame Mats", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault", "RetainerEndgameMats", "RetainerMateriaDyeCollectibles"], "mbStrategy": "FastV3" },
+        { "index": 2, "role": "Core Raw & Refined Mats", "isFreeCore": true, "acceptedTags": ["RetainerRawMats", "RetainerRefinedMats", "RetainerDisciplineHard", "RetainerDisciplineSoft", "RetainerDisciplineCulAlcFsh", "RetainerGlamGearOverflow", "RetainerHousingOverflow"], "mbStrategy": "LuxuryV4" }
+      ]
+    },
+    "3": {
+      "label": "+1 Paid (3 Retainers + Free Saddlebag)",
+      "retainerCount": 3,
+      "hasPremiumSaddlebag": false,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": []
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault & Endgame Mats", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault", "RetainerEndgameMats"], "mbStrategy": "FastV3" },
+        { "index": 2, "role": "Raw Gatherables & Mob Drops", "isFreeCore": true, "acceptedTags": ["RetainerRawMats", "RetainerDisciplineHard", "RetainerDisciplineCulAlcFsh"], "mbStrategy": "FastV3" },
+        { "index": 3, "role": "Refined Subcombines & Collectibles MB", "isFreeCore": false, "acceptedTags": ["RetainerRefinedMats", "RetainerDisciplineSoft", "RetainerMateriaDyeCollectibles", "RetainerGlamGearOverflow", "RetainerHousingOverflow"], "mbStrategy": "LuxuryV4" }
+      ]
+    },
+    "4": {
+      "label": "+2 Paid (4 Retainers + Free Saddlebag)",
+      "retainerCount": 4,
+      "hasPremiumSaddlebag": false,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": []
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault & Endgame Mats", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault", "RetainerEndgameMats", "RetainerMateriaDyeCollectibles"], "mbStrategy": "FastV3" },
+        { "index": 2, "role": "Hard Mats (MIN/BSM/ARM/GSM/CRP)", "isFreeCore": true, "acceptedTags": ["RetainerDisciplineHard", "RetainerRawMats"], "mbStrategy": "FastV3" },
+        { "index": 3, "role": "Soft & Bio Mats (BTN/WVR/LTW/CUL/ALC/FSH)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineSoft", "RetainerDisciplineCulAlcFsh", "RetainerRefinedMats"], "mbStrategy": "Crafted" },
+        { "index": 4, "role": "Glamour, Gear & Housing Overflow", "isFreeCore": false, "acceptedTags": ["RetainerGlamGearOverflow", "RetainerHousingOverflow", "RetainerLegacyMarketArchive"], "mbStrategy": "LuxuryV4" }
+      ]
+    },
+    "8": {
+      "label": "+6 Paid (8 Retainers + Free Saddlebag)",
+      "retainerCount": 8,
+      "hasPremiumSaddlebag": false,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": []
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault (Hard-Locked Progression & Legacy)", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault"], "mbStrategy": "LuxuryV4" },
+        { "index": 2, "role": "Endgame & Special Mats (Timed/Tome/Aethersand)", "isFreeCore": true, "acceptedTags": ["RetainerEndgameMats"], "mbStrategy": "FastV3" },
+        { "index": 3, "role": "Metal, Stone & Parts (MIN/BSM/ARM/GSM)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineHard"], "mbStrategy": "FastV3" },
+        { "index": 4, "role": "Lumber, Cloth & Leather (BTN/CRP/WVR/LTW)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineSoft", "RetainerRawMats", "RetainerRefinedMats"], "mbStrategy": "Crafted" },
+        { "index": 5, "role": "CUL, ALC & Fishing", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineCulAlcFsh"], "mbStrategy": "FastV3" },
+        { "index": 6, "role": "Materia, Dyes & Collectibles MB", "isFreeCore": false, "acceptedTags": ["RetainerMateriaDyeCollectibles"], "mbStrategy": "LuxuryV4" },
+        { "index": 7, "role": "Glamour & Leveling Gear Overflow", "isFreeCore": false, "acceptedTags": ["RetainerGlamGearOverflow"], "mbStrategy": "LuxuryV4" },
+        { "index": 8, "role": "Housing, Gardening & FC Overflow", "isFreeCore": false, "acceptedTags": ["RetainerHousingOverflow", "RetainerLegacyMarketArchive"], "mbStrategy": "LuxuryV4" }
+      ]
+    },
+    "9": {
+      "label": "Max Without Companion (9 Retainers + Free Saddlebag)",
+      "retainerCount": 9,
+      "hasPremiumSaddlebag": false,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": []
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault (Hard-Locked Progression & Legacy)", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault"], "mbStrategy": "LuxuryV4" },
+        { "index": 2, "role": "Endgame & Special Mats", "isFreeCore": true, "acceptedTags": ["RetainerEndgameMats"], "mbStrategy": "FastV3" },
+        { "index": 3, "role": "Metal, Stone & Parts (MIN/BSM/ARM/GSM)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineHard"], "mbStrategy": "FastV3" },
+        { "index": 4, "role": "Lumber, Cloth & Leather (BTN/CRP/WVR/LTW)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineSoft", "RetainerRawMats", "RetainerRefinedMats"], "mbStrategy": "Crafted" },
+        { "index": 5, "role": "CUL, ALC & Fishing", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineCulAlcFsh"], "mbStrategy": "FastV3" },
+        { "index": 6, "role": "Materia, Dyes & Collectibles MB", "isFreeCore": false, "acceptedTags": ["RetainerMateriaDyeCollectibles"], "mbStrategy": "LuxuryV4" },
+        { "index": 7, "role": "Glamour & Leveling Gear Overflow", "isFreeCore": false, "acceptedTags": ["RetainerGlamGearOverflow"], "mbStrategy": "LuxuryV4" },
+        { "index": 8, "role": "Housing, Gardening & FC Overflow", "isFreeCore": false, "acceptedTags": ["RetainerHousingOverflow"], "mbStrategy": "LuxuryV4" },
+        { "index": 9, "role": "Market Staging & Legacy Expansion Archive", "isFreeCore": false, "acceptedTags": ["RetainerLegacyMarketArchive", "RetainerVentureDump"], "mbStrategy": "BulkArchive" }
+      ]
+    },
+    "10": {
+      "label": "Max With Companion (10 Retainers + 140-Slot Premium Saddlebag)",
+      "retainerCount": 10,
+      "hasPremiumSaddlebag": true,
+      "saddlebag": {
+        "freeTabs": ["MateriaCosmetics", "FishingTackle", "TreasureMaps", "BuffsManuals"],
+        "premiumTabs": ["ConsumablesBackup", "ExtraRaidFoodTinctures", "DuplicateMaps", "BigFishBait"]
+      },
+      "retainers": [
+        { "index": 1, "role": "Core Vault (Hard-Locked Progression & Legacy)", "isFreeCore": true, "acceptedTags": ["RetainerCoreVault"], "mbStrategy": "LuxuryV4" },
+        { "index": 2, "role": "Endgame & Special Mats", "isFreeCore": true, "acceptedTags": ["RetainerEndgameMats"], "mbStrategy": "FastV3" },
+        { "index": 3, "role": "Metal, Stone & Parts (MIN/BSM/ARM/GSM)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineHard"], "mbStrategy": "FastV3" },
+        { "index": 4, "role": "Lumber, Cloth & Leather (BTN/CRP/WVR/LTW)", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineSoft", "RetainerRawMats", "RetainerRefinedMats"], "mbStrategy": "Crafted" },
+        { "index": 5, "role": "CUL, ALC & Fishing", "isFreeCore": false, "acceptedTags": ["RetainerDisciplineCulAlcFsh"], "mbStrategy": "FastV3" },
+        { "index": 6, "role": "Materia, Dyes & Collectibles MB", "isFreeCore": false, "acceptedTags": ["RetainerMateriaDyeCollectibles"], "mbStrategy": "LuxuryV4" },
+        { "index": 7, "role": "Glamour & Leveling Gear Overflow", "isFreeCore": false, "acceptedTags": ["RetainerGlamGearOverflow"], "mbStrategy": "LuxuryV4" },
+        { "index": 8, "role": "Housing, Gardening & FC Overflow", "isFreeCore": false, "acceptedTags": ["RetainerHousingOverflow"], "mbStrategy": "LuxuryV4" },
+        { "index": 9, "role": "Market Staging & Legacy Expansion Archive", "isFreeCore": false, "acceptedTags": ["RetainerLegacyMarketArchive"], "mbStrategy": "BulkArchive" },
+        { "index": 10, "role": "Venture Dump, Staging & Swap Buffer", "isFreeCore": false, "acceptedTags": ["RetainerVentureDump"], "mbStrategy": "Overflow" }
+      ]
+    }
+  },
+  "evictionPolicy": {
+    "triggerOccupancyRatio": 0.85,
+    "protectFreeCoreVault": true,
+    "preExpiryPullBackMinRarity": 4,
+    "preExpiryPullBackMinValue": 5,
+    "steps": [
+      "Purge V1 items (<500 gil & <5 sales/day, vendor-buyable <500 gil, Clear Demimateria, common NQ fish)",
+      "Sweep Armoire-eligible gear and compress eligible 3.0+/Lv1 sets into Outfit Glamour slots",
+      "Turn in untradable non-gearset R2/V2 dungeon gear for GC Seals or Desynthesize",
+      "Spillover bulk Raw Mats, Subcombines, or Housing downward from Retainer 2 to Retainers 3+"
+    ]
+  }
+}

@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.ffxiv/schemas/retainer-maid-rules.schema.json",
+  "title": "FFXIV Inventory Taxonomy, Appraisal & Retainer Cascade Ruleset",
+  "description": "Data-driven, ID-free classification, R1-R5/V1-V5 appraisal, and 2>3>4>8>9>10 retainer cascade ruleset for Lumina + Universalis.",
+  "type": "object",
+  "required": [
+    "version",
+    "macroCategories",
+    "appraisalThresholds",
+    "splitRules",
+    "retainerCascade",
+    "evictionPolicy"
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "macroCategories": {
+      "type": "array",
+      "minItems": 12,
+      "items": {
+        "type": "object",
+        "required": ["id", "displayName", "nativeUiCategories", "zeroSlot", "defaultStorage"],
+        "properties": {
+          "id": { "type": "string" },
+          "displayName": { "type": "string" },
+          "nativeUiCategories": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "zeroSlot": { "type": "boolean" },
+          "defaultStorage": { "$ref": "#/$defs/storageTarget" },
+          "accessFrequency": {
+            "type": "string",
+            "enum": ["Continuous", "VeryHigh", "High", "MediumHigh", "LowMedium", "Low", "VeryLow", "Immediate"]
+          }
+        }
+      }
+    },
+    "appraisalThresholds": {
+      "type": "object",
+      "required": ["v1MaxGil", "v1MaxVelocityPerDay", "v3MinGil", "v3MinVelocityPerDay", "v4MinGil", "v5UltraRareGil"],
+      "properties": {
+        "v1MaxGil": { "type": "integer", "minimum": 0 },
+        "v1MaxVelocityPerDay": { "type": "number", "minimum": 0 },
+        "v2MaxGil": { "type": "integer", "minimum": 0 },
+        "v3MinGil": { "type": "integer", "minimum": 0 },
+        "v3MinVelocityPerDay": { "type": "number", "minimum": 0 },
+        "v4MinGil": { "type": "integer", "minimum": 0 },
+        "v5UltraRareGil": { "type": "integer", "minimum": 0 },
+        "endgameMateriaMinTier": { "type": "integer", "minimum": 1 },
+        "overmeldMateriaMinTier": { "type": "integer", "minimum": 1 },
+        "cheapVendorMaxPrice": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "splitRules": {
+      "type": "array",
+      "description": "Ordered top-to-bottom; first matching rule wins.",
+      "items": {
+        "type": "object",
+        "required": ["id", "priority", "macroCategory", "subCategory", "conditions", "baseRarity", "baseValue", "targetStorage", "defaultAction"],
+        "properties": {
+          "id": { "type": "string" },
+          "priority": { "type": "integer" },
+          "macroCategory": { "type": "string" },
+          "subCategory": { "type": "string" },
+          "conditions": { "$ref": "#/$defs/ruleConditions" },
+          "baseRarity": { "type": "integer", "minimum": 1, "maximum": 5 },
+          "baseValue": { "type": "integer", "minimum": 1, "maximum": 5 },
+          "hardLock": { "type": "boolean", "default": false },
+          "targetStorage": { "$ref": "#/$defs/storageTarget" },
+          "defaultAction": { "$ref": "#/$defs/appraisalAction" }
+        }
+      }
+    },
+    "retainerCascade": {
+      "type": "object",
+      "description": "Monotonic slot-allocation plans keyed by retainer tier: 2, 3, 4, 8, 9, 10.",
+      "required": ["2", "3", "4", "8", "9", "10"],
+      "patternProperties": {
+        "^(2|3|4|8|9|10)$": {
+          "type": "object",
+          "required": ["label", "retainerCount", "hasPremiumSaddlebag", "retainers", "saddlebag"],
+          "properties": {
+            "label": { "type": "string" },
+            "retainerCount": { "type": "integer", "minimum": 2, "maximum": 10 },
+            "hasPremiumSaddlebag": { "type": "boolean" },
+            "saddlebag": {
+              "type": "object",
+              "required": ["freeTabs", "premiumTabs"],
+              "properties": {
+                "freeTabs": { "type": "array", "items": { "type": "string" } },
+                "premiumTabs": { "type": "array", "items": { "type": "string" } }
+              }
+            },
+            "retainers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["index", "role", "isFreeCore", "acceptedTags", "mbStrategy"],
+                "properties": {
+                  "index": { "type": "integer", "minimum": 1, "maximum": 10 },
+                  "role": { "type": "string" },
+                  "isFreeCore": { "type": "boolean" },
+                  "acceptedTags": { "type": "array", "items": { "type": "string" } },
+                  "mbStrategy": {
+                    "type": "string",
+                    "enum": ["FastV3", "LuxuryV4", "Crafted", "BulkArchive", "Overflow"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "evictionPolicy": {
+      "type": "object",
+      "required": ["triggerOccupancyRatio", "protectFreeCoreVault", "steps"],
+      "properties": {
+        "triggerOccupancyRatio": { "type": "number", "minimum": 0.5, "maximum": 1.0 },
+        "protectFreeCoreVault": { "type": "boolean" },
+        "preExpiryPullBackMinRarity": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "preExpiryPullBackMinValue": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "steps": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "storageTarget": {
+      "type": "string",
+      "enum": [
+        "SystemCurrencyTab",
+        "CrystalPouch",
+        "SoulCrystalTab",
+        "Armoire",
+        "GlamourDresser",
+        "ArmouryChest",
+        "PersonalBagActive",
+        "PersonalBagStaging",
+        "SaddlebagFree",
+        "SaddlebagPremium",
+        "HousingStoreroom",
+        "FreeCompanyChest",
+        "RetainerCoreVault",
+        "RetainerEndgameMats",
+        "RetainerRawMats",
+        "RetainerRefinedMats",
+        "RetainerDisciplineHard",
+        "RetainerDisciplineSoft",
+        "RetainerDisciplineCulAlcFsh",
+        "RetainerMateriaDyeCollectibles",
+        "RetainerGlamGearOverflow",
+        "RetainerHousingOverflow",
+        "RetainerLegacyMarketArchive",
+        "RetainerVentureDump",
+        "DisposeImmediate"
+      ]
+    },
+    "appraisalAction": {
+      "type": "string",
+      "enum": [
+        "HardLock",
+        "UseOrUnlockImmediate",
+        "MoveToArmoire",
+        "MoveToGlamourDresser",
+        "KeepActiveInBagOrArmoury",
+        "KeepInRetainerOrSaddlebag",
+        "ListMarketBoardFast",
+        "ListMarketBoardPatient",
+        "GcExpertDeliveryOrDesynth",
+        "TradeForMgp",
+        "TransmuteOrNpcSell",
+        "NpcAutoSell",
+        "DiscardSafe"
+      ]
+    },
+    "ruleConditions": {
+      "type": "object",
+      "properties": {
+        "uiCategories": { "type": "array", "items": { "type": "string" } },
+        "isUntradable": { "type": "boolean" },
+        "isUnique": { "type": "boolean" },
+        "isInArmoireCabinet": { "type": "boolean" },
+        "isInPlayerGearset": { "type": "boolean" },
+        "levelEquipEquals": { "type": "integer" },
+        "levelEquipGreaterThan": { "type": "integer" },
+        "hasZeroCombatStats": { "type": "boolean" },
+        "luminaRarityIn": { "type": "array", "items": { "type": "integer" } },
+        "hasRecipe": { "type": "boolean" },
+        "isUsedInAnyRecipe": { "type": "boolean" },
+        "isGatherable": { "type": "boolean" },
+        "isTimedOrFolkloreNode": { "type": "boolean" },
+        "isMobDrop": { "type": "boolean" },
+        "isVendorBuyable": { "type": "boolean" },
+        "isUnlockableCollection": { "type": "boolean" },
+        "isTreasureMap": { "type": "boolean" },
+        "isCofferOrLockbox": { "type": "boolean" },
+        "isSpecialShopToken": { "type": "boolean" },
+        "isRelicOrQuestMat": { "type": "boolean" },
+        "isBuffOrManualOrTicket": { "type": "boolean" },
+        "isClearDemimateria": { "type": "boolean" },
+        "minMateriaTier": { "type": "integer" },
+        "maxMateriaTier": { "type": "integer" }
+      }
+    }
+  }
+}
