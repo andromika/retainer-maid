@@ -262,6 +262,12 @@ public sealed class ExecutionWindow
             return;
         }
 
+        if (!plan.IsComplete)
+        {
+            ImGui.TextColored(p.TextSecondary, $"Planner draft · {plan.UnassignedStackCount} stacks left to assign.");
+            return;
+        }
+
         var isValid = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
         StatusIndicator.DrawBadge(
             isValid ? MaidSemanticStatus.Successful : MaidSemanticStatus.Error,
@@ -291,7 +297,7 @@ public sealed class ExecutionWindow
         var p = theme.Palette;
         ImGui.TextColored(p.AccentSecondary, "DRY RUN WORK ORDER — Simulates every wave in memory on a cloned snapshot with SimulationInvariantChecker. Zero in-game items are touched.");
 
-        var canLoad = _plan is not null && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible;
+        var canLoad = _plan is { IsComplete: true } && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible;
         using (ImRaii.Disabled(!canLoad))
         {
             if (MaidButton.Secondary("Load Current Plan into Dry Run", theme))
@@ -371,7 +377,7 @@ public sealed class ExecutionWindow
         var p = theme.Palette;
         ImGui.TextColored(p.AccentSecondary, "GUIDED WORK ORDER — Perform each step manually in-game, then click Verify Step to confirm against live FFXIV inventory memory.");
 
-        var canStart = _plan is not null && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible && _plan.MoveGraph.Operations.Count > 0;
+        var canStart = _plan is { IsComplete: true } && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible && _plan.MoveGraph.Operations.Count > 0;
         using (ImRaii.Disabled(!canStart))
         {
             if (MaidButton.Primary("Start New Guided Work Order", theme))
@@ -461,7 +467,7 @@ public sealed class ExecutionWindow
 
         var canStart = _automatedSettings.EnableAutomatedMode
             && !IsAutomatedRunning
-            && _plan is not null
+            && _plan is { IsComplete: true }
             && _plan.Validation.IsValid
             && _plan.MoveGraph.IsFeasible
             && _plan.MoveGraph.Operations.Count > 0;

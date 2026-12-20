@@ -227,7 +227,7 @@ public sealed class MainWindow : Window
             _activeSection = MaidNavSection.Dashboard;
         }
 
-        if (MaidButton.NavItem("organizer", FontAwesomeIcon.ThLarge, "ORGANIZER", _activeSection == MaidNavSection.Organizer, isCollapsed, theme, orgMoves > 0 ? orgMoves.ToString() : null))
+        if (MaidButton.NavItem("organizer", FontAwesomeIcon.ThLarge, "PLANNER", _activeSection == MaidNavSection.Organizer, isCollapsed, theme, orgMoves > 0 ? orgMoves.ToString() : null))
         {
             _activeSection = MaidNavSection.Organizer;
         }

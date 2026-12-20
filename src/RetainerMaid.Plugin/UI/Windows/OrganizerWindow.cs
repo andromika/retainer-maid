@@ -48,6 +48,10 @@ public sealed class OrganizerWindow
     private readonly Action _onRecalculatePlan;
     private readonly Action _onNavigateToExecution;
     private readonly Action _onScanRequested;
+    private readonly Action _openOriginals;
+    private readonly Action _publishDraft;
+    private readonly PlannerWizardPanel _wizard = new();
+    private bool _splitView;
 
     private bool _showFilterDrawer;
 
@@ -63,7 +67,9 @@ public sealed class OrganizerWindow
         Action onResetToProposal,
         Action onRecalculatePlan,
         Action onNavigateToExecution,
-        Action onScanRequested)
+        Action onScanRequested,
+        Action openOriginals,
+        Action publishDraft)
     {
         _themeManager = themeManager;
         _assets = assets;
@@ -77,6 +83,8 @@ public sealed class OrganizerWindow
         _onRecalculatePlan = onRecalculatePlan;
         _onNavigateToExecution = onNavigateToExecution;
         _onScanRequested = onScanRequested;
+        _openOriginals = openOriginals;
+        _publishDraft = publishDraft;
     }
 
     public void Draw()
@@ -108,6 +116,27 @@ public sealed class OrganizerWindow
         HandleKeyboardShortcuts();
         _organizerState.TickNavigationHighlight();
 
+        ImGui.TextColored(p.TextPrimary, "Planner");
+        ImGui.SameLine();
+        if (MaidButton.Secondary("Original Inventories", theme)) _openOriginals();
+        ImGui.SameLine();
+        ImGui.Checkbox("Split view", ref _splitView);
+        ImGui.SameLine();
+        if (MaidButton.Secondary("Planning Wizard", theme)) _wizard.IsOpen = !_wizard.IsOpen;
+        ImGui.SameLine();
+        if (MaidButton.Small("Keep remaining in place", theme))
+        {
+            var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
+            _organizerState.SetFeedback(result.Message, !result.Accepted);
+            if (result.Accepted) _publishDraft();
+        }
+        _wizard.Draw(_desiredLayout, _organizerState, theme, _publishDraft);
+        if (_splitView)
+        {
+            using var sources = ImRaii.Child("##PlannerSplitSources", new Vector2(0, 220f * s.Scale), true);
+            if (sources) OriginalInventoryWindow.DrawSources(_organizerState, theme, _assets, _gridCallbacks);
+        }
+
         // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
         DrawTopViewAndSearchStrip(plan, theme);
 
@@ -122,7 +151,7 @@ public sealed class OrganizerWindow
         }
 
         // 2. Status / Rejection / Ambiguity / Validation Banners
-        DrawValidationAndFeedbackBanners(plan, theme);
+        if (plan.IsComplete) DrawValidationAndFeedbackBanners(plan, theme);
         DrawPlanningProcessSummary(plan, theme);
 
         MaidPanel.DrawLaceSeparator(theme);
@@ -261,12 +290,6 @@ public sealed class OrganizerWindow
         var s = theme.Style;
         var mode = _organizerState.ViewMode;
 
-        if (DrawModeTab("ORIGINAL", mode == OrganizerViewMode.Original, theme, "Read-only initial captured snapshot"))
-        {
-            _organizerState.ViewMode = OrganizerViewMode.Original;
-        }
-        ImGui.SameLine(0, 6f * s.Scale);
-
         if (DrawModeTab("PLANNED", mode == OrganizerViewMode.Planned, theme, "Interactive desired-layout cabinet (drag stacks to reorganize)"))
         {
             _organizerState.ViewMode = OrganizerViewMode.Planned;
@@ -274,6 +297,7 @@ public sealed class OrganizerWindow
         ImGui.SameLine(0, 6f * s.Scale);
 
         var diffCount = plan.Layout.PhysicalMoveCount + plan.Layout.ConsolidationCount + plan.Layout.PlannedNpcSaleCount;
+        using (ImRaii.Disabled(_organizerState.Plan?.IsComplete != true))
         if (DrawModeTab($"DIFF ({diffCount})", mode == OrganizerViewMode.Diff, theme, "Meaningful compartment changes, consolidations, and outgoing moves"))
         {
             _organizerState.ViewMode = OrganizerViewMode.Diff;
@@ -615,6 +639,11 @@ public sealed class OrganizerWindow
     private static void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
     {
         var p = theme.Palette;
+        if (!plan.IsComplete)
+        {
+            ImGui.TextColored(p.TextSecondary, $"Draft · {plan.UnassignedStackCount} stacks left to assign");
+            return;
+        }
         var ready = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
         using var panel = MaidPanel.BeginSubtlePanel("##PlanAnalysisSummary", theme, Vector2.Zero, border: true);
         MaidIcon.DrawInline(
@@ -647,9 +676,9 @@ public sealed class OrganizerWindow
             .Distinct()
             .Count();
         ImGui.TextColored(p.TextPrimary,
-            $"{(plan.Validation.IsValid && plan.MoveGraph.IsFeasible ? "Plan ready" : "Review plan")} · {groupedActions} grouped actions · {plan.MoveGraph.RetainersToVisit.Count} retainer stops");
+            $"{(!plan.IsComplete ? $"Draft · {plan.UnassignedStackCount} stacks remaining" : plan.Validation.IsValid && plan.MoveGraph.IsFeasible ? "Plan ready" : "Review plan")} · {groupedActions} grouped actions");
         ImGui.SameLine();
-        ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
+        if (plan.IsComplete) ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
 
         using (ImRaii.Disabled(!_desiredLayout.CanUndo))
         {
@@ -669,7 +698,7 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Secondary("Reset to Inventory", theme))
+        if (MaidButton.Secondary("Clear Draft", theme))
         {
             _onResetToProposal();
         }
@@ -681,6 +710,7 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 12f * s.Scale);
+        using (ImRaii.Disabled(!plan.IsComplete || !plan.Validation.IsValid || !plan.MoveGraph.IsFeasible))
         if (MaidButton.Primary(FontAwesomeIcon.ArrowRight, "Review Execution Plan", theme, id: "reviewPlan"))
         {
             _onNavigateToExecution();

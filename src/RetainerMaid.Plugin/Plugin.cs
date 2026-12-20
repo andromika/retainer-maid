@@ -1224,7 +1224,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void StartAutomatedExecution()
     {
-        if (_latestState is null || _latestPlan is null)
+        if (_latestState is null || _latestPlan is not { IsComplete: true })
         {
             return;
         }
@@ -1285,7 +1285,7 @@ public sealed class Plugin : IDalamudPlugin
             TriggerScanOnFrameworkThread();
         }
 
-        if (_latestState is not null && _latestPlan is not null && _latestPlan.Validation.IsValid && _latestPlan.MoveGraph.IsFeasible)
+        if (_latestState is not null && _latestPlan is { IsComplete: true } && _latestPlan.Validation.IsValid && _latestPlan.MoveGraph.IsFeasible)
         {
             var session = new DryRunSimulationSession(
                 _latestState,
@@ -1303,7 +1303,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void StartGuidedMode()
     {
-        if (_latestState is null || _latestPlan is null)
+        if (_latestState is null || _latestPlan is not { IsComplete: true })
         {
             return;
         }
