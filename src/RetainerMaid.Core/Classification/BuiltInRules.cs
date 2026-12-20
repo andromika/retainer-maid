@@ -262,7 +262,7 @@ public sealed class OwnershipRedundancyRuleEvaluator : IRuleEvaluator
             tags.Add(ClassificationTags.AlreadyOwned);
         }
 
-        if (own.Flags.HasFlag(OwnershipFlags.TradableDuplicate))
+        if (own.Flags.HasFlag(OwnershipFlags.TradableDuplicate) && ItemTradeability.CanSellOnMarket(context.ItemStack, context.Metadata))
         {
             tags.Add(ClassificationTags.TradableDuplicate);
             tags.Add(ClassificationTags.Redundant);
@@ -387,7 +387,7 @@ public sealed class MarketableNowRuleEvaluator : IRuleEvaluator
     {
         var meta = context.Metadata;
         var price = context.MarketPrice;
-        if (meta is null || meta.IsUntradable || price is null)
+        if (!ItemTradeability.CanSellOnMarket(context.ItemStack, meta) || meta is null || price is null)
         {
             return null;
         }
@@ -648,7 +648,7 @@ public sealed class LongTermStorageRuleEvaluator : IRuleEvaluator
         }
 
         var unitPrice = context.MarketPrice?.Record?.GetPreferredUnitPrice(context.ItemStack.IsHq);
-        if (!meta.IsUntradable
+        if (ItemTradeability.CanSellOnMarket(context.ItemStack, meta)
             && context.MarketPrice?.Reliability is MarketDataReliability.Fresh or MarketDataReliability.Cached
             && unitPrice is >= 1000)
         {
@@ -698,7 +698,7 @@ public sealed class UnknownItemRuleEvaluator : IRuleEvaluator
             };
         }
 
-        if (!context.Metadata.IsUntradable
+        if (ItemTradeability.CanSellOnMarket(context.ItemStack, context.Metadata)
             && (context.MarketPrice is null || context.MarketPrice.Reliability is MarketDataReliability.Missing or MarketDataReliability.Stale))
         {
             return new RuleEvaluation

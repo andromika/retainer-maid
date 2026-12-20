@@ -4,6 +4,9 @@ using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using RetainerMaid.Core.Metadata;
 
+// Lumina currently exposes SubcategorySort only on its experimental Item sheet.
+#pragma warning disable PendingExcelSchema
+
 namespace RetainerMaid.Plugin.Services;
 
 /// <summary>
@@ -12,6 +15,7 @@ namespace RetainerMaid.Plugin.Services;
 public sealed class LuminaMetadataService : IMetadataService
 {
     private readonly ExcelSheet<Item>? _itemSheet;
+    private readonly ExcelSheet<Lumina.Excel.Sheets.Experimental.Item>? _experimentalItemSheet;
     private readonly ConcurrentDictionary<uint, ItemMetadata?> _cache = new();
 
     private readonly Lazy<LookupTables> _tables;
@@ -20,6 +24,7 @@ public sealed class LuminaMetadataService : IMetadataService
     {
         ArgumentNullException.ThrowIfNull(dataManager);
         _itemSheet = dataManager.GetExcelSheet<Item>();
+        _experimentalItemSheet = dataManager.GetExcelSheet<Lumina.Excel.Sheets.Experimental.Item>();
         _tables = new Lazy<LookupTables>(() => BuildLookupTables(dataManager));
     }
 
@@ -104,6 +109,10 @@ public sealed class LuminaMetadataService : IMetadataService
             IconId = row.Icon,
             UiCategoryId = uiCategoryId,
             UiCategoryName = uiCategoryName,
+            SortCategoryId = row.ItemSortCategory.RowId,
+            SubcategorySort = _experimentalItemSheet is not null && _experimentalItemSheet.TryGetRow(itemId, out var sortRow)
+                ? (uint)sortRow.SubcategorySort
+                : 0,
             SearchCategoryId = searchCategoryId,
             SearchCategoryName = searchCategoryName,
             StackSize = row.StackSize > 0 ? (int)row.StackSize : 1,

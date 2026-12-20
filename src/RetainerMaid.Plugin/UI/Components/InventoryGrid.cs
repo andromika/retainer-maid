@@ -15,6 +15,10 @@ namespace RetainerMaid.Plugin.UI.Components;
 /// </summary>
 public static class InventoryGrid
 {
+    public static void DrawSourceGrid(ContainerGridViewModel container, OrganizerState state, MaidTheme theme,
+        MaidAssetProvider assets, InventoryGridCallbacks callbacks)
+        => DrawSubBlocks(container, state, [], theme, assets, callbacks);
+
     private static readonly string[] ArmouryTabs =
     [
         "Occupied",
@@ -168,7 +172,11 @@ public static class InventoryGrid
         var sampleCols = container.Blocks.Count > 0 ? container.Blocks[0].Columns : 5;
         var singleBlockWidth = (sampleCols * cellSize) + (Math.Max(0, sampleCols - 1) * gap);
         var maxFitBlocksPerRow = Math.Max(1, (int)MathF.Floor((availWidth + quadGap) / (singleBlockWidth + quadGap)));
-        var blocksPerRow = Math.Clamp(Math.Min(container.PreferredBlocksPerRow, maxFitBlocksPerRow), 1, Math.Max(1, container.Blocks.Count));
+        // Keep saddlebag pockets together even when the window is narrow.
+        var preferredBlocksPerRow = container.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag
+            ? container.Blocks.Count
+            : Math.Min(container.PreferredBlocksPerRow, maxFitBlocksPerRow);
+        var blocksPerRow = Math.Clamp(preferredBlocksPerRow, 1, Math.Max(1, container.Blocks.Count));
 
         // Safe viewport clipping — pointer-based drag state lives in OrganizerState so clipping never aborts drags!
         var winMinY = ImGui.GetWindowPos().Y - 80f;

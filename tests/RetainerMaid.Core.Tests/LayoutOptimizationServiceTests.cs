@@ -13,6 +13,41 @@ public sealed class LayoutOptimizationServiceTests
     private readonly LayoutOptimizationService _planner = new();
 
     [Fact]
+    public void Housing_PrefersTheRetainerAlreadyHoldingMostFurniture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Wooden Chair", UiCategoryName = "Furnishing" },
+            [101] = new() { ItemId = 101, Name = "Wooden Table", UiCategoryName = "Table" },
+            [102] = new() { ItemId = 102, Name = "Wooden Shelf", UiCategoryName = "Furnishing" },
+            [103] = new() { ItemId = 103, Name = "Woven Rug", UiCategoryName = "Rug" },
+            [104] = new() { ItemId = 104, Name = "Wooden Desk", UiCategoryName = "Table" },
+        });
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 1),
+                MakeStack("retainer:1", "RetainerPage1", 1, 103, 1),
+                MakeStack("retainer:1", "RetainerPage1", 2, 104, 1),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 102, 1),
+                MakeStack("retainer:2", "RetainerPage1", 1, 101, 1),
+            ], retainerId: 2),
+        ]);
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(103, "stack:103:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(104, "stack:104:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|0"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+        };
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+        Assert.All(layout.Placements, p => Assert.Equal("retainer:1", p.TargetContainerId));
+    }
+
+    [Fact]
     public void Inertia_KeepsItemInExistingAcceptableTier_WithZeroMoves()
     {
         var now = DateTimeOffset.UtcNow;

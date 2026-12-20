@@ -63,7 +63,10 @@ public sealed class MainWindow : Window
         _onGlobalEmergencyStop = onGlobalEmergencyStop;
 
         Flags |= ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        Size = new Vector2(1280, 780);
+        var style = themeManager.Current.Style;
+        var bagWidth = (5 * style.InventoryCellSize) + (4 * style.InventoryCellGap);
+        var fiveBagWidth = (5 * bagWidth) + (4 * style.InventoryQuadrantGap);
+        Size = new Vector2(MathF.Max(1280f, fiveBagWidth + style.SidebarExpandedWidth + (100f * style.Scale)), 780);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {

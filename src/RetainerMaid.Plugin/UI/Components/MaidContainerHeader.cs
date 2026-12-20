@@ -71,7 +71,7 @@ public static class MaidContainerHeader
         {
             if (MaidButton.Small("Sort##sort", theme))
                 onSortContainer(container.ContainerId);
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Sort this planned container by item ID");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Sort this planned container by game sort category and subcategory");
             ImGui.SameLine(0, 6f * s.Scale);
         }
 

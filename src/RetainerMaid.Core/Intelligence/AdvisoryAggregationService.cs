@@ -18,7 +18,6 @@ public sealed class AdvisoryAggregationService
             .GroupBy(r => (
                 r.Category,
                 Action: r.SuggestedAction,
-                r.StorageGroup,
                 Destination: r.DestinationContainerId ?? r.DestinationContainerName ?? string.Empty,
                 r.IsDeferred));
 
@@ -53,17 +52,20 @@ public sealed class AdvisoryAggregationService
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
             var first = recs[0];
+            var storageGroups = recs.Select(r => r.StorageGroup).Distinct().ToList();
             var destination = first.DestinationContainerName
                 ?? recs.Select(r => r.DestinationContainerName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n));
 
-            var key = $"{group.Key.Category}|{group.Key.Action}|{group.Key.StorageGroup}|{group.Key.Destination}|{group.Key.IsDeferred}";
+            var key = $"{group.Key.Category}|{group.Key.Action}|{group.Key.Destination}|{group.Key.IsDeferred}";
             groups.Add(new AdvisoryGroup
             {
                 Id = key,
                 Category = first.Category,
                 Action = first.SuggestedAction,
-                Description = first.Reason,
-                StorageGroup = first.StorageGroup,
+                Description = recs.Select(r => r.Reason).Distinct(StringComparer.Ordinal).Count() == 1
+                    ? first.Reason
+                    : $"One review action covers related items across {sources.Count} source compartment(s).",
+                StorageGroup = storageGroups.Count == 1 ? storageGroups[0] : StorageGroup.Miscellaneous,
                 AffectedStacks = stacks,
                 TotalQuantity = totalQuantity,
                 StackCount = stackCount,

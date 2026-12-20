@@ -29,6 +29,8 @@ public sealed class RetainerRoleConfig
     public double MaxUtilization { get; set; } = 0.95;
     public double MaxCategoryShare { get; set; } = 0.60;
     public double MinSecondaryShare { get; set; } = 0.0;
+    public HashSet<string> PreferredHeuristicCategories { get; init; } = new(StringComparer.Ordinal);
+    public HashSet<string> SecondaryHeuristicCategories { get; init; } = new(StringComparer.Ordinal);
     public HashSet<ItemDisposition> PreferredDispositions { get; init; } = [];
     public HashSet<string> PreferredUiCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> SecondaryCategories { get; init; } = new(StringComparer.OrdinalIgnoreCase);
@@ -43,13 +45,47 @@ public sealed class PlanningSettings
     public bool AllowPaidRetainerFallbackToFree { get; set; } = true;
     public OrganizationMode OrganizationMode { get; set; } = OrganizationMode.UserDefined;
     public StorageGroupSettings StorageGroups { get; init; } = new();
-    public Dictionary<string, int> CategoryRetainerAssignments { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, HeuristicCategoryPriorities> HeuristicCategoryPrioritiesByReceiver { get; init; } = new(StringComparer.Ordinal);
     public HashSet<uint> EssentialItemIds { get; init; } = [];
     public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
 
     public double WeightMove { get; set; } = 1.0;
     public double WeightRetainerVisit { get; set; } = 3.0;
     public double WeightStaging { get; set; } = 0.5;
+}
+
+public sealed class HeuristicCategoryPriorities
+{
+    public HashSet<string> PreferredRuleIds { get; init; } = new(StringComparer.Ordinal);
+    public HashSet<string> SecondaryRuleIds { get; init; } = new(StringComparer.Ordinal);
+}
+
+public static class HeuristicReceiverKey
+{
+    public static string ForContainer(CharacterInventoryState state, ContainerSnapshot snapshot)
+    {
+        return snapshot.Type switch
+        {
+            ContainerType.PlayerInventory => "player-inventory",
+            ContainerType.Saddlebag => "saddlebag-free",
+            ContainerType.PremiumSaddlebag => "saddlebag-premium",
+            ContainerType.Retainer => GetRetainerKey(state, snapshot),
+            _ => $"container:{snapshot.ContainerId}",
+        };
+    }
+
+    private static string GetRetainerKey(CharacterInventoryState state, ContainerSnapshot snapshot)
+    {
+        var ordered = state.Containers
+            .Select(c => c.Snapshot)
+            .Where(c => c.Type == ContainerType.Retainer)
+            .OrderBy(c => c.RetainerId ?? ulong.MaxValue)
+            .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+            .ToList();
+        var index = ordered.FindIndex(c => string.Equals(c.ContainerId, snapshot.ContainerId, StringComparison.Ordinal));
+        return $"retainer:{Math.Max(1, index + 1)}";
+    }
 }
 
 public enum PlannedChangeKind
@@ -147,4 +183,6 @@ public sealed class ReorganizationPlan
     public required ProposedLayout Layout { get; init; }
     public required MoveGraph MoveGraph { get; init; }
     public required PlanValidationResult Validation { get; init; }
+    public int UnassignedStackCount { get; init; }
+    public bool IsComplete => UnassignedStackCount == 0;
 }

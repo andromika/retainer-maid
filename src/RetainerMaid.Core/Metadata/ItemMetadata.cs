@@ -10,6 +10,8 @@ public sealed class ItemMetadata
     public ushort IconId { get; init; }
     public uint UiCategoryId { get; init; }
     public string UiCategoryName { get; init; } = string.Empty;
+    public uint SortCategoryId { get; init; }
+    public uint SubcategorySort { get; init; }
     public uint SearchCategoryId { get; init; }
     public string SearchCategoryName { get; init; } = string.Empty;
     public int StackSize { get; init; } = 1;

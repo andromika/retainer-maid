@@ -4,6 +4,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Plugin.UI.Assets;
@@ -122,6 +123,7 @@ public sealed class OrganizerWindow
 
         // 2. Status / Rejection / Ambiguity / Validation Banners
         DrawValidationAndFeedbackBanners(plan, theme);
+        DrawPlanningProcessSummary(plan, theme);
 
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -187,6 +189,25 @@ public sealed class OrganizerWindow
                         if (i > 0)
                         {
                             ImGui.Dummy(new Vector2(0, (s.Density == MaidUiDensity.Compact ? 3f : 6f) * s.Scale));
+                        }
+
+                        // Display standard and premium saddlebags side by side while
+                        // retaining each container's own header and interaction state.
+                        if (containers[i].Type == ContainerType.Saddlebag
+                            && i + 1 < containers.Count
+                            && containers[i + 1].Type == ContainerType.PremiumSaddlebag
+                            && ImGui.BeginTable("##OrganizerSaddlebags", 2, ImGuiTableFlags.SizingStretchSame))
+                        {
+                            for (var pocket = 0; pocket < 2; pocket++)
+                            {
+                                ImGui.TableNextColumn();
+                                InventoryGrid.DrawContainerCompartment(
+                                    containers[i + pocket], _organizerState, editableTargets,
+                                    theme, _assets, _gridCallbacks, isInsidePopOutWindow: false);
+                            }
+                            ImGui.EndTable();
+                            i++;
+                            continue;
                         }
 
                         InventoryGrid.DrawContainerCompartment(
@@ -580,10 +601,32 @@ public sealed class OrganizerWindow
         MaidBadge.Draw(FontAwesomeIcon.ShieldAlt, "Protected / Unchanged", MaidColors.DiffUnchanged, theme);
 
         ImGui.Spacing();
+        var moveGroups = plan.Layout.Placements
+            .Where(x => x.ChangeKind is PlannedChangeKind.Moved or PlannedChangeKind.Consolidated)
+            .Select(x => (x.TargetContainerId, x.ChangeKind))
+            .Distinct()
+            .Count();
         ImGui.TextColored(
             p.TextSecondary,
-            $"Staging Requirement: {plan.MoveGraph.PeakStagingSlotsUsed} peak player slots ({plan.MoveGraph.InitialFreePlayerSlots} free)   |   Operations: {plan.MoveGraph.Operations.Count}   |   Feasible: {(plan.MoveGraph.IsFeasible && plan.Validation.IsValid ? "Yes" : "No — Conflicts Present")}");
+            $"{moveGroups} grouped destination action(s) · {plan.MoveGraph.RetainersToVisit.Count} retainer stop(s) · {(plan.MoveGraph.IsFeasible && plan.Validation.IsValid ? "Move order is ready" : "Needs review before moving")}");
         ImGui.Spacing();
+    }
+
+    private static void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var ready = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
+        using var panel = MaidPanel.BeginSubtlePanel("##PlanAnalysisSummary", theme, Vector2.Zero, border: true);
+        MaidIcon.DrawInline(
+            ready ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.ExclamationTriangle,
+            ready ? MaidColors.StatusFresh : MaidColors.StatusReview,
+            ready ? "Plan analysis complete" : "Plan analysis found items to review");
+        ImGui.SameLine(0, 8f * theme.Style.Scale);
+        ImGui.TextColored(p.TextMuted, "Protected items checked → categories matched → duplicates grouped → space balanced → move order checked");
+        ImGui.TextColored(p.TextSecondary,
+            ready
+                ? "The plan follows your receiver priorities where space and safety allow. Review the highlighted changes before starting."
+                : plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Review the notices below before starting.");
     }
 
     private void DrawSummaryToolbar(ReorganizationPlan plan, MaidTheme theme)
@@ -598,15 +641,15 @@ public sealed class OrganizerWindow
             ? MaidColors.StatusError
             : (warningCount > 0 ? MaidColors.StatusReview : MaidColors.StatusFresh);
 
-        ImGui.TextColored(
-            p.TextPrimary,
-            $"{plan.Layout.PhysicalMoveCount} item moves   |   {plan.Layout.ConsolidationCount} stack consolidations   |   {plan.MoveGraph.RetainersToVisit.Count} retainer visits   |");
+        var groupedActions = plan.Layout.Placements
+            .Where(x => x.ChangeKind is PlannedChangeKind.Moved or PlannedChangeKind.Consolidated)
+            .Select(x => (x.TargetContainerId, x.ChangeKind))
+            .Distinct()
+            .Count();
+        ImGui.TextColored(p.TextPrimary,
+            $"{(plan.Validation.IsValid && plan.MoveGraph.IsFeasible ? "Plan ready" : "Review plan")} · {groupedActions} grouped actions · {plan.MoveGraph.RetainersToVisit.Count} retainer stops");
         ImGui.SameLine();
-        ImGui.TextColored(
-            warnColor,
-            !plan.Validation.IsValid || !plan.MoveGraph.IsFeasible
-                ? $"{plan.Validation.Errors.Count} blocking error(s), {warningCount} notice(s)"
-                : $"{warningCount} unresolved warning(s)");
+        ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
 
         using (ImRaii.Disabled(!_desiredLayout.CanUndo))
         {
@@ -626,13 +669,13 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Secondary("Reset to Proposal", theme))
+        if (MaidButton.Secondary("Reset to Inventory", theme))
         {
             _onResetToProposal();
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Neutral("Recalculate", theme))
+        if (MaidButton.Neutral(FontAwesomeIcon.Sync, "Organize Intelligently", theme, id: "recalculatePlan"))
         {
             _onRecalculatePlan();
         }

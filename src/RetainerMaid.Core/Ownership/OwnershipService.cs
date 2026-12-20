@@ -223,7 +223,7 @@ public sealed class OwnershipService : IOwnershipService
             // 7. Reclaimability / tradability qualifiers for redundant items
             if (flags.HasFlag(OwnershipFlags.Redundant) && meta is not null)
             {
-                if (!meta.IsUntradable)
+                if (ItemTradeability.CanSellOnMarket(item, meta))
                 {
                     flags |= OwnershipFlags.TradableDuplicate;
                 }

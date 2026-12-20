@@ -11,6 +11,22 @@ public sealed class ClassificationEngineTests
 {
     private readonly ClassificationService _service = new();
 
+    [Theory]
+    [InlineData(0, false, true)]
+    [InlineData(1, false, false)]
+    [InlineData(10000, false, false)]
+    [InlineData(100, true, true)]
+    public void Marketability_ExcludesBoundEquipmentButNotCollectability(int value, bool collectable, bool expected)
+    {
+        var stack = new ItemStack
+        {
+            ContainerId = "player:inventory", SubContainerKey = "Inventory1", SlotIndex = 0,
+            ItemId = 1, Quantity = 1, SpiritbondOrCollectability = (ushort)value,
+        };
+        var metadata = new ItemMetadata { ItemId = 1, Name = "Item", IsEquippable = true, IsCollectable = collectable };
+        Assert.Equal(expected, ItemTradeability.CanSellOnMarket(stack, metadata));
+    }
+
     [Fact]
     public void Classify_EmitsMultipleNonExclusiveTagsAndTraces()
     {

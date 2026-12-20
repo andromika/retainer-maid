@@ -41,6 +41,14 @@ public sealed class StorageGroupSettings
 /// </summary>
 public static class StorageGroupResolver
 {
+    private static readonly HashSet<string> HousingCategories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Tabletop", "Furnishing", "Outdoor Furnishing", "Wall-mounted", "Painting", "Table",
+        "Gardening", "Exterior Wall", "Interior Wall", "Flooring", "Ceiling Light", "Rug",
+        "Construction Permit", "Roof", "Fence", "Placard", "Exterior Wall Decoration",
+        "Window", "Roof Decoration", "Door",
+    };
+
     public static StorageGroup Resolve(
         uint itemId,
         string? itemName,
@@ -73,7 +81,7 @@ public static class StorageGroupResolver
             return StorageGroup.Materia;
         }
 
-        if (ContainsAnyIn(ui, search, "Housing", "Furnishing") || ContainsAny(name, "Furnishing"))
+        if (HousingCategories.Contains(ui) || ContainsAnyIn(ui, search, "Housing", "Furnishing") || ContainsAny(name, "Furnishing"))
         {
             return StorageGroup.Housing;
         }

@@ -98,7 +98,7 @@ public sealed class AdvisorWindow
             : (hasConcerns ? MaidMascotExpression.Concerned : MaidMascotExpression.Thinking);
         var headline = cards.Count == 0
             ? "No pending recommendations — every compartment is accounted for!"
-            : $"The Maid's Recommendation Book ({cards.Count} entry/entries)";
+            : "The Maid's Recommendation Book";
         var sub = cards.Count == 0
             ? "All items have clear dispositions and fresh snapshots."
             : "Each card shows the item, its current location and the proposed destination. Manual actions are never auto-executed.";
@@ -136,14 +136,11 @@ public sealed class AdvisorWindow
         {
             var group = groups[gIdx];
             var groupKey = group.Key;
-            var groupCount = group.Count();
             using var groupId = ImRaii.PushId($"advgrp_{groupKey}");
 
             var collapsed = _collapsedGroups.Contains(groupKey);
             var warningCount = group.Count(e => !string.IsNullOrWhiteSpace(e.Card.Warning));
-            var summary = warningCount > 0
-                ? $"{groupCount} entries · {warningCount} warning(s)"
-                : $"{groupCount} entries";
+            var summary = warningCount > 0 ? "Review details" : "Grouped suggestions";
 
             if (MaidButton.Icon(
                     collapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronDown,

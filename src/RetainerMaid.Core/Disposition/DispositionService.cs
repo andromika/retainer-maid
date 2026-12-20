@@ -68,6 +68,8 @@ public sealed class DispositionService : IDispositionService
         {
             metadataById.TryGetValue(item.ItemId, out var meta);
             prices.TryGetValue(item.ItemId, out var priceEval);
+            if (!ItemTradeability.CanSellOnMarket(item, meta))
+                priceEval = null;
 
             var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
             OwnershipAssessment? own = null;
@@ -108,6 +110,30 @@ public sealed class DispositionService : IDispositionService
         var topConfidence = classification.Evaluations.Count > 0
             ? classification.Evaluations.Max(e => e.Confidence)
             : 0.5f;
+
+        if (!ItemTradeability.CanSellOnMarket(context.ItemStack, context.Metadata))
+        {
+            // Ignore stale market classifications and forced market dispositions for bound stacks.
+            if (context.UserOverride?.ForcedDisposition == ItemDisposition.PrepareForMarketBoard
+                || classification.HasTag(ClassificationTags.MarketableNow)
+                || classification.HasTag(ClassificationTags.TradableDuplicate))
+            {
+                classification = new ClassificationResult
+                {
+                    ItemId = classification.ItemId, IdentityKey = classification.IdentityKey,
+                    Tags = classification.Tags.Where(t => t != ClassificationTags.MarketableNow
+                        && t != ClassificationTags.TradableDuplicate).ToHashSet(StringComparer.Ordinal),
+                    Evaluations = classification.Evaluations,
+                };
+                if (context.UserOverride?.ForcedDisposition == ItemDisposition.PrepareForMarketBoard)
+                    return new DispositionDecision
+                    {
+                        ItemId = classification.ItemId, IdentityKey = classification.IdentityKey,
+                        Action = ItemDisposition.ReviewManually, Reason = "Market sale is unavailable for this stack.",
+                        Confidence = 1, SupportingRules = rules, Classification = classification,
+                    };
+            }
+        }
 
         // 1. Hard P0 Safety: Protected or Off-Limits items cannot enter automated selling or unapproved moves.
         if (classification.HasTag(ClassificationTags.OffLimits) || classification.HasTag(ClassificationTags.Protected))

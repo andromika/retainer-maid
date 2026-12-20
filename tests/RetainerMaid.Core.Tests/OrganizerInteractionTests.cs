@@ -250,9 +250,10 @@ public sealed class OrganizerInteractionTests : IDisposable
         var settings = new PlanningSettings();
 
         var service = new DesiredLayoutService(repository: _repository);
-        var initialPlan = service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        var initialPlan = service.ReSort(now.AddMilliseconds(1)).UpdatedPlan!;
 
-        // A new proposal is sorted once by category: AAA(101), MMM(102), ZZZ(100).
+        // The user explicitly sorts before making a manual move.
         var initialSlots = PlannedSlotLayout.Compute(initialPlan.Layout, state);
         Assert.Equal(0, initialSlots["retainer:1|RetainerPage1|1"]);
         Assert.Equal(1, initialSlots["retainer:1|RetainerPage1|2"]);
@@ -394,15 +395,17 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.Equal(2, sortedSlots["retainer:1|RetainerPage1|0"]);
     }
 
-    [Fact]
-    public void ReSort_SortsByUiCategoryIdThenItemId_NotByName()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Sort_SortsByGameCategoryThenSubcategoryThenItemId(bool singleContainer)
     {
         var now = DateTimeOffset.UtcNow;
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
         {
-            [200] = new() { ItemId = 200, Name = "Zeta", StackSize = 99, UiCategoryId = 50, UiCategoryName = "Same Category" },
-            [201] = new() { ItemId = 201, Name = "Alpha", StackSize = 99, UiCategoryId = 50, UiCategoryName = "Same Category" },
-            [150] = new() { ItemId = 150, Name = "Misc", StackSize = 99, UiCategoryId = 48, UiCategoryName = "Lumber" },
+            [200] = new() { ItemId = 200, Name = "Zeta", StackSize = 99, SortCategoryId = 50, SubcategorySort = 20 },
+            [201] = new() { ItemId = 201, Name = "Alpha", StackSize = 99, SortCategoryId = 50, SubcategorySort = 20 },
+            [150] = new() { ItemId = 150, Name = "Misc", StackSize = 99, SortCategoryId = 50, SubcategorySort = 10 },
         });
         var state = MakeState(now, [
             MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
@@ -426,12 +429,78 @@ public sealed class OrganizerInteractionTests : IDisposable
         var move = service.TryMoveStacks(["retainer:1|RetainerPage1|1"], "retainer:1", 2, now.AddMilliseconds(10));
         Assert.True(move.Accepted);
 
-        var resort = service.ReSort(now.AddMilliseconds(20));
+        var resort = singleContainer
+            ? service.SortContainerByGameOrder("retainer:1", now.AddMilliseconds(20))
+            : service.ReSort(now.AddMilliseconds(20));
         Assert.True(resort.Accepted);
         var slots = PlannedSlotLayout.ComputeOrganizerVisual(resort.UpdatedPlan!.Layout, state);
         Assert.Equal(0, slots["retainer:1|RetainerPage1|2"]);
         Assert.Equal(1, slots["retainer:1|RetainerPage1|0"]);
         Assert.Equal(2, slots["retainer:1|RetainerPage1|1"]);
+    }
+
+    [Fact]
+    public void NewPlanner_StartsAtCurrentInventoryUntilIntelligentOrganizationIsRequested()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var stacks = new[]
+        {
+            MakeStack("player:inventory", "Inventory1", 5, 100, 5),
+            MakeStack("player:inventory", "Inventory2", 3, 100, 5),
+        };
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, stacks.ToList()),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [], retainerId: 1),
+        ]);
+        var decisions = stacks.ToDictionary(s => $"{s.ContainerId}|{s.SubContainerKey}|{s.SlotIndex}",
+            s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.MoveToFreeRetainer));
+        var service = new DesiredLayoutService();
+        var initial = service.SynchronizeState(state, MakeMetadata(), decisions, EmptyItemOverrides(), new PlanningSettings(), now);
+        var slots = PlannedSlotLayout.Compute(initial.Layout, state);
+        Assert.Equal(5, slots["player:inventory|Inventory1|5"]);
+        Assert.Equal(38, slots["player:inventory|Inventory2|3"]);
+        Assert.Equal(0, initial.Layout.PhysicalMoveCount);
+        Assert.Equal(0, initial.Layout.ConsolidationCount);
+        Assert.Empty(initial.MoveGraph.Operations);
+
+        var organized = service.RecalculateProposal(now.AddSeconds(1));
+        Assert.True(organized.Accepted);
+        Assert.True(organized.UpdatedPlan!.Layout.PhysicalMoveCount > 0);
+        var undone = service.Undo(now.AddSeconds(2));
+        Assert.Equal(0, undone.UpdatedPlan!.Layout.PhysicalMoveCount);
+        Assert.Equal(5, PlannedSlotLayout.Compute(undone.UpdatedPlan.Layout, state)["player:inventory|Inventory1|5"]);
+        service.Redo(now.AddSeconds(3));
+        var reset = service.ResetToCurrentInventory(now.AddSeconds(4));
+        Assert.Equal(0, reset.UpdatedPlan!.Layout.PhysicalMoveCount);
+        Assert.Equal(5, PlannedSlotLayout.Compute(reset.UpdatedPlan.Layout, state)["player:inventory|Inventory1|5"]);
+    }
+
+    [Fact]
+    public void ContainerSort_GroupsAcrossAllRetainerPages()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var stacks = Enumerable.Range(0, 60)
+            .Select(i => MakeStack("retainer:1", $"RetainerPage{1 + i / 25}", i % 25, (uint)(1000 + 59 - i), 1))
+            .ToList();
+        var metadata = new FakeMetadataService(stacks.ToDictionary(s => s.ItemId, s => new ItemMetadata
+        {
+            ItemId = s.ItemId, Name = $"Item {s.ItemId}", StackSize = 1,
+            SortCategoryId = s.ItemId % 3 + 1, SubcategorySort = s.ItemId % 5,
+        }));
+        var state = MakeState(now, [MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, stacks, retainerId: 1)]);
+        var decisions = stacks.ToDictionary(
+            s => $"{s.ContainerId}|{s.SubContainerKey}|{s.SlotIndex}",
+            s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.Keep));
+        var service = new DesiredLayoutService();
+        service.SynchronizeState(state, metadata, decisions, EmptyItemOverrides(), new PlanningSettings(), now);
+
+        var sorted = service.SortContainerByGameOrder("retainer:1", now.AddSeconds(1));
+        Assert.True(sorted.Accepted);
+        var slots = PlannedSlotLayout.Compute(sorted.UpdatedPlan!.Layout, state);
+        var actual = stacks.OrderBy(s => slots[$"{s.ContainerId}|{s.SubContainerKey}|{s.SlotIndex}"]).Select(s => s.ItemId);
+        var expected = stacks.OrderBy(s => s.ItemId % 3 + 1).ThenBy(s => s.ItemId % 5).ThenBy(s => s.ItemId).Select(s => s.ItemId);
+        Assert.Equal(expected, actual);
+        Assert.Equal(Enumerable.Range(0, 60), slots.Values.Order());
     }
 
     [Fact]
@@ -520,10 +589,10 @@ public sealed class OrganizerInteractionTests : IDisposable
 
     private static IMetadataService MakeMetadata() => new FakeMetadataService(new Dictionary<uint, ItemMetadata>
     {
-        [100] = new() { ItemId = 100, Name = "Zebra Widget", StackSize = 99, UiCategoryName = "ZZZ" },
-        [101] = new() { ItemId = 101, Name = "Apple Potion", StackSize = 99, UiCategoryName = "AAA" },
-        [102] = new() { ItemId = 102, Name = "Middle Material", StackSize = 99, UiCategoryName = "MMM" },
-        [104] = new() { ItemId = 104, Name = "Protected Helm", StackSize = 1, IsEquippable = true, UiCategoryName = "ZZZ" },
+        [100] = new() { ItemId = 100, Name = "Zebra Widget", StackSize = 99, UiCategoryName = "ZZZ", SortCategoryId = 3 },
+        [101] = new() { ItemId = 101, Name = "Apple Potion", StackSize = 99, UiCategoryName = "AAA", SortCategoryId = 1 },
+        [102] = new() { ItemId = 102, Name = "Middle Material", StackSize = 99, UiCategoryName = "MMM", SortCategoryId = 2 },
+        [104] = new() { ItemId = 104, Name = "Protected Helm", StackSize = 1, IsEquippable = true, UiCategoryName = "ZZZ", SortCategoryId = 3 },
     });
 
     private static IReadOnlyDictionary<uint, UserItemOverride> EmptyItemOverrides()

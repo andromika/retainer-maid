@@ -202,6 +202,7 @@ public sealed class OrganizerState
     private PlanningSettings _planningSettings = new();
 
     private List<ContainerGridViewModel> _cachedContainers = [];
+    private List<ContainerGridViewModel>? _sourceContainers;
     private Dictionary<string, ContainerGridViewModel> _cachedById = new(StringComparer.Ordinal);
     private Dictionary<string, string> _containerDisplayNames = new(StringComparer.Ordinal);
 
@@ -394,6 +395,7 @@ public sealed class OrganizerState
     public System.Numerics.Vector2 DragCandidateStartPos { get; set; }
 
     public HashSet<string> CollapsedContainerIds { get; } = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _unavailableRetainers = new(StringComparer.Ordinal);
     public HashSet<string> PoppedOutContainerIds { get; } = new(StringComparer.Ordinal);
 
     public string? LastFeedbackMessage { get; private set; }
@@ -418,7 +420,7 @@ public sealed class OrganizerState
         LastFeedbackIsError = isError;
     }
 
-    public void MarkDirty() => _dirty = true;
+    public void MarkDirty() { _dirty = true; _sourceContainers = null; }
 
     public void UpdateData(
         CharacterInventoryState? state,
@@ -431,6 +433,9 @@ public sealed class OrganizerState
         IReadOnlyDictionary<string, StackLayoutOverride> stackOverrides,
         PlanningSettings planningSettings)
     {
+        if (_state?.CharacterContentId != state?.CharacterContentId)
+            _unavailableRetainers.Clear();
+
         _state = state;
         _plan = plan;
         _metadataService = metadataService;
@@ -441,6 +446,23 @@ public sealed class OrganizerState
         _stackOverrides = stackOverrides;
         _planningSettings = planningSettings;
         _dirty = true;
+        _sourceContainers = null;
+
+        if (state is not null)
+        {
+            // The client may not identify paid retainers explicitly. An unavailable
+            // retainer with unknown payment status is also collapsed by default.
+            var unavailable = state.Containers
+                .Select(c => c.Snapshot)
+                .Where(s => s.Type == ContainerType.Retainer && !s.IsAvailable && s.IsPaidRetainer != false)
+                .Select(s => s.ContainerId)
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var id in unavailable)
+                if (!_unavailableRetainers.Contains(id))
+                    CollapsedContainerIds.Add(id);
+            _unavailableRetainers.Clear();
+            _unavailableRetainers.UnionWith(unavailable);
+        }
 
         // Prune any selected slot keys that vanished on snapshot refresh
         if (state is not null && SelectedSlotKeys.Count > 0)
@@ -529,7 +551,7 @@ public sealed class OrganizerState
         {
             // Collect all currently selected draggable slot keys across containers
             EnsureRebuilt();
-            var draggableSelected = _cachedContainers
+            var draggableSelected = _cachedContainers.Concat(GetUnassignedContainers())
                 .SelectMany(c => c.Cells)
                 .Where(c => c.IsDraggable && !string.IsNullOrWhiteSpace(c.OriginSlotKey) && SelectedSlotKeys.Contains(c.OriginSlotKey!))
                 .Select(c => c.OriginSlotKey!)
@@ -557,7 +579,7 @@ public sealed class OrganizerState
 
         EnsureRebuilt();
         var firstKey = DraggingSlotKeys[0];
-        return _cachedContainers
+        return _cachedContainers.Concat(GetUnassignedContainers())
             .SelectMany(c => c.Cells)
             .FirstOrDefault(c => string.Equals(c.OriginSlotKey, firstKey, StringComparison.Ordinal));
     }
@@ -568,6 +590,47 @@ public sealed class OrganizerState
         return includeReadOnlyContainers
             ? _cachedContainers
             : _cachedContainers.Where(c => !c.IsReadOnlyType).ToList();
+    }
+
+    public IReadOnlyList<ContainerGridViewModel> GetUnassignedContainers()
+    {
+        if (_sourceContainers is not null) return _sourceContainers;
+        _sourceContainers = [];
+        if (_state is null || _metadataService is null) return _sourceContainers;
+        var assigned = _plan?.Layout.Placements.Select(PlannedSlotLayout.KeyOf).ToHashSet(StringComparer.Ordinal) ?? [];
+        foreach (var entry in _state.Containers.Where(c => DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings)))
+        {
+            var snap = entry.Snapshot;
+            var (blocks, capacity, perRow) = ComputeContainerGeometry(snap, _selectedArmourySubKey);
+            var cells = new InventoryCellViewModel[capacity];
+            for (var i = 0; i < capacity; i++)
+            {
+                var (sub, slot) = MapLinearToSubSlot(snap.Type, i);
+                cells[i] = new InventoryCellViewModel { LinearSlotIndex = i, SubContainerKey = sub, SubSlotIndex = slot, VisualKind = InventoryCellVisualKind.Empty };
+            }
+            var count = 0;
+            foreach (var stack in snap.Items)
+            {
+                var key = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
+                if (assigned.Contains(key)) continue;
+                var linear = MapSubSlotToLinear(snap.Type, stack.SubContainerKey, stack.SlotIndex, 0, capacity);
+                if (linear < 0 || linear >= capacity) continue;
+                cells[linear] = BuildOccupiedCell(linear, stack.SubContainerKey, stack.SlotIndex, key, stack,
+                    stack.Quantity, null, InventoryCellVisualKind.Occupied, isEditableContainer: true);
+                count++;
+            }
+            if (count == 0) continue;
+            _sourceContainers.Add(new ContainerGridViewModel
+            {
+                ContainerId = snap.ContainerId, DisplayName = snap.DisplayName, Type = snap.Type,
+                Tier = StorageTier.Excluded, Freshness = entry.Freshness, IsAvailable = true,
+                IsEditable = false, IsReadOnlyType = false, Capacity = capacity, EffectiveCapacity = capacity,
+                OriginalOccupiedSlots = snap.Items.Count, PlannedOccupiedSlots = count, DisplayedOccupiedSlots = count,
+                IncomingCount = 0, OutgoingCount = 0, MatchingItemCount = count, ProtectedItemCount = cells.Count(c => c.IsProtected),
+                PreferredBlocksPerRow = perRow, Blocks = blocks, Cells = cells,
+            });
+        }
+        return _sourceContainers;
     }
 
     public ContainerGridViewModel? GetContainer(string containerId)
@@ -903,6 +966,8 @@ public sealed class OrganizerState
         var meta = _metadataService!.GetItemMetadata(stack.ItemId);
         _dispositions.TryGetValue(originKey, out var disposition);
         _prices.TryGetValue(stack.ItemId, out var priceEval);
+        if (!ItemTradeability.CanSellOnMarket(stack, meta))
+            priceEval = null;
         OwnershipAssessment? ownership = null;
         _ownership?.AssessmentsBySlotKey.TryGetValue(originKey, out ownership);
         _stackOverrides.TryGetValue(originKey, out var stackOv);
@@ -1079,7 +1144,7 @@ public sealed class OrganizerState
         {
             case ContainerType.PlayerInventory:
             {
-                // FFXIV 4 bag pages of 35 slots (5 cols x 7 rows), arranged 2x2 like InventoryLarge
+                // FFXIV 4 bag pages of 35 slots (5 cols x 7 rows).
                 var cap = snap.Capacity > 0 ? snap.Capacity : 140;
                 var blockCount = Math.Max(1, (cap + 34) / 35);
                 var blocks = new List<ContainerSubBlockGeometry>(blockCount);
@@ -1096,7 +1161,7 @@ public sealed class OrganizerState
                         SlotCount = count,
                     });
                 }
-                return (blocks, cap, 2);
+                return (blocks, cap, 4);
             }
 
             case ContainerType.Saddlebag:
@@ -1124,7 +1189,7 @@ public sealed class OrganizerState
 
             case ContainerType.Retainer:
             {
-                // FFXIV InventoryRetainerLarge: 175 slots rendered as 5 compartments of 35 slots (5 cols x 7 rows)
+                // The game displays five 35-slot bags, even though its internal pages hold 25 slots.
                 var cap = snap.Capacity > 0 ? snap.Capacity : 175;
                 var blockCount = Math.Max(1, (cap + 34) / 35);
                 var blocks = new List<ContainerSubBlockGeometry>(blockCount);
@@ -1141,7 +1206,7 @@ public sealed class OrganizerState
                         SlotCount = count,
                     });
                 }
-                return (blocks, cap, 3);
+                return (blocks, cap, 5);
             }
 
             case ContainerType.RetainerMarket:

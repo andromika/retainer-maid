@@ -12,6 +12,7 @@ namespace RetainerMaid.Core.Heuristics;
 /// </summary>
 public sealed class InventoryHeuristicEngine
 {
+    private const string DefaultRulesResourceName = "RetainerMaid.Core.InventoryHeuristicEngine.retainer_maid_rules.default.json";
     private static readonly int[] SupportedTiers = [2, 3, 4, 8, 9, 10];
     private readonly RulesetConfig _config;
     private readonly Dictionary<string, MacroCategoryConfig> _uiCategoryToMacro;
@@ -40,6 +41,98 @@ public sealed class InventoryHeuristicEngine
         var config = JsonSerializer.Deserialize<RulesetConfig>(json, options)
             ?? throw new InvalidOperationException("Failed to deserialize RulesetConfig.");
         return new InventoryHeuristicEngine(config);
+    }
+
+    public static InventoryHeuristicEngine CreateDefault()
+    {
+        using var stream = typeof(InventoryHeuristicEngine).Assembly.GetManifestResourceStream(DefaultRulesResourceName)
+            ?? throw new InvalidOperationException($"Embedded heuristic rules '{DefaultRulesResourceName}' were not found.");
+        using var reader = new System.IO.StreamReader(stream);
+        return FromJson(reader.ReadToEnd());
+    }
+
+    public IReadOnlyList<RefinedHeuristicCategory> GetRefinedCategories() =>
+        _config.SplitRules
+            .OrderBy(rule => rule.Priority)
+            // These rules remain in evaluation so the planner can keep their items safe,
+            // but their dedicated inventories (and awkward-to-transfer maps) are not
+            // bag or retainer assignment categories.
+            .Where(rule => rule.Id is not "zero_slot_soul_crystal" and not "active_gearset_protected" and not "treasure_maps")
+            .Select(rule => new RefinedHeuristicCategory(
+                rule.Id,
+                rule.MacroCategory,
+                rule.SubCategory,
+                rule.TargetStorage,
+                rule.DefaultAction,
+                rule.HardLock))
+            .ToList();
+
+    /// <summary>Dedicated inventory categories are not valid bag/retainer assignment targets.</summary>
+    public static bool CanAssignToReceiver(string? ruleId) =>
+        !string.IsNullOrWhiteSpace(ruleId)
+        && ruleId is not "zero_slot_soul_crystal" and not "active_gearset_protected" and not "treasure_maps";
+
+    /// <summary>Evaluates the plugin's normalized Lumina metadata in the same rules pipeline.</summary>
+    public AssignmentResult Evaluate(
+        RetainerMaid.Core.Metadata.ItemMetadata metadata,
+        RetainerMaid.Core.Inventory.ItemStack stack,
+        UniversalisMetrics? market,
+        PlayerStorageProfile profile,
+        bool isInPlayerGearset = false,
+        bool isAlreadyOwned = false)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        ArgumentNullException.ThrowIfNull(stack);
+        var name = metadata.Name;
+        var category = metadata.UiCategoryName;
+        var heuristicMetadata = new ItemMetadata(
+            name,
+            category,
+            metadata.Rarity,
+            metadata.EquipLevel,
+            metadata.ItemLevel,
+            stack.IsHq,
+            !RetainerMaid.Core.Inventory.ItemTradeability.CanSellOnMarket(stack, metadata),
+            metadata.IsUnique,
+            metadata.DesynthLevel > 0,
+            metadata.EquipLevel == 1,
+            metadata.IsArmoireEligible,
+            isInPlayerGearset,
+            isAlreadyOwned,
+            metadata.IsCraftableResult,
+            metadata.IsCraftingIngredient,
+            null,
+            null,
+            null,
+            null,
+            0,
+            IsCollectionUnlock(category),
+            ContainsAny(name, "Timeworn", "Treasure Map"),
+            ContainsAny(name, "Coffer", "Lockbox"),
+            false,
+            ContainsAny(name, "Relic", "Anima", "Resistance Weapon"),
+            ContainsAny(name, "Manual", "Ticket", "Tincture", "Ethersand"),
+            string.Equals(category, "Demimateria", StringComparison.OrdinalIgnoreCase)
+                && name.Contains("Clear", StringComparison.OrdinalIgnoreCase),
+            ParseMateriaTier(name, category));
+        return Evaluate(heuristicMetadata, market, profile);
+    }
+
+    private static bool IsCollectionUnlock(string category) =>
+        category is "Minion" or "Mount" or "Orchestrion Roll" or "Hairstyle" or "Emote";
+
+    private static bool ContainsAny(string value, params string[] tokens) =>
+        tokens.Any(token => value.Contains(token, StringComparison.OrdinalIgnoreCase));
+
+    private static int? ParseMateriaTier(string name, string category)
+    {
+        if (!string.Equals(category, "Materia", StringComparison.OrdinalIgnoreCase)) return null;
+        string[] roman = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+        for (var i = roman.Length - 1; i >= 0; i--)
+        {
+            if (name.Contains($"Materia {roman[i]}", StringComparison.OrdinalIgnoreCase)) return i + 1;
+        }
+        return null;
     }
 
     /// <summary>
@@ -180,6 +273,9 @@ public sealed class InventoryHeuristicEngine
         // Untradable items cannot use Universalis pricing
         if (item.IsUntradable)
         {
+            if (defaultAction is AppraisalAction.ListMarketBoardFast or AppraisalAction.ListMarketBoardPatient)
+                return (ValueTier.V2, AppraisalAction.KeepInRetainerOrSaddlebag);
+
             if (defaultAction == AppraisalAction.GcExpertDeliveryOrDesynth)
                 return (ValueTier.V2, AppraisalAction.GcExpertDeliveryOrDesynth);
 
@@ -450,6 +546,14 @@ public sealed record AssignmentResult(
     /// <summary>Gear/glamour distinction and rolling item-level band for appraisal display.</summary>
     public string ItemClass { get; init; } = "Other";
 }
+
+public sealed record RefinedHeuristicCategory(
+    string RuleId,
+    string MacroCategory,
+    string SubCategory,
+    StorageTarget TargetStorage,
+    AppraisalAction DefaultAction,
+    bool HardLocked);
 
 #endregion
 
