@@ -12,7 +12,7 @@ namespace RetainerMaid.Core.Persistence;
 
 public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 10;
+    private const int CurrentSchemaVersion = 11;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -108,7 +108,30 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV10(conn);
             }
+
+            if (existingVersion < 11)
+            {
+                ApplyMigrationV11(conn);
+            }
         }
+    }
+
+    private static void ApplyMigrationV11(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        // Invalidate cached market prices fetched from the legacy /api/v2/{world}/{ids} endpoint
+        // (which truncated velocity to 5 history entries) so /api/v2/aggregated populates accurate data.
+        ExecuteNonQuery(conn, "DELETE FROM market_prices;", tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 11);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
     }
 
     private static void ApplyMigrationV10(SqliteConnection conn)

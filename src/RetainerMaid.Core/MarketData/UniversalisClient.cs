@@ -6,11 +6,7 @@ namespace RetainerMaid.Core.MarketData;
 
 public sealed class UniversalisClient : IUniversalisClient
 {
-    private const string BaseUrl = "https://universalis.app/api/v2";
-    private const string SingleItemFields =
-        "itemID,lastUploadTime,minPriceNQ,minPriceHQ,currentAveragePrice,regularSaleVelocity,nqSaleVelocity,hqSaleVelocity";
-    private const string MultiItemFields =
-        "items.itemID,items.lastUploadTime,items.minPriceNQ,items.minPriceHQ,items.currentAveragePrice,items.regularSaleVelocity,items.nqSaleVelocity,items.hqSaleVelocity";
+    private const string BaseUrl = "https://universalis.app/api/v2/aggregated";
 
     private readonly HttpClient _httpClient;
     private readonly MarketDataSettings _settings;
@@ -54,11 +50,9 @@ public sealed class UniversalisClient : IUniversalisClient
         foreach (var batch in distinctIds.Chunk(batchSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            // Do NOT pass entries=0: Universalis computes regularSaleVelocity / nqSaleVelocity / hqSaleVelocity
-            // from the requested history entries, so entries=0 zeroes out all sale velocities.
-            // Use `fields` instead to keep responses lightweight without stripping velocity calculation.
-            var fields = batch.Length == 1 ? SingleItemFields : MultiItemFields;
-            var url = $"{BaseUrl}/{Uri.EscapeDataString(worldOrDc)}/{string.Join(',', batch)}?listings=0&fields={fields}";
+            // Use Universalis /api/v2/aggregated (same endpoint as PriceInsight) for true uncapped
+            // dailySaleVelocity, minListing, and averageSalePrice without entries=5 truncation.
+            var url = $"{BaseUrl}/{Uri.EscapeDataString(worldOrDc)}/{string.Join(',', batch)}";
 
             using var doc = await SendWithRetryAsync(url, cancellationToken).ConfigureAwait(false);
             if (doc is null)
@@ -154,6 +148,21 @@ public sealed class UniversalisClient : IUniversalisClient
             return;
         }
 
+        if (root.TryGetProperty("results", out var resultsElement) && resultsElement.ValueKind == JsonValueKind.Array)
+        {
+            var scopeKey = scope == MarketScope.HomeWorld ? "world" : "dc";
+            foreach (var itemElem in resultsElement.EnumerateArray())
+            {
+                if (itemElem.ValueKind == JsonValueKind.Object
+                    && itemElem.TryGetProperty("itemId", out var aggIdProp)
+                    && aggIdProp.TryGetUInt32(out var aggItemId))
+                {
+                    output[aggItemId] = ParseAggregatedItemRecord(aggItemId, itemElem, scopeKey, scopeName, scope, fetchedAtUtc);
+                }
+            }
+            return;
+        }
+
         if (root.TryGetProperty("items", out var itemsElement) && itemsElement.ValueKind == JsonValueKind.Object)
         {
             foreach (var prop in itemsElement.EnumerateObject())
@@ -170,6 +179,107 @@ public sealed class UniversalisClient : IUniversalisClient
         {
             output[singleItemId] = ParseItemRecord(singleItemId, root, scopeName, scope, fetchedAtUtc);
         }
+    }
+
+    private static MarketPriceRecord ParseAggregatedItemRecord(
+        uint itemId,
+        JsonElement elem,
+        string scopeKey,
+        string scopeName,
+        MarketScope scope,
+        DateTimeOffset fetchedAtUtc)
+    {
+        var hasNq = elem.TryGetProperty("nq", out var nqElem) && nqElem.ValueKind == JsonValueKind.Object;
+        var hasHq = elem.TryGetProperty("hq", out var hqElem) && hqElem.ValueKind == JsonValueKind.Object;
+
+        // Safety invariant: 0 or missing in Universalis means no active price/listing, never 0 gil.
+        var minNq = hasNq ? ReadNestedPositiveInt(nqElem, "minListing", scopeKey, "price") : null;
+        var minHq = hasHq ? ReadNestedPositiveInt(hqElem, "minListing", scopeKey, "price") : null;
+
+        var avgNq = hasNq ? ReadNestedPositiveDouble(nqElem, "averageSalePrice", scopeKey, "price") : null;
+        var avgHq = hasHq ? ReadNestedPositiveDouble(hqElem, "averageSalePrice", scopeKey, "price") : null;
+        var avg = avgNq ?? avgHq;
+
+        var nqVel = hasNq ? ReadNestedNonNegativeDouble(nqElem, "dailySaleVelocity", scopeKey, "quantity") : null;
+        var hqVel = hasHq ? ReadNestedNonNegativeDouble(hqElem, "dailySaleVelocity", scopeKey, "quantity") : null;
+        double? regVel = (nqVel.HasValue || hqVel.HasValue)
+            ? (nqVel ?? 0.0) + (hqVel ?? 0.0)
+            : null;
+
+        DateTimeOffset? lastUpload = null;
+        if (elem.TryGetProperty("worldUploadTimes", out var uploadTimes) && uploadTimes.ValueKind == JsonValueKind.Array)
+        {
+            long maxMs = 0;
+            foreach (var entry in uploadTimes.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.Object
+                    && entry.TryGetProperty("timestamp", out var tsProp)
+                    && tsProp.TryGetInt64(out var tsMs)
+                    && tsMs > maxMs)
+                {
+                    maxMs = tsMs;
+                }
+            }
+
+            if (maxMs > 0)
+            {
+                lastUpload = DateTimeOffset.FromUnixTimeMilliseconds(maxMs);
+            }
+        }
+
+        return new MarketPriceRecord
+        {
+            ItemId = itemId,
+            Scope = scope,
+            ScopeName = scopeName,
+            MinPriceNq = minNq,
+            MinPriceHq = minHq,
+            CurrentAveragePrice = avg,
+            RegularSaleVelocity = regVel,
+            NqSaleVelocity = nqVel,
+            HqSaleVelocity = hqVel,
+            LastUploadTimeUtc = lastUpload,
+            FetchedAtUtc = fetchedAtUtc,
+        };
+    }
+
+    private static int? ReadNestedPositiveInt(JsonElement parent, string section, string scopeKey, string field)
+    {
+        if (!TryGetNestedProperty(parent, section, scopeKey, out var scopeElem))
+        {
+            return null;
+        }
+
+        return ReadPositiveInt(scopeElem, field);
+    }
+
+    private static double? ReadNestedPositiveDouble(JsonElement parent, string section, string scopeKey, string field)
+    {
+        if (!TryGetNestedProperty(parent, section, scopeKey, out var scopeElem))
+        {
+            return null;
+        }
+
+        return ReadPositiveDouble(scopeElem, field);
+    }
+
+    private static double? ReadNestedNonNegativeDouble(JsonElement parent, string section, string scopeKey, string field)
+    {
+        if (!TryGetNestedProperty(parent, section, scopeKey, out var scopeElem))
+        {
+            return null;
+        }
+
+        return ReadNonNegativeDouble(scopeElem, field);
+    }
+
+    private static bool TryGetNestedProperty(JsonElement parent, string section, string scopeKey, out JsonElement result)
+    {
+        result = default;
+        return parent.TryGetProperty(section, out var sectionElem)
+            && sectionElem.ValueKind == JsonValueKind.Object
+            && sectionElem.TryGetProperty(scopeKey, out result)
+            && result.ValueKind == JsonValueKind.Object;
     }
 
     private static MarketPriceRecord ParseItemRecord(

@@ -94,11 +94,8 @@ public sealed class UniversalisClientTests
         Assert.Equal(100, requestedPaths[0].Split(',').Length);
         Assert.Equal(100, requestedPaths[1].Split(',').Length);
         Assert.Equal(50, requestedPaths[2].Split(',').Length);
-        Assert.All(requestedQueries, q =>
-        {
-            Assert.DoesNotContain("entries=0", q, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("fields=items.", q, StringComparison.Ordinal);
-        });
+        Assert.All(requestedPaths, p => Assert.StartsWith("/api/v2/aggregated/", p, StringComparison.Ordinal));
+        Assert.All(requestedQueries, q => Assert.Equal(string.Empty, q));
     }
 
     [Fact]
@@ -136,15 +133,49 @@ public sealed class UniversalisClientTests
     }
 
     [Fact]
-    public async Task FetchPricesAsync_OmitsEntriesZeroAndUsesScopedFieldsParameter()
+    public async Task FetchPricesAsync_ParsesAggregatedEndpointForWorldAndDataCenterScopes()
     {
-        var queries = new List<string>();
+        var requestedUris = new List<Uri>();
         var handler = new StubHttpMessageHandler(req =>
         {
-            queries.Add(req.RequestUri!.Query);
-            return req.RequestUri.AbsolutePath.Contains(',', StringComparison.Ordinal)
-                ? JsonResponse("""{"items":{"10":{"itemID":10,"minPriceNQ":500,"regularSaleVelocity":0.8}}}""")
-                : JsonResponse("""{"itemID":10,"minPriceNQ":500,"regularSaleVelocity":0.8}""");
+            requestedUris.Add(req.RequestUri!);
+            return JsonResponse("""
+                {
+                  "results": [
+                    {
+                      "itemId": 5333,
+                      "nq": {
+                        "minListing": { "world": { "price": 10 }, "dc": { "price": 1, "worldId": 54 } },
+                        "averageSalePrice": { "world": { "price": 21.25 }, "dc": { "price": 21.95 } },
+                        "dailySaleVelocity": { "world": { "quantity": 30.4 }, "dc": { "quantity": 126.7 } }
+                      },
+                      "hq": {
+                        "minListing": { "world": { "price": 49 }, "dc": { "price": 2, "worldId": 63 } },
+                        "averageSalePrice": { "world": { "price": 2.0 }, "dc": { "price": 18.5 } },
+                        "dailySaleVelocity": { "world": { "quantity": 3.2 }, "dc": { "quantity": 53.3 } }
+                      },
+                      "worldUploadTimes": [
+                        { "worldId": 79, "timestamp": 1766016000000 }
+                      ]
+                    },
+                    {
+                      "itemId": 5112,
+                      "nq": {
+                        "minListing": {},
+                        "averageSalePrice": {},
+                        "dailySaleVelocity": {}
+                      },
+                      "hq": {
+                        "minListing": {},
+                        "averageSalePrice": {},
+                        "dailySaleVelocity": {}
+                      },
+                      "worldUploadTimes": []
+                    }
+                  ],
+                  "failedItems": []
+                }
+                """);
         });
 
         using var http = new HttpClient(handler);
@@ -154,20 +185,30 @@ public sealed class UniversalisClientTests
             delayAsync: (_, _) => Task.CompletedTask);
 
         var now = DateTimeOffset.UtcNow;
-        var single = await client.FetchPricesAsync("Gilgamesh", MarketScope.HomeWorld, [10], now);
-        var multi = await client.FetchPricesAsync("Gilgamesh", MarketScope.HomeWorld, [10, 20], now);
+        var world = await client.FetchPricesAsync("Cactuar", MarketScope.HomeWorld, [5333, 5112], now);
+        var dc = await client.FetchPricesAsync("Aether", MarketScope.DataCenter, [5333, 5112], now);
 
-        Assert.Equal(2, queries.Count);
-        Assert.DoesNotContain("entries=0", queries[0], StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("fields=itemID,", queries[0], StringComparison.Ordinal);
-        Assert.Contains("regularSaleVelocity", queries[0], StringComparison.Ordinal);
+        Assert.Equal(2, requestedUris.Count);
+        Assert.Equal("/api/v2/aggregated/Cactuar/5333,5112", requestedUris[0].AbsolutePath);
+        Assert.Equal("/api/v2/aggregated/Aether/5333,5112", requestedUris[1].AbsolutePath);
+        Assert.Equal(string.Empty, requestedUris[0].Query);
 
-        Assert.DoesNotContain("entries=0", queries[1], StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("fields=items.itemID,", queries[1], StringComparison.Ordinal);
-        Assert.Contains("items.regularSaleVelocity", queries[1], StringComparison.Ordinal);
+        Assert.Equal(10, world[5333].MinPriceNq);
+        Assert.Equal(49, world[5333].MinPriceHq);
+        Assert.Equal(21.25, world[5333].CurrentAveragePrice);
+        Assert.Equal(30.4, world[5333].NqSaleVelocity);
+        Assert.Equal(3.2, world[5333].HqSaleVelocity);
+        Assert.Equal(33.6, world[5333].EffectiveVelocity, precision: 5);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1766016000000), world[5333].LastUploadTimeUtc);
 
-        Assert.Equal(0.8, single[10].EffectiveVelocity);
-        Assert.Equal(0.8, multi[10].EffectiveVelocity);
+        Assert.False(world[5112].HasAnyPrice);
+        Assert.Null(world[5112].RegularSaleVelocity);
+        Assert.Equal(0.0, world[5112].EffectiveVelocity);
+
+        Assert.Equal(1, dc[5333].MinPriceNq);
+        Assert.Equal(2, dc[5333].MinPriceHq);
+        Assert.Equal(21.95, dc[5333].CurrentAveragePrice);
+        Assert.Equal(180.0, dc[5333].EffectiveVelocity, precision: 5);
     }
 
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
