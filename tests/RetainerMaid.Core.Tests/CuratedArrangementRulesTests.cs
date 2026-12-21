@@ -23,6 +23,10 @@ public sealed class CuratedArrangementRulesTests
         Assert.Equal("gc-ticket", Match(Meta("Twin Adder Aetheryte Ticket", "Miscellany")));
         Assert.Equal("gc-ticket", Match(Meta("Immortal Flames Aetheryte Ticket", "Miscellany")));
         Assert.Equal("gc-ticket", Match(Meta("Maelstrom Aetheryte Ticket", "Miscellany")));
+        Assert.Equal("gc-ticket", Match(Meta("Twin Adder Aetherite Ticket", "Other")));
+        Assert.Equal("gc-ticket", Match(Meta("Maelstrom Teleport Ticket", "Other")));
+        Assert.Equal("gc-ticket", Match(Meta("Grand Company Aetherite Ticket", "Miscellany")));
+        Assert.NotEqual("tokens", Match(Meta("Aetheryte Ticket", "Miscellany")));
         Assert.Equal("tokens", Match(Meta("Twin Adder Token", "Miscellany")));
         Assert.Equal("rare-dyes", Match(Meta("Metallic Gold Dye", "Dye", rarity: 2)));
         Assert.Equal("dyes-glam", Match(Meta("Terebinth")));

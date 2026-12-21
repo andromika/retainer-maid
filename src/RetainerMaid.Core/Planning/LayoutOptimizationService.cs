@@ -19,7 +19,8 @@ public interface ILayoutOptimizationService
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
         IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null,
-        bool sortPlacements = true);
+        bool sortPlacements = true,
+        IReadOnlySet<string>? gearsetLockedSlotKeys = null);
 }
 
 public sealed class LayoutOptimizationService : ILayoutOptimizationService
@@ -35,7 +36,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
         IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides = null,
-        bool sortPlacements = true)
+        bool sortPlacements = true,
+        IReadOnlySet<string>? gearsetLockedSlotKeys = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -85,6 +87,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         {
             warnings.Add($"Keep one {duplicateMap.Name} in your inventory. Maps stay in place because they are awkward to transfer.");
         }
+
+        var gearsetLockedKeys = gearsetLockedSlotKeys ?? new HashSet<string>(StringComparer.Ordinal);
 
         var placements = new Dictionary<string, PlannedItemPlacement>(allSlots.Count, StringComparer.Ordinal);
         var plannedSlotsUsed = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
@@ -171,11 +175,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     && !string.Equals(target.ContainerId, cInfo.ContainerId, StringComparison.Ordinal)
                     && (target.Role?.PreferredHeuristicCategories.Contains(heuristicCategoryId) == true
                         || target.Role?.SecondaryHeuristicCategories.Contains(heuristicCategoryId) == true));
-            // Only explicit user protection locks movement. System safety classifications
-            // (gearset, rarity, ownership, relic, special catalog) stay in destructive-action safety.
+            // User protection and gearset membership lock movement.
             var isProtected = stackOverride?.IsProtectedOverride == true;
+            var isGearsetLocked = gearsetLockedKeys.Contains(slot.SlotKey);
 
-            if (cInfo.Tier == StorageTier.Excluded || isProtected)
+            if (cInfo.Tier == StorageTier.Excluded || isProtected || isGearsetLocked)
             {
                 placements[slot.SlotKey] = new PlannedItemPlacement
                 {
@@ -183,10 +187,12 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     SourceContainerId = cInfo.ContainerId,
                     TargetContainerId = cInfo.ContainerId,
                     PlannedQuantity = slot.Item.Quantity,
-                    ChangeKind = isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
+                    ChangeKind = isProtected || isGearsetLocked ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
                     Disposition = dispAction,
-                    Reason = isProtected ? "User-protected item kept in its current location." : "Container is excluded/unavailable.",
-                    IsProtected = isProtected,
+                    Reason = isGearsetLocked
+                        ? "Gearset item is locked in place."
+                        : isProtected ? "User-protected item kept in its current location." : "Container is excluded/unavailable.",
+                    IsProtected = isProtected || isGearsetLocked,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
@@ -201,6 +207,25 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var hasValidPin = !string.IsNullOrWhiteSpace(requestedPinId)
                 && containerMeta.TryGetValue(requestedPinId, out var pinnedMeta)
                 && pinnedMeta.Tier != StorageTier.Excluded;
+
+            // Armoury Chest items stay where they are unless the user pins them elsewhere.
+            if (cInfo.Type == ContainerType.ArmouryChest && !hasValidPin)
+            {
+                placements[slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = slot.Item,
+                    SourceContainerId = cInfo.ContainerId,
+                    TargetContainerId = cInfo.ContainerId,
+                    PlannedQuantity = slot.Item.Quantity,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                    Disposition = dispAction,
+                    Reason = "Kept in the Armoury Chest.",
+                    IsProtected = false,
+                };
+                plannedSlotsUsed[cInfo.ContainerId]++;
+                RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
+                continue;
+            }
 
             // Treasure maps are awkward to transfer and naturally limited by map type.
             // Keep them where they are unless the user pins this exact item to a receiver.
@@ -769,6 +794,23 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
                 availableRetainerIndex++;
                 map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, tier, snap.IsAvailable, snap.Capacity, eff, prio, role);
+                continue;
+            }
+
+            if (snap.Type == ContainerType.ArmouryChest)
+            {
+                var plannable = snap.IsAvailable && snap.CapturedAtUtc.HasValue;
+                var capacity = SlotLinearMapper.ArmouryTotalSlots;
+                map[id] = new ContainerMeta(
+                    id,
+                    snap.DisplayName,
+                    snap.Type,
+                    plannable ? StorageTier.Tier0_2_ArmouryChest : StorageTier.Excluded,
+                    snap.IsAvailable,
+                    capacity,
+                    plannable ? capacity : 0,
+                    0,
+                    null);
                 continue;
             }
 

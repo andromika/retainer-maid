@@ -1,4 +1,5 @@
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 
 namespace RetainerMaid.Core.Planning;
@@ -10,16 +11,20 @@ namespace RetainerMaid.Core.Planning;
 /// </summary>
 public static class PlannedSlotLayout
 {
-    public static IReadOnlyDictionary<string, int> ComputeOrganizerVisual(ProposedLayout layout, CharacterInventoryState state)
+    public static IReadOnlyDictionary<string, int> ComputeOrganizerVisual(
+        ProposedLayout layout,
+        CharacterInventoryState state,
+        IMetadataService? metadata = null)
     {
         // The plan placement order and explicit slot pins fully determine the visual layout,
         // and remaining stacks fill free slots without gaps.
-        return Compute(layout, state);
+        return Compute(layout, state, metadata);
     }
 
     public static IReadOnlyDictionary<string, int> Compute(
         ProposedLayout layout,
-        CharacterInventoryState state)
+        CharacterInventoryState state,
+        IMetadataService? metadata = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(state);
@@ -40,13 +45,16 @@ public static class PlannedSlotLayout
             summariesById.TryGetValue(group.Key, out var summary);
 
             var type = snap?.Type ?? summary?.Type ?? ContainerType.Retainer;
-            var capacity = snap?.Capacity > 0
-                ? snap.Capacity
-                : summary?.Capacity > 0
-                    ? summary.Capacity
-                    : Math.Max(35, group.Count());
+            var isArmoury = type == ContainerType.ArmouryChest;
+            var capacity = isArmoury
+                ? SlotLinearMapper.ArmouryTotalSlots
+                : snap?.Capacity > 0
+                    ? snap.Capacity
+                    : summary?.Capacity > 0
+                        ? summary.Capacity
+                        : Math.Max(35, group.Count());
 
-            var totalSlots = Math.Max(capacity, group.Count());
+            var totalSlots = isArmoury ? capacity : Math.Max(capacity, group.Count());
             var occupied = new string?[totalSlots];
             var absorbed = new List<(string OriginKey, string AnchorKey)>();
 
@@ -65,6 +73,11 @@ public static class PlannedSlotLayout
             {
                 var originKey = KeyOf(p);
                 if (result.ContainsKey(originKey) || absorbed.Any(a => a.OriginKey == originKey))
+                {
+                    continue;
+                }
+
+                if (isArmoury && !TryArmouryRange(type, p, metadata, out _, out _))
                 {
                     continue;
                 }
@@ -94,18 +107,27 @@ public static class PlannedSlotLayout
                     continue;
                 }
 
-                if (p.PreferredTargetLinearSlot is { } preferred
-                    && preferred >= 0
-                    && preferred < totalSlots
-                    && occupied[preferred] is null)
+                if (p.PreferredTargetLinearSlot is not { } preferred
+                    || preferred < 0
+                    || preferred >= totalSlots
+                    || occupied[preferred] is not null)
                 {
-                    occupied[preferred] = originKey;
-                    result[originKey] = preferred;
+                    continue;
                 }
+
+                if (isArmoury
+                    && (!TryArmouryRange(type, p, metadata, out var start, out var range)
+                        || preferred < start
+                        || preferred >= start + range))
+                {
+                    continue;
+                }
+
+                occupied[preferred] = originKey;
+                result[originKey] = preferred;
             }
 
             // Pass 3: fill remaining slots in the current placement order without sorting.
-            var cursor = 0;
             foreach (var p in group)
             {
                 var originKey = KeyOf(p);
@@ -114,19 +136,31 @@ public static class PlannedSlotLayout
                     continue;
                 }
 
-                while (cursor < totalSlots && occupied[cursor] is not null)
+                var cursor = 0;
+                var limit = totalSlots;
+                if (isArmoury)
+                {
+                    if (!TryArmouryRange(type, p, metadata, out var start, out var range))
+                    {
+                        continue;
+                    }
+
+                    cursor = start;
+                    limit = start + range;
+                }
+
+                while (cursor < limit && occupied[cursor] is not null)
                 {
                     cursor++;
                 }
 
-                if (cursor >= totalSlots)
+                if (cursor >= limit)
                 {
-                    break;
+                    continue;
                 }
 
                 occupied[cursor] = originKey;
                 result[originKey] = cursor;
-                cursor++;
             }
 
             foreach (var (originKey, anchorKey) in absorbed)
@@ -139,6 +173,36 @@ public static class PlannedSlotLayout
         }
 
         return result;
+    }
+
+    private static bool TryArmouryRange(
+        ContainerType type,
+        PlannedItemPlacement placement,
+        IMetadataService? metadata,
+        out int start,
+        out int capacity)
+    {
+        start = 0;
+        capacity = 0;
+        if (type != ContainerType.ArmouryChest)
+        {
+            return false;
+        }
+
+        var subKey = SlotLinearMapper.ArmourySubKeyForItem(metadata?.GetItemMetadata(placement.OriginalStack.ItemId));
+        if (subKey is null && string.Equals(placement.OriginalStack.ContainerId, placement.TargetContainerId, StringComparison.Ordinal))
+        {
+            subKey = placement.OriginalStack.SubContainerKey;
+        }
+
+        if (subKey is null)
+        {
+            return false;
+        }
+
+        start = SlotLinearMapper.ArmouryOffset(subKey);
+        capacity = SlotLinearMapper.ArmouryCapacity(subKey);
+        return start >= 0 && capacity > 0;
     }
 
     public static string KeyOf(PlannedItemPlacement placement)
