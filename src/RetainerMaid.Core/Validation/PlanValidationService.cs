@@ -178,7 +178,8 @@ public sealed class PlanValidationService : IPlanValidationService
         var isMovableType = snap.Type is ContainerType.PlayerInventory
             or ContainerType.Saddlebag
             or ContainerType.PremiumSaddlebag
-            or ContainerType.Retainer;
+            or ContainerType.Retainer
+            or ContainerType.ArmouryChest;
 
         if (!isMovableType)
         {

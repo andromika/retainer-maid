@@ -33,6 +33,7 @@ public sealed class DesiredLayoutService
     private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
     private PlanningSettings _planningSettings = new();
     private IReadOnlyDictionary<uint, ItemUsageProfile>? _usageProfiles;
+    private HashSet<string> _gearsetLockedKeys = new(StringComparer.Ordinal);
     private ReorganizationPlan? _currentPlan;
 
     public DesiredLayoutService(
@@ -86,14 +87,21 @@ public sealed class DesiredLayoutService
         {
             if (!stacks.TryGetValue(key, out var stack) || !containers.TryGetValue(target, out var dest))
                 return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.DestinationUnavailable, "A source or destination is unavailable.");
-            if (IsStackProtected(key) && target != stack.ContainerId)
-                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.ProtectedItem, "Protected stacks must stay in their original inventory.");
+            if ((IsStackProtected(key) || IsGearsetLocked(key)) && target != stack.ContainerId)
+                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.ProtectedItem,
+                    IsGearsetLocked(key) ? "Gearset items are locked and must stay in their original inventory." : "Protected stacks must stay in their original inventory.");
+            if (dest.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(stack.SubContainerKey))
+                continue;
+            if (dest.Type == ContainerType.ArmouryChest && SlotLinearMapper.ArmourySubKeyForItem(_metadataService.GetItemMetadata(stack.ItemId)) is null)
+                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.DestinationReadOnly, "Only equipment can be placed in the Armoury Chest.");
             if (_metadataService.GetItemMetadata(stack.ItemId)?.IsUnique == true && !unique[target].Add(stack.ItemId))
                 return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.UniqueItemConflict, "A unique item is assigned twice to one inventory.");
         }
         if (preferredSlots is not null)
             foreach (var (key, target) in destinations)
                 if (preferredSlots.TryGetValue(key, out var slot) && slot >= 0 && slot < containers[target].Capacity
+                    && (containers[target].Type != ContainerType.ArmouryChest
+                        || IsArmourySlotForStack(containers[target], stacks[key], slot))
                     && used[target].Add(slot)) slots[key] = slot;
         // Reserve original positions first, including protected stacks.
         foreach (var (key, target) in destinations.Where(d => stacks[d.Key].ContainerId == d.Value)
@@ -102,12 +110,22 @@ public sealed class DesiredLayoutService
             if (slots.ContainsKey(key)) continue;
             var stack = stacks[key];
             var slot = SlotLinearMapper.ToLinear(containers[target].Type, stack.SubContainerKey, stack.SlotIndex, 0, containers[target].Capacity);
-            if (used[target].Add(slot)) slots[key] = slot;
+            if (slot >= 0 && slot < containers[target].Capacity && used[target].Add(slot)) slots[key] = slot;
         }
         foreach (var (key, target) in destinations)
         {
             if (slots.ContainsKey(key)) continue;
-            var slot = Enumerable.Range(0, containers[target].Capacity).FirstOrDefault(i => !used[target].Contains(i), -1);
+            var stack = stacks[key];
+            int slot;
+            if (containers[target].Type == ContainerType.ArmouryChest)
+            {
+                if (IsArmourySoulCrystalKey(stack.SubContainerKey)) continue;
+                slot = FindArmouryFreeSlot(containers[target], stack, used[target]);
+            }
+            else
+            {
+                slot = Enumerable.Range(0, containers[target].Capacity).FirstOrDefault(i => !used[target].Contains(i), -1);
+            }
             if (slot < 0)
                 return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.DestinationCapacityExceeded, $"{containers[target].DisplayName} has insufficient space.");
             used[target].Add(slot);
@@ -137,10 +155,13 @@ public sealed class DesiredLayoutService
             .Select(c => c.Snapshot.ContainerId).ToHashSet(StringComparer.Ordinal);
         var destinations = _currentPlan.Layout.Placements.Where(p => eligible.Contains(p.SourceContainerId) && eligible.Contains(p.TargetContainerId))
             .ToDictionary(PlannedSlotLayout.KeyOf, p => p.TargetContainerId, StringComparer.Ordinal);
-        var slots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
+        var slots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state, _metadataService);
         foreach (var c in _state.Containers.Where(c => IsPlannerInventory(c.Snapshot, _planningSettings)))
             foreach (var stack in c.Snapshot.Items)
+            {
+                if (c.Snapshot.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(stack.SubContainerKey)) continue;
                 destinations.TryAdd(OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex), stack.ContainerId);
+            }
         return ApplyPlannerAssignments(destinations, nowUtc, slots);
     }
 
@@ -157,7 +178,8 @@ public sealed class DesiredLayoutService
         DateTimeOffset nowUtc,
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
         IReadOnlyDictionary<string, StackLayoutOverride>? loadedOverrides = null,
-        IReadOnlyDictionary<string, List<string>>? loadedLayoutOrder = null)
+        IReadOnlyDictionary<string, List<string>>? loadedLayoutOrder = null,
+        OwnershipAnalysisResult? ownership = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -200,6 +222,7 @@ public sealed class DesiredLayoutService
         _itemOverrides = itemOverrides;
         _planningSettings = planningSettings;
         _usageProfiles = usageProfiles;
+        _gearsetLockedKeys = BuildGearsetLockedKeys(ownership);
 
         if (_activeOverrides.Count > 0)
         {
@@ -308,12 +331,50 @@ public sealed class DesiredLayoutService
                     $"Cannot move '{name}': remove its protection first.");
             }
 
+            if (IsGearsetLocked(key))
+            {
+                var name = meta?.Name ?? $"Item #{found.Stack.ItemId}";
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.ProtectedItem,
+                    $"Cannot move '{name}': it belongs to a gearset and is locked.");
+            }
+
+            if (targetSnap.Type == ContainerType.ArmouryChest && found.Container.Type == ContainerType.ArmouryChest
+                && IsArmourySoulCrystalKey(found.Stack.SubContainerKey))
+            {
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.SourceReadOnly,
+                    "Soul crystals stay in the Armoury Chest.");
+            }
+
             movingStacks.Add((key, found.Container, found.Stack, meta));
+        }
+
+        if (targetSnap.Type == ContainerType.ArmouryChest)
+        {
+            foreach (var m in movingStacks)
+            {
+                if (SlotLinearMapper.ArmourySubKeyForItem(m.Meta) is null)
+                {
+                    var name = m.Meta?.Name ?? $"Item #{m.Stack.ItemId}";
+                    return DesiredLayoutEditResult.Rejected(
+                        DesiredLayoutRejectionCode.DestinationReadOnly,
+                        $"Cannot place '{name}' in the Armoury Chest: only equipment can go there.");
+                }
+            }
+
+            if (preferredTargetLinearSlot is { } armSlot && movingStacks.Count == 1
+                && !IsArmourySlotForStack(targetSnap, movingStacks[0].Stack, armSlot))
+            {
+                return DesiredLayoutEditResult.Rejected(
+                    DesiredLayoutRejectionCode.InvalidSlotIndex,
+                    "Choose a slot in the Armoury Chest section for this item.");
+            }
         }
 
         // Resolve occupied-slot drops against the current visual layout before capacity or
         // unique-item checks. A one-stack drop is either a valid stack merge or a position swap.
-        var previousSlots = PlannedSlotLayout.ComputeOrganizerVisual(_currentPlan.Layout, _state);
+        var previousSlots = PlannedSlotLayout.ComputeOrganizerVisual(_currentPlan.Layout, _state, _metadataService);
         if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
         {
             if (!placementsByKey.ContainsKey(movingStacks[0].SlotKey)
@@ -400,6 +461,28 @@ public sealed class DesiredLayoutService
             return DesiredLayoutEditResult.Rejected(
                 DesiredLayoutRejectionCode.DestinationCapacityExceeded,
                 $"Cannot move to '{targetSnap.DisplayName}': capacity exceeded ({currentPlannedInTarget + additionalSlotsNeeded} / {targetSnap.Capacity} slots).");
+        }
+
+        if (targetSnap.Type == ContainerType.ArmouryChest)
+        {
+            foreach (var group in movingStacks.GroupBy(m => SlotLinearMapper.ArmourySubKeyForItem(m.Meta)!))
+            {
+                var section = group.Key;
+                var capacity = SlotLinearMapper.ArmouryCapacity(section);
+                var offset = SlotLinearMapper.ArmouryOffset(section);
+                var already = _currentPlan.Layout.Placements.Count(p =>
+                    string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal)
+                    && !distinctKeys.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex))
+                    && string.Equals(ArmouryCategoryOfPlacement(p, targetSnap, offset, capacity), section, StringComparison.Ordinal));
+                var incoming = group.Count(m => !(placementsByKey.TryGetValue(m.SlotKey, out var existing)
+                    && string.Equals(existing.TargetContainerId, targetContainerId, StringComparison.Ordinal)));
+                if (already + incoming > capacity)
+                {
+                    return DesiredLayoutEditResult.Rejected(
+                        DesiredLayoutRejectionCode.DestinationCapacityExceeded,
+                        $"Cannot move to '{targetSnap.DisplayName}': the {SlotLinearMapper.ArmouryDisplayName(section)} section is full ({already + incoming} / {capacity} slots).");
+                }
+            }
         }
 
         // Commit edit to desired layout with Undo recording. Preserve the current visual order
@@ -950,7 +1033,83 @@ public sealed class DesiredLayoutService
         ContainerType.PlayerInventory
         or ContainerType.Saddlebag
         or ContainerType.PremiumSaddlebag
-        or ContainerType.Retainer;
+        or ContainerType.Retainer
+        or ContainerType.ArmouryChest;
+
+    private static HashSet<string> BuildGearsetLockedKeys(OwnershipAnalysisResult? ownership)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        if (ownership is null)
+        {
+            return keys;
+        }
+
+        foreach (var (key, assessment) in ownership.AssessmentsBySlotKey)
+        {
+            if (assessment.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned))
+            {
+                keys.Add(key);
+            }
+        }
+
+        return keys;
+    }
+
+    private bool IsGearsetLocked(string slotKey) => _gearsetLockedKeys.Contains(slotKey);
+
+    private static bool IsArmourySoulCrystalKey(string? subContainerKey)
+        => string.Equals(subContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal);
+
+    private bool IsArmourySlotForStack(ContainerSnapshot target, ItemStack stack, int slot)
+    {
+        var subKey = SlotLinearMapper.ArmourySubKeyForItem(_metadataService?.GetItemMetadata(stack.ItemId));
+        if (subKey is null)
+        {
+            return false;
+        }
+
+        var offset = SlotLinearMapper.ArmouryOffset(subKey);
+        return slot >= offset && slot < offset + SlotLinearMapper.ArmouryCapacity(subKey);
+    }
+
+    private int FindArmouryFreeSlot(ContainerSnapshot target, ItemStack stack, HashSet<int> used)
+    {
+        var subKey = SlotLinearMapper.ArmourySubKeyForItem(_metadataService?.GetItemMetadata(stack.ItemId));
+        if (subKey is null)
+        {
+            return -1;
+        }
+
+        var offset = SlotLinearMapper.ArmouryOffset(subKey);
+        var capacity = SlotLinearMapper.ArmouryCapacity(subKey);
+        for (var i = offset; i < offset + capacity; i++)
+        {
+            if (!used.Contains(i))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private string? ArmouryCategoryOfPlacement(PlannedItemPlacement placement, ContainerSnapshot target, int offset, int capacity)
+    {
+        if (placement.PreferredTargetLinearSlot is { } slot && slot >= offset && slot < offset + capacity)
+        {
+            return SlotLinearMapper.TryGetArmouryCategoryAt(slot, out var category, out _)
+                ? category.SubContainerKey
+                : null;
+        }
+
+        if (string.Equals(placement.OriginalStack.ContainerId, target.ContainerId, StringComparison.Ordinal)
+            && SlotLinearMapper.ArmouryOffset(placement.OriginalStack.SubContainerKey) >= 0)
+        {
+            return placement.OriginalStack.SubContainerKey;
+        }
+
+        return SlotLinearMapper.ArmourySubKeyForItem(_metadataService?.GetItemMetadata(placement.OriginalStack.ItemId));
+    }
 
     private bool IsStackProtected(string slotKey)
         => _activeOverrides.TryGetValue(slotKey, out var stackOv)
@@ -1089,12 +1248,35 @@ public sealed class DesiredLayoutService
                 if (ov?.IsAmbiguous == true)
                     ov = null;
                 var isProtected = ov?.IsProtectedOverride == true;
+                if (IsGearsetLocked(key))
+                {
+                    var lockedSlot = SlotLinearMapper.ToLinear(container.Type, stack.SubContainerKey, stack.SlotIndex, 0, container.Capacity);
+                    placements.Add(new PlannedItemPlacement
+                    {
+                        OriginalStack = stack,
+                        SourceContainerId = container.ContainerId,
+                        TargetContainerId = container.ContainerId,
+                        PlannedQuantity = stack.Quantity,
+                        ChangeKind = PlannedChangeKind.Protected,
+                        Disposition = _dispositions.GetValueOrDefault(key)?.Action ?? Disposition.ItemDisposition.Keep,
+                        Reason = "Gearset item is locked in place.",
+                        IsProtected = true,
+                        PreferredTargetLinearSlot = lockedSlot >= 0 ? lockedSlot : null,
+                    });
+                    continue;
+                }
+
+                if (container.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(stack.SubContainerKey))
+                    continue;
+
                 var target = container.ContainerId;
                 var validAssignment = false;
                 if (!isProtected && ov?.TargetContainerId is { } requested
                     && containers.TryGetValue(requested, out var destination)
                     && destination.IsAvailable && IsWritableStorageType(destination.Type)
-                    && _planningSettings.RetainerRoles.GetValueOrDefault(requested)?.ExcludedFromPlanning != true)
+                    && _planningSettings.RetainerRoles.GetValueOrDefault(requested)?.ExcludedFromPlanning != true
+                    && (destination.Type != ContainerType.ArmouryChest
+                        || SlotLinearMapper.ArmourySubKeyForItem(_metadataService!.GetItemMetadata(stack.ItemId)) is not null))
                 {
                     target = requested;
                     validAssignment = true;
@@ -1111,7 +1293,8 @@ public sealed class DesiredLayoutService
                 // Manual ordering fills free slots in list order. Untouched inventories keep
                 // their physical slots, including gaps between stacks.
                 int? slot = isProtected ? originalSlot
-                    : ov?.PreferredTargetLinearSlot is { } preferred && !string.IsNullOrWhiteSpace(ov.TargetContainerId) ? preferred
+                    : ov?.PreferredTargetLinearSlot is { } preferred && !string.IsNullOrWhiteSpace(ov.TargetContainerId)
+                        && (containers[target].Type != ContainerType.ArmouryChest || IsArmourySlotForStack(containers[target], stack, preferred)) ? preferred
                     : null;
                 placements.Add(new PlannedItemPlacement
                 {
@@ -1162,17 +1345,19 @@ public sealed class DesiredLayoutService
             {
                 ContainerType.PlayerInventory => StorageTier.Tier0_PlayerInventory,
                 ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => StorageTier.Tier0_5_Saddlebag,
+                ContainerType.ArmouryChest => StorageTier.Tier0_2_ArmouryChest,
                 ContainerType.Retainer => _planningSettings.RetainerRoles.GetValueOrDefault(c.ContainerId)?.Tier
                     ?? (c.IsPaidRetainer == true ? StorageTier.Tier2_PaidRetainer : StorageTier.Tier1_FreeRetainer),
                 _ => StorageTier.Excluded,
             };
+            var effectiveCapacity = c.Type == ContainerType.ArmouryChest ? SlotLinearMapper.ArmouryTotalSlots : c.Capacity;
             var incoming = placements.Count(p => p.TargetContainerId == c.ContainerId && p.SourceContainerId != c.ContainerId);
             var outgoing = placements.Count(p => p.SourceContainerId == c.ContainerId && p.TargetContainerId != c.ContainerId);
             var absorbed = placements.Count(p => p.TargetContainerId == c.ContainerId && p.ConsolidateIntoSlotKey is not null);
             return new PlannedContainerSummary
             {
                 ContainerId = c.ContainerId, DisplayName = c.DisplayName, Type = c.Type, Tier = tier,
-                IsAvailable = c.IsAvailable, Capacity = c.Capacity, EffectiveCapacity = c.Capacity,
+                IsAvailable = c.IsAvailable, Capacity = c.Capacity, EffectiveCapacity = effectiveCapacity,
                 OriginalOccupiedSlots = c.Items.Count, PlannedOccupiedSlots = placements.Count(p => p.TargetContainerId == c.ContainerId) - absorbed,
                 IncomingCount = incoming, OutgoingCount = outgoing, Freshness = entry.Freshness,
             };
@@ -1205,7 +1390,8 @@ public sealed class DesiredLayoutService
             nowUtc,
             _usageProfiles,
             _activeOverrides,
-            sortPlacements) : BuildManualLayout(nowUtc);
+            sortPlacements,
+            _gearsetLockedKeys) : BuildManualLayout(nowUtc);
 
         if (!sortPlacements && _manualOrder.Count > 0)
         {
@@ -1218,7 +1404,8 @@ public sealed class DesiredLayoutService
                 && (c.Snapshot.CapturedAtUtc.HasValue || c.Snapshot.Type == ContainerType.PlayerInventory)
                 && _planningSettings.RetainerRoles.GetValueOrDefault(c.Snapshot.ContainerId)?.ExcludedFromPlanning != true)
             .SelectMany(c => c.Snapshot.Items)
-            .Count(s => !assigned.Contains(OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex)));
+            .Count(s => !(c.Snapshot.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(s.SubContainerKey))
+                && !assigned.Contains(OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex)));
         // Partial drafts cannot be validated against occupied source slots yet.
         var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout) : new MoveGraph { IsFeasible = true };
         var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions) : new PlanValidationResult();
@@ -1285,7 +1472,7 @@ public sealed class DesiredLayoutService
             return;
         }
 
-        CaptureManualOrderFromPlan(PlannedSlotLayout.Compute(_currentPlan.Layout, _state));
+        CaptureManualOrderFromPlan(PlannedSlotLayout.Compute(_currentPlan.Layout, _state, _metadataService));
     }
 
     private void CaptureManualOrderFromPlan(IReadOnlyDictionary<string, int> slots)
@@ -1379,7 +1566,7 @@ public sealed class DesiredLayoutService
         var overrides = CloneOverrides(_activeOverrides);
         if (!_intelligentOrganizationEnabled && _currentPlan is not null && _state is not null && _metadataService is not null)
         {
-            var slots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state);
+            var slots = PlannedSlotLayout.Compute(_currentPlan.Layout, _state, _metadataService);
             var writable = _state.Containers.Where(c => IsWritableStorageType(c.Snapshot.Type))
                 .Select(c => c.Snapshot.ContainerId).ToHashSet(StringComparer.Ordinal);
             foreach (var placement in _currentPlan.Layout.Placements)

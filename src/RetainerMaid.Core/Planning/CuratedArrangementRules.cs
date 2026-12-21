@@ -117,8 +117,9 @@ public sealed class CuratedArrangementRules
             || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
         var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
         var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
-        var gcTicket = Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket")
-            || (Has("Aetheryte Ticket", "Aetherite Ticket", "Teleport Ticket") && Has("Twin Adder", "Immortal Flames", "Maelstrom"));
+        var isTravelTicket = Has("Aetheryte Ticket", "Aetherite Ticket", "Teleport Ticket", "Teleportation Ticket");
+        var isGcName = Has("Grand Company", "Twin Adder", "Immortal Flames", "Maelstrom");
+        var gcTicket = isTravelTicket && isGcName;
         var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
         var oldMedicine = Has("Tincture", "Gemdraught") && m.ItemLevel > 0 && m.ItemLevel <= settings.OldContentMaxItemLevel;
         foreach (var rule in Definitions)
@@ -136,7 +137,7 @@ public sealed class CuratedArrangementRules
                 "top-food" => Category("Meal") && highestFood > 0 && m.ItemLevel == highestFood,
                 "top-medicine" => Category("Medicine") && !oldMedicine && highestMedicine > 0 && m.ItemLevel == highestMedicine,
                 "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox"),
-                "tokens" => !gcTicket && (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
+                "tokens" => !gcTicket && !isTravelTicket && (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
                 "gc-ticket" => gcTicket,
                 "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
                 "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,

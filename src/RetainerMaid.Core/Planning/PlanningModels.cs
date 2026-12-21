@@ -11,6 +11,7 @@ public enum StorageTier
     Tier0_5_Saddlebag = 2,
     Tier1_FreeRetainer = 3,
     Tier2_PaidRetainer = 4,
+    Tier0_2_ArmouryChest = 5,
 }
 
 public enum OrganizationMode

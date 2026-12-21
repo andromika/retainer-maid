@@ -273,7 +273,8 @@ public sealed class SimulatedInventoryBackend : IInventoryExecutionBackend
 
         return container.Template.Type is ContainerType.PlayerInventory
             or ContainerType.Saddlebag
-            or ContainerType.PremiumSaddlebag;
+            or ContainerType.PremiumSaddlebag
+            or ContainerType.ArmouryChest;
     }
 
     private static int FindSourceStackIndex(MutableContainer src, MoveOperation op)
