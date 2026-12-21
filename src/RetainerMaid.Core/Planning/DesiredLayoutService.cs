@@ -970,7 +970,7 @@ public sealed class DesiredLayoutService
     /// Explicit Recalculate: builds a fresh proposal from current rules and sorts it once,
     /// preserving only explicit user protection.
     /// </summary>
-    public DesiredLayoutEditResult RecalculateProposal(DateTimeOffset nowUtc)
+    public DesiredLayoutEditResult RecalculateProposal(DateTimeOffset nowUtc, Action<OrganizationPassSummary>? onPassProgress = null)
     {
         CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
@@ -978,7 +978,7 @@ public sealed class DesiredLayoutService
         PersistOverrides(nowUtc);
         PersistManualOrder(nowUtc);
         _intelligentOrganizationEnabled = true;
-        var plan = RecomputePlan(nowUtc, sortPlacements: true);
+        var plan = RecomputePlan(nowUtc, sortPlacements: true, onPassProgress: onPassProgress);
         return DesiredLayoutEditResult.Ok("Recalculated layout proposal.", plan);
     }
 
@@ -1475,7 +1475,7 @@ public sealed class DesiredLayoutService
         };
     }
 
-    private ReorganizationPlan RecomputePlan(DateTimeOffset nowUtc, bool sortPlacements)
+    private ReorganizationPlan RecomputePlan(DateTimeOffset nowUtc, bool sortPlacements, Action<OrganizationPassSummary>? onPassProgress = null)
     {
         if (_state is null || _metadataService is null)
         {
@@ -1492,7 +1492,8 @@ public sealed class DesiredLayoutService
             _usageProfiles,
             _activeOverrides,
             sortPlacements,
-            _gearsetLockedKeys) : BuildManualLayout(nowUtc);
+            _gearsetLockedKeys,
+            onPassProgress) : BuildManualLayout(nowUtc);
 
         if (!sortPlacements && _manualOrder.Count > 0)
         {

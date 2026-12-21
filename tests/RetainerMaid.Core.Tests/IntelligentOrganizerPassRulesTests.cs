@@ -1,0 +1,593 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
+using RetainerMaid.Core.Planning;
+using Xunit;
+
+namespace RetainerMaid.Core.Tests;
+
+public sealed class IntelligentOrganizerPassRulesTests
+{
+    private readonly LayoutOptimizationService _planner = new();
+
+    [Fact]
+    public void IntelligentOrganizer_EmitsAllSevenPassesInOrder_BothLiveAndInLayoutResult()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Iron Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+        });
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [MakeStack("retainer:1", 0, 1)], retainerId: 1),
+        ]);
+
+        var liveEvents = new List<OrganizationPassSummary>();
+        var layout = _planner.GenerateLayout(
+            state,
+            metadata,
+            new Dictionary<string, DispositionDecision>(),
+            new Dictionary<uint, UserItemOverride>(),
+            new PlanningSettings(),
+            now,
+            onPassProgress: liveEvents.Add);
+
+        Assert.Equal(LayoutOptimizationService.TotalOrganizationPasses, layout.Passes.Count);
+        Assert.Equal(Enumerable.Range(1, LayoutOptimizationService.TotalOrganizationPasses), layout.Passes.Select(p => p.PassNumber));
+        Assert.All(layout.Passes, p => Assert.Equal(OrganizationPassStatus.Completed, p.Status));
+
+        // Each pass emits Running then Completed in realtime
+        Assert.Equal(LayoutOptimizationService.TotalOrganizationPasses * 2, liveEvents.Count);
+        for (var i = 0; i < LayoutOptimizationService.TotalOrganizationPasses; i++)
+        {
+            Assert.Equal(i + 1, liveEvents[i * 2].PassNumber);
+            Assert.Equal(OrganizationPassStatus.Running, liveEvents[i * 2].Status);
+            Assert.Equal(i + 1, liveEvents[(i * 2) + 1].PassNumber);
+            Assert.Equal(OrganizationPassStatus.Completed, liveEvents[(i * 2) + 1].Status);
+        }
+    }
+
+    [Fact]
+    public void ExpiredCeremonyInvitations_DefaultsToLastRetainerThenPremiumSaddlebag()
+    {
+        var targets = CuratedArrangementRules.Targets("expired-invitations", new CuratedArrangementSettings());
+        Assert.Equal(CuratedTarget.LastRetainer, targets[0]);
+        Assert.Equal(CuratedTarget.PremiumSaddlebag, targets[1]);
+    }
+
+    [Fact]
+    public void MarketStagingExcludes_AuthenticMogstation_Untradable_Bound_AndMarketProhibitedItems()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Authentic Eastern Cherry Tree", UiCategoryName = "Outdoor Furnishing", StackSize = 1 },
+            [11] = new() { ItemId = 11, Name = "Untradable Trophy", UiCategoryName = "Tabletop", IsUntradable = true, StackSize = 1 },
+            [12] = new() { ItemId = 12, Name = "Market Prohibited Charm", UiCategoryName = "Miscellany", IsMarketProhibited = true, StackSize = 99 },
+            [13] = new() { ItemId = 13, Name = "Bound Glamour Coat", UiCategoryName = "Body", IsEquippable = true, StackSize = 1 },
+            [14] = new() { ItemId = 14, Name = "Tradable Market Coat", UiCategoryName = "Body", IsEquippable = true, StackSize = 1 },
+        });
+
+        var authenticStack = MakeStack("retainer:1", 0, 10);
+        var untradableStack = MakeStack("retainer:1", 1, 11);
+        var prohibitedStack = MakeStack("retainer:1", 2, 12);
+        var boundStack = MakeStack("retainer:1", 3, 13, spiritbond: 100);
+        var tradableStack = MakeStack("retainer:2", 0, 14);
+
+        Assert.False(ItemTradeability.CanSellOnMarket(authenticStack, metadata.GetItemMetadata(10)));
+        Assert.False(ItemTradeability.CanSellOnMarket(untradableStack, metadata.GetItemMetadata(11)));
+        Assert.False(ItemTradeability.CanSellOnMarket(prohibitedStack, metadata.GetItemMetadata(12)));
+        Assert.False(ItemTradeability.CanSellOnMarket(boundStack, metadata.GetItemMetadata(13)));
+        Assert.True(ItemTradeability.CanSellOnMarket(tradableStack, metadata.GetItemMetadata(14)));
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Market Retainer", ContainerType.Retainer, 20, now, [
+                authenticStack, untradableStack, prohibitedStack, boundStack,
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Storage Retainer", ContainerType.Retainer, 20, now, [
+                tradableStack,
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings();
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market Staging",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            [OwnershipAssessment.MakeSlotKey("retainer:2", "page0", 0)] = MakeDecision(14, ItemDisposition.PrepareForMarketBoard),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        // None of Authentic / Untradable / Market Prohibited / Bound may remain in Market Retainer (retainer:1).
+        foreach (var itemId in new uint[] { 10, 11, 12, 13 })
+        {
+            var placement = layout.Placements.Single(p => p.OriginalStack.ItemId == itemId);
+            Assert.Equal("retainer:2", placement.TargetContainerId);
+        }
+
+        // Tradable marketable item moves into Market Retainer (retainer:1).
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 14).TargetContainerId);
+    }
+
+    [Fact]
+    public void FurnitureClusters_SeparateFixturesFromGeneralFurniture_AndBleedGeneralFurnitureBySubCluster()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Oasis Chair", UiCategoryName = "Furnishing" },
+            [2] = new() { ItemId = 2, Name = "Garden Pond", UiCategoryName = "Outdoor Furnishing" },
+            [3] = new() { ItemId = 3, Name = "Tea Set", UiCategoryName = "Tabletop" },
+            [4] = new() { ItemId = 4, Name = "Wall Planter", UiCategoryName = "Wall-mounted" },
+            [5] = new() { ItemId = 5, Name = "Riviera Interior Wall", UiCategoryName = "Interior Wall" },
+            [6] = new() { ItemId = 6, Name = "Marble Flooring", UiCategoryName = "Flooring" },
+        });
+
+        Assert.Equal(HousingSubCluster.Indoor, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(1)));
+        Assert.Equal(HousingSubCluster.Outdoor, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(2)));
+        Assert.Equal(HousingSubCluster.Tabletop, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(3)));
+        Assert.Equal(HousingSubCluster.WallMounted, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(4)));
+        Assert.Equal(HousingSubCluster.Fixtures, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(5)));
+        Assert.Equal(HousingSubCluster.Fixtures, StorageGroupResolver.ResolveHousingSubCluster(metadata.GetItemMetadata(6)));
+
+        // Fixtures stay in retainer:2 separately from general furniture in retainer:1.
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Furniture Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 3),
+                MakeStack("retainer:1", 3, 4),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Fixtures Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 5),
+                MakeStack("retainer:2", 1, 6),
+            ], retainerId: 2),
+        ]);
+
+        var layout = _planner.GenerateLayout(
+            state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 5).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId);
+    }
+
+    [Fact]
+    public void WeaponCoffers_NormalRaidExchange_AndSavageBooks_ShareRetainerWithTotems()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [2] = new() { ItemId = 2, Name = "Dark Horse Champion's Weapon Coffer (IL 735)", UiCategoryName = "Miscellany", StackSize = 1 },
+            [3] = new() { ItemId = 3, Name = "Holoblade", UiCategoryName = "Miscellany", IsNormalRaidNonDyeableExchange = true, StackSize = 99 },
+            [4] = new() { ItemId = 4, Name = "Anabaseios Mythos IV", UiCategoryName = "Miscellany", ExchangesForDyeableGear = true, StackSize = 99 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 4),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 2),
+                MakeStack("retainer:2", 1, 3),
+            ], retainerId: 2),
+        ]);
+
+        var layout = _planner.GenerateLayout(
+            state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        var targets = layout.Placements.Select(p => p.TargetContainerId).Distinct(StringComparer.Ordinal).ToList();
+        Assert.Single(targets);
+        Assert.Equal("retainer:1", targets[0]);
+    }
+
+    [Fact]
+    public void AllaganGilPieces_AndDuckBones_HavePriorityEnteringMarketRetainers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Allagan Platinum Piece", UiCategoryName = "Miscellany", IsMarketProhibited = true, VendorSellPrice = 10000, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Duck Bones", UiCategoryName = "Miscellany", IsMarketProhibited = true, VendorSellPrice = 200, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Iron Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+        });
+
+        // Market retainer has effective capacity 2 (3 * 0.95 = 2) -> Allagan Platinum Piece and Duck Bones take priority over Iron Ore.
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Market Retainer", ContainerType.Retainer, 3, now, [], retainerId: 1),
+            MakeContainer("retainer:2", "General Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1),
+                MakeStack("retainer:2", 1, 2),
+                MakeStack("retainer:2", 2, 3),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings();
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            [OwnershipAssessment.MakeSlotKey("retainer:2", "page0", 0)] = MakeDecision(1, ItemDisposition.PrepareForNpcSale),
+            [OwnershipAssessment.MakeSlotKey("retainer:2", "page0", 1)] = MakeDecision(2, ItemDisposition.PrepareForNpcSale),
+            [OwnershipAssessment.MakeSlotKey("retainer:2", "page0", 2)] = MakeDecision(3, ItemDisposition.PrepareForMarketBoard),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+    }
+
+    [Fact]
+    public void FieldOperations_EurekaBozjaOccult_AvoidMarketRetainer_PreferFieldOpsOrCohesiveFamilyHome()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Protean Crystal", UiCategoryName = "Miscellany", StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Concealed Logogram", UiCategoryName = "Miscellany", StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Anemos Crystal", UiCategoryName = "Miscellany", StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Bozjan Cluster", UiCategoryName = "Miscellany", StackSize = 999 },
+            [5] = new() { ItemId = 5, Name = "Forgotten Fragment of Skill", UiCategoryName = "Miscellany", StackSize = 999 },
+            [6] = new() { ItemId = 6, Name = "Sanguinite", UiCategoryName = "Miscellany", StackSize = 999 },
+            [7] = new() { ItemId = 7, Name = "Soul of the Phantom Knight", UiCategoryName = "Miscellany", StackSize = 1 },
+        });
+
+        // No Field Operations retainer configured:
+        // - retainer:1 is Market Retainer (must NEVER receive Eureka/Bozja/Occult items)
+        // - retainer:2 holds 2 Eureka items -> Logogram from retainer:1 must join Eureka in retainer:2
+        // - retainer:3 holds 1 Bozja & 1 Occult item -> matching family items coalesce with them
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Market Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 2), // Concealed Logogram sitting in Market Retainer
+                MakeStack("retainer:1", 1, 5), // Bozja fragment sitting in Market Retainer
+                MakeStack("retainer:1", 2, 7), // Occult Phantom Job Soul sitting in Market Retainer
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Eureka Home", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1),
+                MakeStack("retainer:2", 1, 3),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Bozja & Occult Home", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:3", 0, 4),
+                MakeStack("retainer:3", 1, 6),
+            ], retainerId: 3),
+        ]);
+
+        var settings = new PlanningSettings();
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market Staging",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        // None in market retainer
+        Assert.DoesNotContain(layout.Placements, p => p.TargetContainerId == "retainer:1");
+        // All Eureka together in retainer:2
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        // All Bozja together in retainer:3
+        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 5).TargetContainerId);
+        // All Occult together in retainer:3
+        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId);
+        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
+
+        // Now configure retainer:3 as explicit Field Operations retainer -> ALL field ops route to retainer:3!
+        settings.Curated.RetainerTargets[CuratedTarget.FieldOperationsRetainer] = "retainer:3";
+        var withFieldOps = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+        Assert.All(withFieldOps.Placements, p => Assert.Equal("retainer:3", p.TargetContainerId));
+    }
+
+    [Fact]
+    public void CraftingMaterials_OverflowToSecondRetainer_AndFlagLowValuePruningWhenSpaceIsTight()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metaDict = new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Copper Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, IsUnrestrictedNpcVendorItem = true, VendorSellPrice = 1, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Tin Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, IsNonTimedGatherable = true, GatheringLevel = 10, VendorSellPrice = 2, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Ra'Kaznar Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Rare Alloy", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+        };
+        var metadata = new DictMetadata(metaDict);
+
+        // Two retainers with capacity 2 each (effective capacity 2 at maxUtil=1.0 -> total 4 slots, 100% full of crafting mats).
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Materials 1", ContainerType.Retainer, 2, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Materials 2", ContainerType.Retainer, 2, now, [
+                MakeStack("retainer:2", 0, 3),
+                MakeStack("retainer:2", 1, 4),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        // Overflowed cleanly across both retainers (2 + 2)
+        Assert.Equal(2, layout.Placements.Count(p => p.TargetContainerId == "retainer:1"));
+        Assert.Equal(2, layout.Placements.Count(p => p.TargetContainerId == "retainer:2"));
+
+        // Tight crafting material space flagged Copper Ore (unrestricted vendor mat) & Tin Ore (low-level gatherable) for pruning,
+        // with Copper Ore ordered first as least valuable.
+        var copperKey = OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 0);
+        var tinKey = OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 1);
+        Assert.Equal([copperKey, tinKey], layout.CraftingMaterialPruningCandidateKeys);
+        Assert.Contains(layout.Warnings, w => w.Contains("crafting materials", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void HighestItemLevelFood_BringsAllFoodsOfThatSameItemLevelIntoMainInventory()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Moqueca", UiCategoryName = "Meal", ItemLevel = 710, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Mate Cookie", UiCategoryName = "Meal", ItemLevel = 710, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Roast Chicken", UiCategoryName = "Meal", ItemLevel = 710, StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Old Raid Food", UiCategoryName = "Meal", ItemLevel = 640, StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 3),
+                MakeStack("retainer:1", 3, 4),
+            ], retainerId: 1),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            [OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 0)] = MakeDecision(1, ItemDisposition.MoveToFreeRetainer),
+            [OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 1)] = MakeDecision(2, ItemDisposition.PrepareForNpcSale),
+            [OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 2)] = MakeDecision(3, ItemDisposition.Keep),
+            [OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 3)] = MakeDecision(4, ItemDisposition.Keep),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        // All 3 foods of highest IL (710) come to Main Inventory; lower IL (640) stays in retainer.
+        Assert.Equal("player:inventory", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("player:inventory", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("player:inventory", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+    }
+
+    [Fact]
+    public void BicolorVouchers_AndTripleTriadCards_GoToMarketRetainer_OrFollowAllaganPieces()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Allagan Platinum Piece", UiCategoryName = "Miscellany", IsMarketProhibited = true, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Turali Bicolor Gemstone Voucher", UiCategoryName = "Miscellany", StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Bicolor Gemstone Voucher", UiCategoryName = "Miscellany", StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Y'shtola Card", UiCategoryName = "Triple Triad Card", IsUntradable = true, StackSize = 999 },
+        });
+
+        // Case 1: Explicit Market Retainer configured -> all go to retainer:1.
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Market Retainer", ContainerType.Retainer, 20, now, [], retainerId: 1),
+            MakeContainer("retainer:2", "Other Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1),
+                MakeStack("retainer:2", 1, 2),
+                MakeStack("retainer:2", 2, 3),
+                MakeStack("retainer:2", 3, 4),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings();
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+        Assert.All(layout.Placements, p => Assert.Equal("retainer:1", p.TargetContainerId));
+
+        // Case 2: No explicit Market Retainer -> Triple Triad Card follows Allagan Platinum Piece in retainer:2.
+        var noMarketState = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 4), // Triple Triad Card starts in retainer:1
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1), // Allagan Platinum Piece is in retainer:2
+            ], retainerId: 2),
+        ]);
+        var noMarketLayout = _planner.GenerateLayout(noMarketState, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+        Assert.Equal("retainer:2", noMarketLayout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+    }
+
+    [Fact]
+    public void SaddlebagRestrictions_HousingCraftingTotemsLeaveSaddle_WheelsAndChocoboFoodAllowed()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Oasis Chair", UiCategoryName = "Furnishing", StackSize = 1 },
+            [2] = new() { ItemId = 2, Name = "Iron Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [4] = new() { ItemId = 4, Name = "Anabaseios Mythos IV", UiCategoryName = "Miscellany", ExchangesForDyeableGear = true, StackSize = 99 },
+            [5] = new() { ItemId = 5, Name = "Grade 3 Wheel of Company Action", UiCategoryName = "Miscellany", StackSize = 1 },
+            [6] = new() { ItemId = 6, Name = "Primed Grade 3 Wheel of Industry", UiCategoryName = "Miscellany", StackSize = 1 },
+            [7] = new() { ItemId = 7, Name = "Gysahl Greens", UiCategoryName = "Miscellany", StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, now, [
+                MakeStack("player:saddlebag", 0, 1), // Housing in saddle -> must leave
+                MakeStack("player:saddlebag", 1, 2), // Ore in saddle -> must leave
+                MakeStack("player:saddlebag", 2, 3), // Totem in saddle -> must leave
+                MakeStack("player:saddlebag", 3, 4), // Raid book in saddle -> must leave
+            ]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 50, now, [
+                MakeStack("retainer:1", 0, 5), // Grade 3 wheel -> goes to main saddlebag
+                MakeStack("retainer:1", 1, 6), // Primed Grade 3 wheel -> goes to main saddlebag
+                MakeStack("retainer:1", 2, 7), // Chocobo food -> can go to saddlebag
+            ], retainerId: 1),
+        ]);
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        // Housing, Ores/Crafting, Totems, Raid Books leave saddlebag for retainer:1
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+
+        // Grade 3 wheels (including primed) and chocobo food go to main saddlebag
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 5).TargetContainerId);
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId);
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
+    }
+
+    [Fact]
+    public void GearCoffersShareWithTotems_VentureCoffersGroupWithRng_MagickedPrismsAvoidTotems_AtmasJoinEureka()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [2] = new() { ItemId = 2, Name = "Quetzalli Body Gear Coffer (IL 730)", UiCategoryName = "Miscellany", StackSize = 1 },
+            [3] = new() { ItemId = 3, Name = "Magicked Prism (Wings)", UiCategoryName = "Miscellany", StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Venture Coffer", UiCategoryName = "Miscellany", StackSize = 999 },
+            [5] = new() { ItemId = 5, Name = "Anemos Lockbox", UiCategoryName = "Miscellany", StackSize = 999 },
+            [6] = new() { ItemId = 6, Name = "Protean Crystal", UiCategoryName = "Miscellany", StackSize = 999 },
+            [7] = new() { ItemId = 7, Name = "Atma of the Lion", UiCategoryName = "Miscellany", StackSize = 99 },
+            [8] = new() { ItemId = 8, Name = "Realgar Demiatma", UiCategoryName = "Miscellany", StackSize = 99 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, now, []),
+            MakeContainer("retainer:1", "Totem Retainer", ContainerType.Retainer, 30, now, [
+                MakeStack("retainer:1", 0, 1), // Totem
+                MakeStack("retainer:1", 1, 3), // Magicked Prism (must move away from totems!)
+                MakeStack("retainer:1", 2, 7), // Atma (must join Eureka in retainer:2!)
+                MakeStack("retainer:1", 3, 8), // Demiatma (must join Eureka in retainer:2!)
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Eureka & Misc Retainer", ContainerType.Retainer, 30, now, [
+                MakeStack("retainer:2", 0, 2), // Gear Coffer (must join Totem in retainer:1!)
+                MakeStack("retainer:2", 1, 4), // Venture Coffer (must join RNG lockbox in saddlebag!)
+                MakeStack("retainer:2", 2, 5), // Anemos Lockbox (RNG)
+                MakeStack("retainer:2", 3, 6), // Protean Crystal (Eureka)
+            ], retainerId: 2),
+        ]);
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        // Gear Coffer joins Totem in retainer:1
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+
+        // Magicked Prism avoids retainer:1 (which holds totems/coffers)
+        Assert.NotEqual("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+
+        // Venture Coffer groups with RNG Lockbox in Saddlebag
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 5).TargetContainerId);
+
+        // Atmas & Demiatmas join Eureka in retainer:2
+        var eurekaTarget = layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId;
+        Assert.Equal(eurekaTarget, layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
+        Assert.Equal(eurekaTarget, layout.Placements.Single(p => p.OriginalStack.ItemId == 8).TargetContainerId);
+    }
+
+    private static DispositionDecision MakeDecision(uint itemId, ItemDisposition action) => new()
+    {
+        ItemId = itemId,
+        IdentityKey = $"stack:{itemId}:0",
+        Action = action,
+        Reason = "Test",
+        Confidence = 1.0f,
+        Classification = new ClassificationResult
+        {
+            ItemId = itemId,
+            IdentityKey = $"stack:{itemId}:0",
+            Tags = new HashSet<string>(),
+            Evaluations = [],
+        },
+    };
+
+    private static CharacterInventoryState MakeState(DateTimeOffset now, List<ContainerStateEntry> containers) => new()
+    {
+        CharacterContentId = 1,
+        CharacterName = "WoL",
+        HomeWorld = "Gilgamesh",
+        EvaluatedAtUtc = now,
+        Containers = containers,
+    };
+
+    private static ContainerStateEntry MakeContainer(
+        string id, string name, ContainerType type, int capacity, DateTimeOffset now, List<ItemStack> items, ulong? retainerId = null) => new()
+    {
+        Freshness = SnapshotFreshness.Fresh,
+        Snapshot = new ContainerSnapshot
+        {
+            ContainerId = id,
+            DisplayName = name,
+            Type = type,
+            Capacity = capacity,
+            IsAvailable = true,
+            Access = ContainerAccess.Live,
+            Capabilities = ContainerCapabilities.ReadLive,
+            RetainerId = retainerId,
+            CapturedAtUtc = now,
+            Items = items,
+        },
+    };
+
+    private static ItemStack MakeStack(string containerId, int slot, uint itemId, int qty = 1, ushort spiritbond = 0) => new()
+    {
+        ContainerId = containerId,
+        SubContainerKey = "page0",
+        SlotIndex = slot,
+        ItemId = itemId,
+        Quantity = qty,
+        SpiritbondOrCollectability = spiritbond,
+        IdentityKey = $"stack:{itemId}:{slot}",
+    };
+
+    private sealed class DictMetadata(Dictionary<uint, ItemMetadata> map) : IMetadataService
+    {
+        public ItemMetadata? GetItemMetadata(uint itemId) => map.GetValueOrDefault(itemId);
+        public IReadOnlyDictionary<uint, ItemMetadata> GetItemMetadataBatch(IEnumerable<uint> itemIds)
+            => itemIds.Distinct().Where(map.ContainsKey).ToDictionary(id => id, id => map[id]);
+    }
+}

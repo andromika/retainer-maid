@@ -122,6 +122,7 @@ public sealed class LuminaMetadataService : IMetadataService
             Rarity = row.Rarity,
             IsUnique = row.IsUnique,
             IsUntradable = row.IsUntradable,
+            IsMarketProhibited = searchCategoryId == 0,
             IsIndisposable = row.IsIndisposable,
             CanBeHq = row.CanBeHq,
             IsCollectable = row.IsCollectable || row.AlwaysCollectable,

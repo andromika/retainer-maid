@@ -217,6 +217,80 @@ public sealed class OrganizerState
     private Dictionary<string, ContainerGridViewModel> _cachedById = new(StringComparer.Ordinal);
     private Dictionary<string, string> _containerDisplayNames = new(StringComparer.Ordinal);
     private HashSet<string>? _wizardNonMainContainerIds;
+    private readonly object _passLock = new();
+    private readonly List<OrganizationPassSummary> _livePasses = [];
+    private bool _isOrganizing;
+    private bool _showOrganizationPasses;
+
+    public bool IsOrganizing
+    {
+        get { lock (_passLock) return _isOrganizing; }
+    }
+
+    public bool ShowOrganizationPasses
+    {
+        get { lock (_passLock) return _showOrganizationPasses && (_isOrganizing || _livePasses.Count > 0); }
+    }
+
+    public void BeginIntelligentOrganization()
+    {
+        lock (_passLock)
+        {
+            _isOrganizing = true;
+            _showOrganizationPasses = true;
+            _livePasses.Clear();
+        }
+    }
+
+    public void ReportOrganizationPass(OrganizationPassSummary pass)
+    {
+        lock (_passLock)
+        {
+            var idx = _livePasses.FindIndex(p => p.PassNumber == pass.PassNumber);
+            if (idx >= 0)
+            {
+                _livePasses[idx] = pass;
+            }
+            else
+            {
+                _livePasses.Add(pass);
+                _livePasses.Sort((a, b) => a.PassNumber.CompareTo(b.PassNumber));
+            }
+        }
+    }
+
+    public void CompleteIntelligentOrganization(IReadOnlyList<OrganizationPassSummary>? finalPasses = null)
+    {
+        lock (_passLock)
+        {
+            if (finalPasses is { Count: > 0 })
+            {
+                _livePasses.Clear();
+                _livePasses.AddRange(finalPasses);
+            }
+            _isOrganizing = false;
+        }
+    }
+
+    public IReadOnlyList<OrganizationPassSummary> GetOrganizationPasses()
+    {
+        lock (_passLock)
+        {
+            return _livePasses.ToList();
+        }
+    }
+
+    public void DismissOrganizationPasses()
+    {
+        lock (_passLock)
+        {
+            if (!_isOrganizing)
+            {
+                _showOrganizationPasses = false;
+                _livePasses.Clear();
+            }
+        }
+    }
 
     public void SetWizardNonMainContainers(IReadOnlyCollection<string>? containerIds)
     {

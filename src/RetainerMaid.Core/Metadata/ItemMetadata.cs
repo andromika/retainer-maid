@@ -19,6 +19,7 @@ public sealed class ItemMetadata
     public byte Rarity { get; init; }
     public bool IsUnique { get; init; }
     public bool IsUntradable { get; init; }
+    public bool IsMarketProhibited { get; init; }
     public bool IsIndisposable { get; init; }
     public bool CanBeHq { get; init; }
     public bool IsCollectable { get; init; }

@@ -1,6 +1,25 @@
+using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 
 namespace RetainerMaid.Core.Planning;
+
+public enum HousingSubCluster
+{
+    None = 0,
+    Indoor = 1,
+    Outdoor = 2,
+    Tabletop = 3,
+    WallMounted = 4,
+    Fixtures = 5,
+}
+
+public enum FieldOperationFamily
+{
+    None = 0,
+    Eureka = 1,
+    Bozja = 2,
+    OccultCrescent = 3,
+}
 
 public enum StorageGroup
 {
@@ -41,13 +60,205 @@ public sealed class StorageGroupSettings
 /// </summary>
 public static class StorageGroupResolver
 {
+    private static readonly HashSet<string> HousingFixtureCategories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Interior Wall", "Flooring", "Ceiling Light", "Exterior Wall", "Roof", "Fence",
+        "Placard", "Exterior Wall Decoration", "Window", "Roof Decoration", "Door",
+        "Construction Permit", "Mansion Permit", "House Permit", "Cottage Permit",
+    };
+
+    private static readonly HashSet<string> HousingWallMountedCategories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Wall-mounted", "Painting",
+    };
+
     private static readonly HashSet<string> HousingCategories = new(StringComparer.OrdinalIgnoreCase)
     {
         "Tabletop", "Furnishing", "Outdoor Furnishing", "Wall-mounted", "Painting", "Table",
         "Gardening", "Exterior Wall", "Interior Wall", "Flooring", "Ceiling Light", "Rug",
-        "Construction Permit", "Roof", "Fence", "Placard", "Exterior Wall Decoration",
+        "Construction Permit", "Mansion Permit", "House Permit", "Cottage Permit",
+        "Roof", "Fence", "Placard", "Exterior Wall Decoration",
         "Window", "Roof Decoration", "Door",
     };
+
+    public static HousingSubCluster ResolveHousingSubCluster(ItemMetadata? metadata)
+    {
+        if (metadata is null)
+        {
+            return HousingSubCluster.None;
+        }
+
+        var ui = metadata.UiCategoryName ?? string.Empty;
+        var search = metadata.SearchCategoryName ?? string.Empty;
+        var name = metadata.Name ?? string.Empty;
+
+        if (HousingFixtureCategories.Contains(ui) || HousingFixtureCategories.Contains(search))
+        {
+            return HousingSubCluster.Fixtures;
+        }
+
+        if (string.Equals(ui, "Outdoor Furnishing", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(search, "Outdoor Furnishing", StringComparison.OrdinalIgnoreCase))
+        {
+            return HousingSubCluster.Outdoor;
+        }
+
+        if (string.Equals(ui, "Tabletop", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(search, "Tabletop", StringComparison.OrdinalIgnoreCase))
+        {
+            return HousingSubCluster.Tabletop;
+        }
+
+        if (HousingWallMountedCategories.Contains(ui) || HousingWallMountedCategories.Contains(search))
+        {
+            return HousingSubCluster.WallMounted;
+        }
+
+        if (HousingCategories.Contains(ui)
+            || ContainsAnyIn(ui, search, "Housing", "Furnishing")
+            || ContainsAny(name, "Furnishing"))
+        {
+            return HousingSubCluster.Indoor;
+        }
+
+        return HousingSubCluster.None;
+    }
+
+    public static FieldOperationFamily ResolveFieldOperationFamily(ItemMetadata? metadata)
+        => metadata is null
+            ? FieldOperationFamily.None
+            : ResolveFieldOperationFamily(metadata.Name, metadata.UiCategoryName, metadata.SearchCategoryName);
+
+    public static FieldOperationFamily ResolveFieldOperationFamily(string? itemName, string? uiCategoryName, string? searchCategoryName)
+    {
+        var name = itemName ?? string.Empty;
+        var ui = uiCategoryName ?? string.Empty;
+        var search = searchCategoryName ?? string.Empty;
+
+        if (ContainsAny(name,
+                "Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal",
+                "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Louhi's Ice",
+                "Penthesilea's Flame", "Logogram", "Elemental ", "Eureka",
+                "Demiatma", "Atma of ")
+            || string.Equals(name, "Atma", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(" Atma", StringComparison.OrdinalIgnoreCase)
+            || ContainsAnyIn(ui, search, "Eureka"))
+        {
+            return FieldOperationFamily.Eureka;
+        }
+
+        if (ContainsAny(name,
+                "Bozjan ", "Bozja", "Law's Order", "Loathsome Memory", "Tortured Memory",
+                "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Haunting Memory",
+                "Vexatious Memory", "Timeworn Artifact", "Raw Emotion", "Forgotten Fragment")
+            || ContainsAnyIn(ui, search, "Bozja"))
+        {
+            return FieldOperationFamily.Bozja;
+        }
+
+        if (ContainsAny(name,
+                "Occult Crescent", "Occult Crystal", "Sanguinite", "Prismatic Ingot",
+                "Luminous Crystal", "Soul of the Phantom", "Phantom Job")
+            || (ContainsAny(name, "Occult", "Phantom") && ContainsAny(name, "Crystal", "Cluster", "Prism", "Seal", "Sanguinite", "Soul", "Piece"))
+            || ContainsAnyIn(ui, search, "Occult"))
+        {
+            return FieldOperationFamily.OccultCrescent;
+        }
+
+        return FieldOperationFamily.None;
+    }
+
+    public static bool IsAllaganGilPiece(ItemMetadata? metadata)
+    {
+        if (metadata is null)
+        {
+            return false;
+        }
+
+        var name = metadata.Name;
+        return name.StartsWith("Allagan ", StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith(" Piece", StringComparison.OrdinalIgnoreCase)
+            && ContainsAny(name, "Tin", "Bronze", "Silver", "Gold", "Platinum");
+    }
+
+    public static bool IsTripleTriadCard(ItemMetadata? metadata)
+        => metadata is not null
+            && (string.Equals(metadata.UiCategoryName, "Triple Triad Card", StringComparison.OrdinalIgnoreCase)
+                || ContainsAnyIn(metadata.UiCategoryName ?? string.Empty, metadata.SearchCategoryName ?? string.Empty, "Triple Triad"));
+
+    public static bool IsBicolorGemstoneVoucher(ItemMetadata? metadata)
+        => metadata is not null
+            && metadata.Name.Contains("Bicolor Gemstone Voucher", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsChocoboFood(ItemMetadata? metadata)
+        => metadata is not null
+            && ContainsAny(metadata.Name,
+                "Gysahl Greens", "Krakka Root", "Curiel Root", "Sylkis Bud",
+                "Mimett Gourd", "Tantalplant", "Pahsana Fruit", "Thavnairian Onion",
+                "Han Lemon", "Xelphatol Apple", "Doman Plum", "Mamook Pear",
+                "Valfruit", "O'Ghomoro Berries", "Cieldalaes Pineapple");
+
+    public static bool IsMagickedPrism(ItemMetadata? metadata)
+        => metadata is not null
+            && metadata.Name.Contains("Magicked Prism", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsMarketPriorityCurrencyItem(ItemMetadata? metadata)
+    {
+        if (metadata is null)
+        {
+            return false;
+        }
+
+        return IsAllaganGilPiece(metadata)
+            || metadata.Name.Contains("Duck Bones", StringComparison.OrdinalIgnoreCase)
+            || IsBicolorGemstoneVoucher(metadata)
+            || IsTripleTriadCard(metadata);
+    }
+
+    public static bool IsRaidOrTotemItem(
+        string? itemName,
+        string? uiCategoryName,
+        bool exchangesForDyeableGear = false,
+        bool isNormalRaidNonDyeableExchange = false)
+    {
+        var name = itemName ?? string.Empty;
+        var ui = uiCategoryName ?? string.Empty;
+
+        if (exchangesForDyeableGear || isNormalRaidNonDyeableExchange)
+        {
+            return true;
+        }
+
+        if (ContainsAny(name, "Totem"))
+        {
+            return true;
+        }
+
+        // Weapon and gear coffers (never Venture Coffer, which groups with RNG redeemables)
+        if (!ContainsAny(name, "Venture Coffer")
+            && (ContainsAny(name,
+                    "Weapon Coffer", "Arm Coffer", "Gear Coffer", "Armor Coffer", "Shield Coffer",
+                    "Accessory Coffer", "Earring Coffer", "Necklace Coffer", "Bracelet Coffer", "Ring Coffer")
+                || (ContainsAny(name, "Coffer") && ContainsAny(name, "(IL "))))
+        {
+            return true;
+        }
+
+        // Savage raid books & normal raid exchange tokens (fallback when Lumina shop flags are not populated)
+        if (ContainsAny(name, "Manifesto", "Datalog", "Mythos", "Book of "))
+        {
+            return true;
+        }
+
+        var isMisc = string.IsNullOrEmpty(ui) || ContainsAny(ui, "Miscellany", "Other");
+        if (isMisc && (ContainsAny(name, "Edition I", "Edition II", "Edition III", "Edition IV", "Unsung ")
+            || name.StartsWith("Holo", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     public static StorageGroup Resolve(
         uint itemId,
@@ -56,7 +267,8 @@ public static class StorageGroupResolver
         bool isEquippable,
         StorageGroupSettings? settings = null,
         string? searchCategoryName = null,
-        bool exchangesForDyeableGear = false)
+        bool exchangesForDyeableGear = false,
+        bool isNormalRaidNonDyeableExchange = false)
     {
         // 1. Explicit per-item user override.
         if (settings is not null
@@ -71,8 +283,7 @@ public static class StorageGroupResolver
 
         // 2. Built-in catalog. These rules use verified metadata/name families and take
         // precedence over generic Lumina category mappings.
-        if (isEquippable && (ContainsAny(name, "Eureka", "Elemental ", "Bozjan", "Law's Order", "Occult Crescent")
-            || ContainsAnyIn(ui, search, "Eureka", "Bozjan", "Occult")))
+        if (ResolveFieldOperationFamily(name, ui, search) != FieldOperationFamily.None)
         {
             return StorageGroup.FieldOperations;
         }
@@ -87,7 +298,7 @@ public static class StorageGroupResolver
             return StorageGroup.Housing;
         }
 
-        if (ContainsAny(name, "Totem") || exchangesForDyeableGear)
+        if (IsRaidOrTotemItem(name, ui, exchangesForDyeableGear, isNormalRaidNonDyeableExchange))
         {
             return StorageGroup.BattleTotems;
         }
@@ -159,6 +370,13 @@ public static class StorageGroupResolver
         // 4. Unknown items stay visible, but are not guessed into a semantic group.
         return StorageGroup.Miscellaneous;
     }
+
+    public static bool IsCraftingMaterialGroup(StorageGroup group)
+        => group is StorageGroup.CraftingMetals
+            or StorageGroup.Lumber
+            or StorageGroup.ClothAndLeather
+            or StorageGroup.Reagents
+            or StorageGroup.Ingredients;
 
     public static string DisplayName(StorageGroup group) => group switch
     {

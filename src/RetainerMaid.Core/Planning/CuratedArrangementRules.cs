@@ -70,7 +70,7 @@ public sealed class CuratedArrangementRules
     // Users may reorder or drop them, but cannot add targets from other rules.
     public static IReadOnlyList<CuratedRuleDefinition> Definitions { get; } =
     [
-        new("expired-invitations", "Expired Ceremony Invitations", [CuratedTarget.PremiumSaddlebag, CuratedTarget.LastPaidRetainer, CuratedTarget.DiscardReview]),
+        new("expired-invitations", "Expired Ceremony Invitations", [CuratedTarget.LastRetainer, CuratedTarget.PremiumSaddlebag, CuratedTarget.OldContentRetainer, CuratedTarget.LastPaidRetainer, CuratedTarget.DiscardReview]),
         new("invitations", "Non-expired Ceremony Invitations", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
         new("rare-dyes", "Rare dyes", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("dyes-glam", "Dyes and glamour supplies", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
@@ -80,9 +80,10 @@ public sealed class CuratedArrangementRules
         new("accessories", "Green and blue accessories", [CuratedTarget.GrandCompanyReview]),
         new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MarketReview, CuratedTarget.DesynthReview, CuratedTarget.FutureMarketRetainer, CuratedTarget.MainInventory]),
         new("staple-items", "Staple Items", [CuratedTarget.MainInventory]),
+        new("grade3-wheels", "Grade 3 Company Wheels", [CuratedTarget.Saddlebag]),
         new("deep-pots", "Deep Dungeon potions", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("old-medicine", "Old-content tinctures and gemdraughts", [CuratedTarget.NpcSaleReview, CuratedTarget.OldContentRetainer]),
-        new("field-materials", "Field Operations materials", [CuratedTarget.OldContentRetainer, CuratedTarget.FieldOperationsRetainer]),
+        new("field-materials", "Field Operations materials", [CuratedTarget.FieldOperationsRetainer, CuratedTarget.OldContentRetainer]),
         new("top-food", "Highest item-level food", [CuratedTarget.MainInventory]),
         new("top-medicine", "Highest item-level medicine", [CuratedTarget.MainInventory]),
         new("tokens", "Tokens and tickets", [CuratedTarget.PremiumSaddlebag, CuratedTarget.Saddlebag, CuratedTarget.LastRetainer]),
@@ -156,7 +157,7 @@ public sealed class CuratedArrangementRules
                 "invitations" => invitation && !expired,
                 "rare-dyes" => dye && m.Rarity > 1,
                 "dyes-glam" => Has("Terebinth", "Glamour Prism", "Glamour Dispeller", "Standard Spectrum", "Wide Spectrum"),
-                "top-food" => Category("Meal") && highestFood > 0 && m.ItemLevel == highestFood,
+                "top-food" => IsMeal(m) && highestFood > 0 && m.ItemLevel == highestFood,
                 "top-medicine" => Category("Medicine") && !oldMedicine && highestMedicine > 0 && m.ItemLevel == highestMedicine,
                 "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox"),
                 "tokens" => !gcTicket && !isTravelTicket && (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
@@ -165,10 +166,10 @@ public sealed class CuratedArrangementRules
                 "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,
                 "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
                 "staple-items" => IsName("Phoenix Down", "Grade 8 Dark Matter", "Superior Spiritbond Potion"),
+                "grade3-wheels" => Has("Grade 3 Wheel"),
                 "deep-pots" => Has("Sustaining Potion", "Empyrean Potion", "Orthos Potion", "Heaven-on-High Potion"),
                 "old-medicine" => oldMedicine,
-                "field-materials" => !m.IsEquippable && (Has("Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal", "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Bozjan Cluster", "Sanguinite", "Loathsome Memory", "Tortured Memory", "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Timeworn Artifact", "Luminous Crystal", "Occult Crystal", "Prismatic Ingot")
-                    || Has("Bozja", "Eureka", "Occult Crescent") && Has("Crystal", "Cluster", "Prism", "Seal", "Sanguinite")),
+                "field-materials" => !m.IsEquippable && StorageGroupResolver.ResolveFieldOperationFamily(m) != FieldOperationFamily.None,
                 _ => false,
             };
             if (match) return rule.Id;
@@ -185,12 +186,17 @@ public sealed class CuratedArrangementRules
         return filtered.Count == 0 ? allowed : filtered;
     }
 
+    public static bool IsMeal(ItemMetadata m)
+        => string.Equals(m.UiCategoryName, "Meal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m.SearchCategoryName, "Meals", StringComparison.OrdinalIgnoreCase);
+
     public static (uint Food, uint Medicine) HighestLevels(IEnumerable<ItemMetadata> items)
     {
         var list = items.ToList();
-        uint Highest(string category) => list.Where(m => string.Equals(m.UiCategoryName, category, StringComparison.OrdinalIgnoreCase))
+        var highestFood = list.Where(IsMeal).Select(m => m.ItemLevel).DefaultIfEmpty(0u).Max();
+        var highestMedicine = list.Where(m => string.Equals(m.UiCategoryName, "Medicine", StringComparison.OrdinalIgnoreCase))
             .Select(m => m.ItemLevel).DefaultIfEmpty(0u).Max();
-        return (Highest("Meal"), Highest("Medicine"));
+        return (highestFood, highestMedicine);
     }
 
     public static bool IsReview(CuratedTarget target) => target is CuratedTarget.GrandCompanyReview

@@ -722,6 +722,121 @@ public sealed class LayoutOptimizationServiceTests
         Assert.Equal(2, layout.Placements.Count(p => p.TargetContainerId == "retainer:2"));
     }
 
+    [Fact]
+    public void Materia_NeverSplitsAcrossInventoriesOrSaddlebag_AndPrefersMarketableOverCraftingRichRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            // Materia (including low-level Piety materia)
+            [600] = new() { ItemId = 600, Name = "Savage Aim Materia XII", UiCategoryName = "Materia", ItemLevel = 690, StackSize = 999 },
+            [601] = new() { ItemId = 601, Name = "Heavens' Eye Materia XII", UiCategoryName = "Materia", ItemLevel = 690, StackSize = 999 },
+            [602] = new() { ItemId = 602, Name = "Savage Might Materia XI", UiCategoryName = "Materia", ItemLevel = 650, StackSize = 999 },
+            [603] = new() { ItemId = 603, Name = "Piety Materia X", UiCategoryName = "Materia", ItemLevel = 560, MateriaStatName = "Piety", StackSize = 999 },
+            // Crafting materials in retainer:1
+            [700] = new() { ItemId = 700, Name = "Iron Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [701] = new() { ItemId = 701, Name = "Oak Lumber", UiCategoryName = "Lumber", IsCraftingIngredient = true, StackSize = 999 },
+            [702] = new() { ItemId = 702, Name = "Linen Cloth", UiCategoryName = "Cloth", IsCraftingIngredient = true, StackSize = 999 },
+            // Marketable items in retainer:2
+            [800] = new() { ItemId = 800, Name = "Casual Jacket", UiCategoryName = "Body", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+            [801] = new() { ItemId = 801, Name = "Stylish Boots", UiCategoryName = "Feet", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 603, 5),
+            ]),
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, true, now, [
+                MakeStack("player:saddlebag", "SaddleBag1", 0, 601, 10),
+            ]),
+            // retainer:1 is crafting-material-rich AND already holds two materia stacks
+            MakeContainer("retainer:1", "Crafting Retainer", ContainerType.Retainer, 50, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 700, 99),
+                MakeStack("retainer:1", "RetainerPage1", 1, 701, 99),
+                MakeStack("retainer:1", "RetainerPage1", 2, 702, 99),
+                MakeStack("retainer:1", "RetainerPage1", 3, 600, 12),
+                MakeStack("retainer:1", "RetainerPage1", 4, 602, 8),
+            ], retainerId: 1),
+            // retainer:2 holds marketable items (no crafting materials)
+            MakeContainer("retainer:2", "Market Retainer", ContainerType.Retainer, 50, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 800, 1),
+                MakeStack("retainer:2", "RetainerPage1", 1, 801, 1),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(603, "stack:603:0", ItemDisposition.Keep),
+            ["player:saddlebag|SaddleBag1|0"] = MakeDecision(601, "stack:601:0", ItemDisposition.MoveToSaddlebag),
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(700, "stack:700:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(701, "stack:701:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(702, "stack:702:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|3"] = MakeDecision(600, "stack:600:0", ItemDisposition.PrepareForMarketBoard),
+            ["retainer:1|RetainerPage1|4"] = MakeDecision(602, "stack:602:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|0"] = MakeDecision(800, "stack:800:0", ItemDisposition.PrepareForMarketBoard),
+            ["retainer:2|RetainerPage1|1"] = MakeDecision(801, "stack:801:0", ItemDisposition.PrepareForMarketBoard),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        var materiaItemIds = new HashSet<uint> { 600, 601, 602, 603 };
+        var materiaTargets = layout.Placements
+            .Where(p => materiaItemIds.Contains(p.OriginalStack.ItemId))
+            .Select(p => p.TargetContainerId)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        // All materia must land together in one container, never in saddlebag, and in the marketable retainer (not crafting-rich retainer:1).
+        Assert.Single(materiaTargets);
+        Assert.Equal("retainer:2", materiaTargets[0]);
+    }
+
+    [Fact]
+    public void PlannerWizard_PlacesAllMateriaTogetherInMarketableNonCraftingRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [600] = new() { ItemId = 600, Name = "Savage Aim Materia XII", UiCategoryName = "Materia", ItemLevel = 690, StackSize = 999 },
+            [601] = new() { ItemId = 601, Name = "Heavens' Eye Materia XII", UiCategoryName = "Materia", ItemLevel = 690, StackSize = 999 },
+            [700] = new() { ItemId = 700, Name = "Iron Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [701] = new() { ItemId = 701, Name = "Oak Lumber", UiCategoryName = "Lumber", IsCraftingIngredient = true, StackSize = 999 },
+            [800] = new() { ItemId = 800, Name = "Casual Jacket", UiCategoryName = "Body", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, true, now, [
+                MakeStack("player:saddlebag", "SaddleBag1", 0, 601, 10),
+            ]),
+            MakeContainer("retainer:1", "Crafting Retainer", ContainerType.Retainer, 50, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 700, 99),
+                MakeStack("retainer:1", "RetainerPage1", 1, 701, 99),
+                MakeStack("retainer:1", "RetainerPage1", 2, 600, 12),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Market Retainer", ContainerType.Retainer, 50, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 800, 1),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:2|RetainerPage1|0"] = MakeDecision(800, "stack:800:0", ItemDisposition.PrepareForMarketBoard),
+        };
+
+        var suggestion = PlannerWizard.Suggest(
+            state,
+            metadata,
+            new PlanningSettings(),
+            decisions,
+            new Dictionary<string, StackLayoutOverride>(),
+            PlannerWizardGoal.ReduceRetainers,
+            new Dictionary<string, HashSet<StorageGroup>>(),
+            reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2));
+
+        Assert.Equal("retainer:2", suggestion.Destinations["retainer:1|RetainerPage1|2"]);
+        Assert.Equal("retainer:2", suggestion.Destinations["player:saddlebag|SaddleBag1|0"]);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, string idKey, ItemDisposition action, bool isProtected = false) => new()
     {
         ItemId = itemId,

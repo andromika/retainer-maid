@@ -13,6 +13,16 @@ public static class ItemTradeability
            && (metadata.IsEquippable || metadata.EquipLevel > 0 || metadata.StackSize == 1)
            && stack.SpiritbondOrCollectability > 0;
 
+    public static bool IsMogstationAuthentic(ItemMetadata? metadata)
+        => metadata is not null
+           && metadata.Name.StartsWith("Authentic ", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsMarketProhibited(ItemMetadata? metadata)
+        => metadata is not null && (metadata.IsMarketProhibited || IsMogstationAuthentic(metadata));
+
     public static bool CanSellOnMarket(ItemStack stack, ItemMetadata? metadata)
-        => metadata is not null && !metadata.IsUntradable && !IsBound(stack, metadata);
+        => metadata is not null
+           && !metadata.IsUntradable
+           && !IsMarketProhibited(metadata)
+           && !IsBound(stack, metadata);
 }

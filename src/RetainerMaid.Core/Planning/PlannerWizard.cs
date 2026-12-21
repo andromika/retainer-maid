@@ -296,7 +296,7 @@ public static class PlannerWizard
             var decision = decisions.GetValueOrDefault(entry.Key);
             var group = StorageGroupResolver.Resolve(entry.Stack.ItemId, entry.Meta?.Name, entry.Meta?.UiCategoryName,
                 entry.Meta?.IsEquippable == true, settings.StorageGroups, entry.Meta?.SearchCategoryName,
-                entry.Meta?.ExchangesForDyeableGear == true);
+                entry.Meta?.ExchangesForDyeableGear == true, entry.Meta?.IsNormalRaidNonDyeableExchange == true);
             var inArmouryChest = containerTypes.GetValueOrDefault(entry.Stack.ContainerId) == ContainerType.ArmouryChest;
             var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true
                 || gearsetLockedKeys?.Contains(entry.Key) == true
@@ -357,10 +357,23 @@ public static class PlannerWizard
         var targetRetainers = targets.Where(c => c.Type == ContainerType.Retainer).ToList();
         if (goal != PlannerWizardGoal.ReviewTrash && targetRetainers.Count > 1)
         {
+            static bool IsCraftingItem(ItemMetadata? m, StorageGroup g)
+                => StorageGroupResolver.IsCraftingMaterialGroup(g) || m?.IsCraftingIngredient == true;
+            static bool IsMarketable(DispositionDecision? d, StorageGroup g)
+                => g == StorageGroup.MarketStaging
+                    || d?.Action == ItemDisposition.PrepareForMarketBoard
+                    || d?.Classification.HasTag(ClassificationTags.MarketableNow) == true
+                    || d?.Classification.HasTag(ClassificationTags.TradableDuplicate) == true;
+
             var reservedFree = targetRetainers.ToDictionary(c => c.ContainerId, c => c.Capacity, StringComparer.Ordinal);
+            var craftingCounts = targetRetainers.ToDictionary(c => c.ContainerId, _ => 0, StringComparer.Ordinal);
+            var marketableCounts = targetRetainers.ToDictionary(c => c.ContainerId, _ => 0, StringComparer.Ordinal);
+
             foreach (var e in activeEnriched.Where(x => x.Locked && reservedFree.ContainsKey(x.Stack.ContainerId)))
             {
                 reservedFree[e.Stack.ContainerId] = Math.Max(0, reservedFree[e.Stack.ContainerId] - 1);
+                if (IsCraftingItem(e.Meta, e.Group)) craftingCounts[e.Stack.ContainerId]++;
+                if (IsMarketable(e.Decision, e.Group)) marketableCounts[e.Stack.ContainerId]++;
             }
             foreach (var e in activeEnriched.Where(x => !x.Locked && !x.ImportanceRank.IsLowImportance && x.Curated is not null))
             {
@@ -368,6 +381,8 @@ public static class PlannerWizard
                 if (firstCurated is not null)
                 {
                     reservedFree[firstCurated]--;
+                    if (IsCraftingItem(e.Meta, e.Group)) craftingCounts[firstCurated]++;
+                    if (IsMarketable(e.Decision, e.Group)) marketableCounts[firstCurated]++;
                 }
             }
 
@@ -379,31 +394,63 @@ public static class PlannerWizard
                     Key = g.Key,
                     Items = g.ToList(),
                     Group = g.First().Group,
+                    IsMateria = g.First().Group == StorageGroup.Materia,
+                    IsCrafting = g.Any(i => IsCraftingItem(i.Meta, i.Group)),
+                    MarketableCount = g.Count(i => IsMarketable(i.Decision, i.Group)),
                     AllLowImportance = g.All(i => i.ImportanceRank.IsLowImportance),
                     HasExplicitGroup = targetRetainers.Any(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(g.First().Group) == true),
                 })
                 .OrderBy(g => g.AllLowImportance)
                 .ThenByDescending(g => g.HasExplicitGroup)
+                .ThenBy(g => g.IsMateria && !g.HasExplicitGroup)
                 .ThenByDescending(g => g.Items.Count)
                 .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
 
             foreach (var cg in categoryGroups)
             {
-                var ranked = targetRetainers
-                    .OrderByDescending(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(cg.Group) == true)
-                    .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count)
-                    .ThenByDescending(r => cg.Items.Count(i => string.Equals(i.Stack.ContainerId, r.ContainerId, StringComparison.Ordinal)))
-                    .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count ? 0 : reservedFree[r.ContainerId])
-                    .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
-                    .ToList();
+                List<ContainerSnapshot> ranked;
+                if (cg.IsMateria)
+                {
+                    bool HasCraftingGroup(string cid) => groups.GetValueOrDefault(cid)?.Any(StorageGroupResolver.IsCraftingMaterialGroup) == true;
+                    bool HasMarketGroup(string cid) => groups.GetValueOrDefault(cid)?.Contains(StorageGroup.MarketStaging) == true;
+                    ranked = targetRetainers
+                        .OrderByDescending(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(cg.Group) == true)
+                        .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count)
+                        .ThenBy(r => HasCraftingGroup(r.ContainerId) || craftingCounts[r.ContainerId] > 0)
+                        .ThenByDescending(r => HasMarketGroup(r.ContainerId))
+                        .ThenByDescending(r => marketableCounts[r.ContainerId])
+                        .ThenBy(r => craftingCounts[r.ContainerId])
+                        .ThenByDescending(r => cg.Items.Count(i => string.Equals(i.Stack.ContainerId, r.ContainerId, StringComparison.Ordinal)))
+                        .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count ? 0 : reservedFree[r.ContainerId])
+                        .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                        .ToList();
+                }
+                else
+                {
+                    ranked = targetRetainers
+                        .OrderByDescending(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(cg.Group) == true)
+                        .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count)
+                        .ThenByDescending(r => cg.Items.Count(i => string.Equals(i.Stack.ContainerId, r.ContainerId, StringComparison.Ordinal)))
+                        .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count ? 0 : reservedFree[r.ContainerId])
+                        .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                        .ToList();
+                }
                 categoryHomeRetainers[cg.Key] = ranked.Select(r => r.ContainerId).ToList();
 
                 var remaining = cg.Items.Count;
+                var remainingMarketable = cg.MarketableCount;
                 foreach (var r in ranked)
                 {
                     if (remaining <= 0) break;
                     var take = Math.Min(remaining, reservedFree[r.ContainerId]);
                     reservedFree[r.ContainerId] -= take;
+                    if (cg.IsCrafting) craftingCounts[r.ContainerId] += take;
+                    if (remainingMarketable > 0)
+                    {
+                        var takeMarket = Math.Min(take, remainingMarketable);
+                        marketableCounts[r.ContainerId] += takeMarket;
+                        remainingMarketable -= takeMarket;
+                    }
                     remaining -= take;
                 }
             }

@@ -1106,13 +1106,46 @@ public sealed class Plugin : IDalamudPlugin
 
     private void HandleOrganizerRecalculateProposal()
     {
-        var res = _desiredLayout.RecalculateProposal(DateTimeOffset.UtcNow);
-        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
-        if (res.Accepted && res.UpdatedPlan is not null)
+        if (_organizerState.IsOrganizing)
         {
-            _latestPlan = res.UpdatedPlan;
-            PublishPlanToAllViews();
+            return;
         }
+
+        _organizerState.BeginIntelligentOrganization();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var res = _desiredLayout.RecalculateProposal(DateTimeOffset.UtcNow, pass =>
+                {
+                    _organizerState.ReportOrganizationPass(pass);
+                    if (pass.Status == OrganizationPassStatus.Completed)
+                    {
+                        Thread.Sleep(75);
+                    }
+                });
+
+                await _framework.RunOnFrameworkThread(() =>
+                {
+                    _organizerState.CompleteIntelligentOrganization(res.UpdatedPlan?.Layout.Passes);
+                    _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
+                    if (res.Accepted && res.UpdatedPlan is not null)
+                    {
+                        _latestPlan = res.UpdatedPlan;
+                        PublishPlanToAllViews();
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Error(ex, "Intelligent organization pass runner failed.");
+                await _framework.RunOnFrameworkThread(() =>
+                {
+                    _organizerState.CompleteIntelligentOrganization();
+                    _organizerState.SetFeedback($"Intelligent organization failed: {ex.Message}", isError: true);
+                });
+            }
+        });
     }
 
     private void HandleOrganizerSortContainer(string containerId)

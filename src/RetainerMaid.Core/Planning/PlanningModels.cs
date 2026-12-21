@@ -133,6 +133,20 @@ public sealed class PlannedContainerSummary
     public required SnapshotFreshness Freshness { get; init; }
 }
 
+public enum OrganizationPassStatus
+{
+    Pending = 0,
+    Running = 1,
+    Completed = 2,
+}
+
+public sealed record OrganizationPassSummary(
+    int PassNumber,
+    int TotalPasses,
+    string Name,
+    OrganizationPassStatus Status,
+    string Detail);
+
 public sealed class ProposedLayout
 {
     public required ulong CharacterContentId { get; init; }
@@ -140,6 +154,8 @@ public sealed class ProposedLayout
     public IReadOnlyList<PlannedContainerSummary> Containers { get; init; } = [];
     public IReadOnlyList<PlannedItemPlacement> Placements { get; init; } = [];
     public IReadOnlyList<string> Warnings { get; init; } = [];
+    public IReadOnlyList<OrganizationPassSummary> Passes { get; init; } = [];
+    public IReadOnlyList<string> CraftingMaterialPruningCandidateKeys { get; init; } = [];
     public int PhysicalMoveCount { get; init; }
     public int ConsolidationCount { get; init; }
     public int SlotsFreedByConsolidation { get; init; }

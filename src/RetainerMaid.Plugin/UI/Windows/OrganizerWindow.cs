@@ -150,6 +150,7 @@ public sealed class OrganizerWindow
 
         // 2. Status / Rejection / Ambiguity / Validation Banners
         DrawValidationAndFeedbackBanners(plan, theme);
+        DrawIntelligentOrganizationPassesPanel(theme);
         DrawPlanningProcessSummary(plan, theme);
 
         MaidPanel.DrawLaceSeparator(theme);
@@ -705,6 +706,56 @@ public sealed class OrganizerWindow
         ImGui.Dummy(new Vector2(0, 6f * s.Scale));
     }
 
+    private void DrawIntelligentOrganizationPassesPanel(MaidTheme theme)
+    {
+        if (!_organizerState.ShowOrganizationPasses)
+        {
+            return;
+        }
+
+        var p = theme.Palette;
+        var s = theme.Style;
+        var passes = _organizerState.GetOrganizationPasses();
+        var isRunning = _organizerState.IsOrganizing;
+        var completedCount = passes.Count(x => x.Status == OrganizationPassStatus.Completed);
+        var totalPasses = passes.Count > 0 ? passes[0].TotalPasses : LayoutOptimizationService.TotalOrganizationPasses;
+
+        using var panel = MaidPanel.BeginSubtlePanel("##OrgPassesPanel", theme, Vector2.Zero, border: true);
+        MaidIcon.DrawInline(
+            isRunning ? FontAwesomeIcon.Sync : FontAwesomeIcon.CheckCircle,
+            isRunning ? p.AccentPrimary : MaidColors.StatusFresh,
+            isRunning
+                ? $"Intelligent Organization — Running Pass {Math.Min(totalPasses, completedCount + 1)}/{totalPasses}..."
+                : $"Intelligent Organization — Completed {completedCount}/{totalPasses} Passes");
+
+        if (!isRunning)
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            if (MaidButton.Small("Dismiss##dismissPasses", theme))
+            {
+                _organizerState.DismissOrganizationPasses();
+                return;
+            }
+        }
+
+        foreach (var pass in passes)
+        {
+            var icon = pass.Status switch
+            {
+                OrganizationPassStatus.Completed => FontAwesomeIcon.Check,
+                OrganizationPassStatus.Running => FontAwesomeIcon.Spinner,
+                _ => FontAwesomeIcon.Circle,
+            };
+            var col = pass.Status switch
+            {
+                OrganizationPassStatus.Completed => MaidColors.StatusFresh,
+                OrganizationPassStatus.Running => p.AccentPrimary,
+                _ => p.TextMuted,
+            };
+            MaidIcon.DrawInline(icon, col, $"Pass {pass.PassNumber}/{pass.TotalPasses} — {pass.Name}: {pass.Detail}");
+        }
+    }
+
     private static void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
     {
         var p = theme.Palette;
@@ -788,9 +839,12 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Neutral(FontAwesomeIcon.Sync, "Organize Intelligently", theme, id: "recalculatePlan"))
+        using (ImRaii.Disabled(_organizerState.IsOrganizing))
         {
-            _onRecalculatePlan();
+            if (MaidButton.Neutral(FontAwesomeIcon.Sync, _organizerState.IsOrganizing ? "Organizing..." : "Organize Intelligently", theme, id: "recalculatePlan"))
+            {
+                _onRecalculatePlan();
+            }
         }
 
         ImGui.SameLine(0, 12f * s.Scale);
