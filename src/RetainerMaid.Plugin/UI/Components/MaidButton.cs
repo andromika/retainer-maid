@@ -13,8 +13,13 @@ public static class MaidButton
 {
     public const float MinButtonHeight = 24f;
 
-    private static Vector2 WithMinHeight(MaidTheme theme, Vector2 size)
-        => new(size.X, MathF.Max(size.Y, MinButtonHeight * theme.Style.Scale));
+    private static Vector2 WithMinHeight(MaidTheme theme, string label, Vector2 size, Vector2 padding)
+    {
+        var minHeight = MinButtonHeight * theme.Style.Scale;
+        var naturalHeight = ImGui.CalcTextSize(label).Y + (padding.Y * 2f);
+        var height = size.Y > 0f ? MathF.Max(size.Y, minHeight) : MathF.Max(naturalHeight, minHeight);
+        return new Vector2(size.X, height);
+    }
 
     public static bool Primary(string label, MaidTheme theme, Vector2 size = default)
     {
@@ -28,7 +33,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, WithMinHeight(theme, size));
+        return ImGui.Button(label, WithMinHeight(theme, label, size, padding));
     }
 
     public static bool Secondary(string label, MaidTheme theme, Vector2 size = default)
@@ -43,7 +48,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, WithMinHeight(theme, size));
+        return ImGui.Button(label, WithMinHeight(theme, label, size, padding));
     }
 
     public static bool Neutral(string label, MaidTheme theme, Vector2 size = default)
@@ -52,7 +57,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, WithMinHeight(theme, size));
+        return ImGui.Button(label, WithMinHeight(theme, label, size, padding));
     }
 
     public static bool Small(string label, MaidTheme theme, bool active = false, Vector2? framePadding = null)
@@ -62,7 +67,7 @@ public static class MaidButton
         var padding = framePadding ?? new Vector2(8f * s, 4f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         
-        var buttonSize = WithMinHeight(theme, default);
+        var buttonSize = WithMinHeight(theme, label, default, padding);
         if (!active)
         {
             return ImGui.Button(label, buttonSize);
@@ -86,7 +91,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, WithMinHeight(theme, size));
+        return ImGui.Button(label, WithMinHeight(theme, label, size, padding));
     }
 
     public static bool Primary(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
