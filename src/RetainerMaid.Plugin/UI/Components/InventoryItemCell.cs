@@ -130,11 +130,13 @@ public static class InventoryItemCell
                 ? 0.42f
                 : isBeingDragged
                     ? 0.35f
-                    : !cell.MatchesActiveFilter
-                        ? 0.24f
-                        : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
-                            ? (isOutgoingGhost ? 0.18f : 0.45f)
-                            : 1.0f;
+                    : cell.IsLocked
+                        ? 0.5f
+                        : !cell.MatchesActiveFilter
+                            ? 0.24f
+                            : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
+                                ? (isOutgoingGhost ? 0.18f : 0.45f)
+                                : 1.0f;
 
             var pad = MathF.Max(2f, 2.5f * s.Scale);
             var iconMin = new Vector2(pos.X + pad, pos.Y + pad);
@@ -317,6 +319,16 @@ public static class InventoryItemCell
             return;
         }
 
+        if (cell.IsLocked)
+        {
+            var badgeMin = new Vector2(max.X - (15f * scale), pos.Y + 1f);
+            var badgeMax = new Vector2(max.X - 1f, pos.Y + (14f * scale));
+            drawList.AddRectFilled(badgeMin, badgeMax, MaidColors.ToU32(new Vector4(0.09f, 0.11f, 0.18f, 0.94f * alpha)), 2f);
+            drawList.AddRect(badgeMin, badgeMax, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusLocked, alpha)), 2f, ImDrawFlags.None, 1f);
+            MaidIcon.DrawAt(drawList, badgeMin + new Vector2(2f * scale, 1f * scale), FontAwesomeIcon.Lock, MaidColors.WithAlpha(MaidColors.StatusLocked, alpha));
+            return;
+        }
+
         if (cell.IsUserPinned)
         {
             drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.Rose, 0.95f * alpha)));
@@ -374,7 +386,7 @@ public static class InventoryItemCell
         ImGui.TextDisabled(batchLabel);
         ImGui.Separator();
 
-        if (!cell.IsProtected && !container.IsReadOnlyType && container.IsAvailable)
+        if (!cell.IsProtected && !cell.IsLocked && !container.IsReadOnlyType && container.IsAvailable)
         {
             using var moveMenu = ImRaii.Menu($"Move {batchLabel} to Compartment");
             if (moveMenu)

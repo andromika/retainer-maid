@@ -19,23 +19,6 @@ public static class InventoryGrid
         MaidAssetProvider assets, InventoryGridCallbacks callbacks)
         => DrawSubBlocks(container, state, [], theme, assets, callbacks);
 
-    private static readonly string[] ArmouryTabs =
-    [
-        "Occupied",
-        "ArmoryMainHand",
-        "ArmoryOffHand",
-        "ArmoryHead",
-        "ArmoryBody",
-        "ArmoryHands",
-        "ArmoryLegs",
-        "ArmoryFeets",
-        "ArmoryEar",
-        "ArmoryNeck",
-        "ArmoryWrist",
-        "ArmoryRings",
-        "ArmorySoulCrystal",
-    ];
-
     public static void DrawContainerCompartment(
         ContainerGridViewModel container,
         OrganizerState organizerState,
@@ -103,11 +86,6 @@ public static class InventoryGrid
             return;
         }
 
-        if (container.Type == ContainerType.ArmouryChest)
-        {
-            DrawArmouryCategoryBar(organizerState, theme);
-        }
-
         var gridMin = ImGui.GetCursorScreenPos();
         ImGui.BeginGroup();
         DrawSubBlocks(container, organizerState, editableTargets, theme, assets, callbacks);
@@ -137,21 +115,6 @@ public static class InventoryGrid
             organizerState.HoverDropContainerId = container.ContainerId;
             organizerState.HoverDropLinearSlot = null;
         }
-    }
-
-    private static void DrawArmouryCategoryBar(OrganizerState organizerState, MaidTheme theme)
-    {
-        foreach (var tab in ArmouryTabs)
-        {
-            var label = OrganizerState.FormatArmouryCategory(tab);
-            var active = string.Equals(organizerState.SelectedArmourySubKey, tab, StringComparison.Ordinal);
-            if (MaidButton.Small($"{label}##arm_{tab}", theme, active))
-            {
-                organizerState.SelectedArmourySubKey = tab;
-            }
-            ImGui.SameLine();
-        }
-        ImGui.NewLine();
     }
 
     private static void DrawSubBlocks(
@@ -192,11 +155,28 @@ public static class InventoryGrid
 
         using var zeroSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(gap, gap));
 
+        var useBlockRows = container.Type == ContainerType.ArmouryChest;
+        var lastRowIndex = -1;
+        var colInBlockRow = 0;
+
         for (var bIdx = 0; bIdx < container.Blocks.Count; bIdx++)
         {
             var block = container.Blocks[bIdx];
-            var colInRow = bIdx % blocksPerRow;
-            if (colInRow > 0)
+            if (useBlockRows)
+            {
+                if (block.RowIndex != lastRowIndex)
+                {
+                    lastRowIndex = block.RowIndex;
+                    colInBlockRow = 0;
+                }
+
+                if (colInBlockRow > 0)
+                {
+                    ImGui.SameLine(0, quadGap);
+                }
+                colInBlockRow++;
+            }
+            else if (bIdx % blocksPerRow > 0)
             {
                 ImGui.SameLine(0, quadGap);
             }

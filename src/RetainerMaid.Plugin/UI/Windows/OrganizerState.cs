@@ -137,6 +137,7 @@ public sealed class InventoryCellViewModel
     public UserItemOverride? ItemOverride { get; init; }
 
     public bool IsProtected { get; init; }
+    public bool IsLocked { get; init; }
     public bool IsSystemProtected { get; init; }
     public bool IsUserPinned { get; init; }
     public bool IsNewlyAssigned { get; init; }
@@ -157,6 +158,7 @@ public sealed class ContainerSubBlockGeometry
     public required int Rows { get; init; }
     public required int StartLinearSlot { get; init; }
     public required int SlotCount { get; init; }
+    public int RowIndex { get; init; }
 }
 
 public sealed class ContainerGridViewModel
@@ -192,7 +194,6 @@ public sealed class OrganizerState
 {
     private OrganizerViewMode _viewMode = OrganizerViewMode.Planned;
     private bool _dirty = true;
-    private string _selectedArmourySubKey = "Occupied";
 
     private CharacterInventoryState? _state;
     private ReorganizationPlan? _plan;
@@ -219,19 +220,6 @@ public sealed class OrganizerState
             if (_viewMode != value)
             {
                 _viewMode = value;
-                _dirty = true;
-            }
-        }
-    }
-
-    public string SelectedArmourySubKey
-    {
-        get => _selectedArmourySubKey;
-        set
-        {
-            if (!string.Equals(_selectedArmourySubKey, value, StringComparison.Ordinal))
-            {
-                _selectedArmourySubKey = value;
                 _dirty = true;
             }
         }
@@ -274,11 +262,6 @@ public sealed class OrganizerState
 
         CollapsedContainerIds.Remove(reference.ContainerId);
         PoppedOutContainerIds.Remove(reference.ContainerId);
-        if (!string.IsNullOrWhiteSpace(reference.SubContainerKey))
-        {
-            SelectedArmourySubKey = reference.SubContainerKey;
-        }
-
         // Clear any drag/scroll capture from the previous window so the wheel works at once.
         DraggingSlotKeys = [];
         DragCandidateSlotKey = null;
@@ -617,7 +600,7 @@ public sealed class OrganizerState
         foreach (var entry in _state.Containers.Where(c => DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings)))
         {
             var snap = entry.Snapshot;
-            var (blocks, capacity, perRow) = ComputeContainerGeometry(snap, _selectedArmourySubKey);
+            var (blocks, capacity, perRow) = ComputeContainerGeometry(snap);
             var cells = new InventoryCellViewModel[capacity];
             for (var i = 0; i < capacity; i++)
             {
@@ -722,7 +705,7 @@ public sealed class OrganizerState
                 && !isExcludedByRole
                 && hasValidSnapshot;
 
-            var (blocks, totalSlots, preferredBlocksPerRow) = ComputeContainerGeometry(snap, _selectedArmourySubKey);
+            var (blocks, totalSlots, preferredBlocksPerRow) = ComputeContainerGeometry(snap);
 
             var cells = BuildCellsForContainer(
                 snap,
@@ -770,13 +753,15 @@ public sealed class OrganizerState
                 IsAvailable = snap.IsAvailable,
                 IsEditable = isEditable,
                 IsReadOnlyType = isReadOnlyType,
-                Capacity = snap.Capacity,
-                EffectiveCapacity = summary?.EffectiveCapacity ?? snap.Capacity,
+                Capacity = snap.Type == ContainerType.ArmouryChest ? totalSlots : snap.Capacity,
+                EffectiveCapacity = snap.Type == ContainerType.ArmouryChest ? totalSlots : (summary?.EffectiveCapacity ?? snap.Capacity),
                 OriginalOccupiedSlots = summary?.OriginalOccupiedSlots ?? snap.Items.Count,
-                PlannedOccupiedSlots = summary?.PlannedOccupiedSlots ?? snap.Items.Count,
-                DisplayedOccupiedSlots = _viewMode == OrganizerViewMode.Original
-                    ? snap.Items.Count
-                    : (summary?.PlannedOccupiedSlots ?? displayedOccupied),
+                PlannedOccupiedSlots = snap.Type == ContainerType.ArmouryChest ? displayedOccupied : (summary?.PlannedOccupiedSlots ?? snap.Items.Count),
+                DisplayedOccupiedSlots = snap.Type == ContainerType.ArmouryChest
+                    ? displayedOccupied
+                    : _viewMode == OrganizerViewMode.Original
+                        ? snap.Items.Count
+                        : (summary?.PlannedOccupiedSlots ?? displayedOccupied),
                 IncomingCount = summary?.IncomingCount ?? 0,
                 OutgoingCount = summary?.OutgoingCount ?? 0,
                 MatchingItemCount = matchingCount,
@@ -802,7 +787,7 @@ public sealed class OrganizerState
         // Helper to create an empty slot cell
         InventoryCellViewModel CreateEmpty(int linear)
         {
-            var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, linear, _selectedArmourySubKey);
+            var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, linear);
             return new InventoryCellViewModel
             {
                 LinearSlotIndex = linear,
@@ -859,7 +844,7 @@ public sealed class OrganizerState
                 }
             }
 
-            var slotMap = PlannedSlotLayout.ComputeOrganizerVisual(_plan.Layout, _state!);
+            var slotMap = PlannedSlotLayout.ComputeOrganizerVisual(_plan.Layout, _state!, _metadataService);
             var overflowItems = new List<(string OriginKey, PlannedItemPlacement Placement, int DisplayQty)>();
 
             foreach (var p in targetPlacements)
@@ -882,7 +867,7 @@ public sealed class OrganizerState
                 var targetSlot = slotMap.TryGetValue(originKey, out var mapped) ? mapped : -1;
                 if (targetSlot >= 0 && targetSlot < totalSlots && cells[targetSlot] is null)
                 {
-                    var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, targetSlot, _selectedArmourySubKey);
+                    var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, targetSlot);
                     cells[targetSlot] = BuildOccupiedCell(
                         targetSlot,
                         subKey,
@@ -906,18 +891,32 @@ public sealed class OrganizerState
             // Place overflow chunks of consolidated stacks into the next free slots without sorting.
             foreach (var overflow in overflowItems)
             {
-                var freeSlot = 0;
-                while (freeSlot < totalSlots && cells[freeSlot] is not null)
+                var freeStart = 0;
+                var freeLimit = totalSlots;
+                if (snap.Type == ContainerType.ArmouryChest)
+                {
+                    var armSubKey = SlotLinearMapper.ArmourySubKeyForItem(_metadataService!.GetItemMetadata(overflow.Placement.OriginalStack.ItemId));
+                    if (armSubKey is null)
+                    {
+                        continue;
+                    }
+
+                    freeStart = SlotLinearMapper.ArmouryOffset(armSubKey);
+                    freeLimit = freeStart + SlotLinearMapper.ArmouryCapacity(armSubKey);
+                }
+
+                var freeSlot = freeStart;
+                while (freeSlot < freeLimit && cells[freeSlot] is not null)
                 {
                     freeSlot++;
                 }
 
-                if (freeSlot >= totalSlots)
+                if (freeSlot >= freeLimit)
                 {
-                    break;
+                    continue;
                 }
 
-                var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, freeSlot, _selectedArmourySubKey);
+                var (subKey, subSlot) = MapLinearToSubSlot(snap.Type, freeSlot);
                 cells[freeSlot] = BuildOccupiedCell(
                     freeSlot,
                     subKey,
@@ -998,6 +997,8 @@ public sealed class OrganizerState
             || disposition?.Action == ItemDisposition.OffLimits
             || disposition?.Classification.HasTag(ClassificationTags.Protected) == true;
 
+        var isGearsetLocked = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+
         var isUserPinned = (placement?.IsUserPinned == true)
             || (!string.IsNullOrWhiteSpace(stackOv?.TargetContainerId) && stackOv?.IsAmbiguous != true)
             || !string.IsNullOrWhiteSpace(itemOv?.PinnedContainerId);
@@ -1051,6 +1052,7 @@ public sealed class OrganizerState
             StackOverride = stackOv,
             ItemOverride = itemOv,
             IsProtected = isProtected,
+            IsLocked = isGearsetLocked,
             IsSystemProtected = isSystemProtected,
             IsUserPinned = isUserPinned,
             IsNewlyAssigned = isNewlyAssigned,
@@ -1059,7 +1061,7 @@ public sealed class OrganizerState
             IsProposedNpcSale = isNpcSale,
             IsDisposalSuggested = isDisposalSuggested,
             IsDiffMoved = isDiffMoved,
-            IsDraggable = isEditableContainer && visualKind == InventoryCellVisualKind.Occupied && !isProtected,
+            IsDraggable = isEditableContainer && visualKind == InventoryCellVisualKind.Occupied && !isProtected && !isGearsetLocked,
             MatchesActiveFilter = matchesFilter,
             IsSearchHighlight = isSearchMatch,
         };
@@ -1172,8 +1174,7 @@ public sealed class OrganizerState
     }
 
     public static (IReadOnlyList<ContainerSubBlockGeometry> Blocks, int TotalSlots, int PreferredBlocksPerRow) ComputeContainerGeometry(
-        ContainerSnapshot snap,
-        string selectedArmourySubKey = "Occupied")
+        ContainerSnapshot snap)
     {
         switch (snap.Type)
         {
@@ -1272,33 +1273,29 @@ public sealed class OrganizerState
 
             case ContainerType.ArmouryChest:
             {
-                if (!string.Equals(selectedArmourySubKey, "Occupied", StringComparison.Ordinal))
+                // Show every armoury section on its own row group, in this order:
+                // Row 0: Weapon, Secondary
+                // Row 1: Head, Body, Hands, Legs, Feet
+                // Row 2: Earrings, Necklace, Bracelets, Rings
+                // Soul crystals and the old "Occupied" view are not shown.
+                var blocks = new List<ContainerSubBlockGeometry>(SlotLinearMapper.ArmouryCategories.Count);
+                var start = 0;
+                foreach (var category in SlotLinearMapper.ArmouryCategories)
                 {
-                    var maxSlot = snap.Items
-                        .Where(i => string.Equals(i.SubContainerKey, selectedArmourySubKey, StringComparison.Ordinal))
-                        .Select(i => i.SlotIndex + 1)
-                        .DefaultIfEmpty(35)
-                        .Max();
-                    var cap = Math.Max(35, ((maxSlot + 4) / 5) * 5);
-                    return ([new ContainerSubBlockGeometry
+                    var columns = category.Capacity >= 50 ? 10 : 5;
+                    blocks.Add(new ContainerSubBlockGeometry
                     {
-                        BlockLabel = $"{FormatArmouryCategory(selectedArmourySubKey)} (Read-Only)",
-                        Columns = 5,
-                        Rows = cap / 5,
-                        StartLinearSlot = 0,
-                        SlotCount = cap,
-                    }], cap, 1);
+                        BlockLabel = category.DisplayName,
+                        Columns = columns,
+                        Rows = (category.Capacity + columns - 1) / columns,
+                        StartLinearSlot = start,
+                        SlotCount = category.Capacity,
+                        RowIndex = category.RowIndex,
+                    });
+                    start += category.Capacity;
                 }
 
-                var count = Math.Max(10, ((snap.Items.Count + 9) / 10) * 10);
-                return ([new ContainerSubBlockGeometry
-                {
-                    BlockLabel = "Occupied Armoury Slots (Read-Only)",
-                    Columns = 10,
-                    Rows = count / 10,
-                    StartLinearSlot = 0,
-                    SlotCount = count,
-                }], count, 1);
+                return (blocks, SlotLinearMapper.ArmouryTotalSlots, 1);
             }
 
             default:
@@ -1319,21 +1316,17 @@ public sealed class OrganizerState
     public static int MapSubSlotToLinear(ContainerType type, string subKey, int slotIndex, int sequentialIndex, int totalSlots)
         => SlotLinearMapper.ToLinear(type, subKey, slotIndex, sequentialIndex, totalSlots);
 
-    public static (string SubContainerKey, int SlotIndex) MapLinearToSubSlot(ContainerType type, int linearSlot, string selectedArmourySubKey = "Occupied")
-        => SlotLinearMapper.FromLinear(type, linearSlot, selectedArmourySubKey);
+    public static (string SubContainerKey, int SlotIndex) MapLinearToSubSlot(ContainerType type, int linearSlot)
+        => SlotLinearMapper.FromLinear(type, linearSlot);
 
-    public static string FormatArmouryCategory(string subKey) => subKey.StartsWith("Armory", StringComparison.Ordinal)
-        ? subKey["Armory".Length..]
-        : subKey;
-
-    private IReadOnlyList<ItemStack> FilterArmouryItems(ContainerSnapshot snap)
+    private static IReadOnlyList<ItemStack> FilterArmouryItems(ContainerSnapshot snap)
     {
-        if (snap.Type != ContainerType.ArmouryChest || string.Equals(_selectedArmourySubKey, "Occupied", StringComparison.Ordinal))
+        if (snap.Type != ContainerType.ArmouryChest)
         {
             return snap.Items;
         }
 
-        return snap.Items.Where(i => string.Equals(i.SubContainerKey, _selectedArmourySubKey, StringComparison.Ordinal)).ToList();
+        return snap.Items.Where(i => !string.Equals(i.SubContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal)).ToList();
     }
 
     private static bool IsSupportedCabinetContainer(ContainerSnapshot snap)
