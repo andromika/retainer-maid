@@ -51,7 +51,7 @@ public sealed class RetainerTemplateService
         switch (preset)
         {
             case RetainerTemplatePreset.Balanced:
-                settings.PlayerInventoryFreeSlotReserve = 35;
+                settings.PlayerInventoryFreeSlotReserve = PlayerInventoryPolicy.MinimumVacantSlots;
                 settings.DefaultMaxUtilization = 0.95;
                 settings.AllowPaidRetainerFallbackToFree = true;
                 for (var i = 0; i < retainers.Count; i++)
@@ -73,7 +73,7 @@ public sealed class RetainerTemplateService
                 break;
 
             case RetainerTemplatePreset.CrafterGatherer:
-                settings.PlayerInventoryFreeSlotReserve = 30;
+                settings.PlayerInventoryFreeSlotReserve = PlayerInventoryPolicy.MinimumVacantSlots;
                 settings.DefaultMaxUtilization = 0.95;
                 settings.AllowPaidRetainerFallbackToFree = true;
                 for (var i = 0; i < retainers.Count; i++)
@@ -112,7 +112,7 @@ public sealed class RetainerTemplateService
                 break;
 
             case RetainerTemplatePreset.RaiderCombat:
-                settings.PlayerInventoryFreeSlotReserve = 45;
+                settings.PlayerInventoryFreeSlotReserve = PlayerInventoryPolicy.MinimumVacantSlots;
                 settings.DefaultMaxUtilization = 0.90;
                 settings.AllowPaidRetainerFallbackToFree = true;
                 for (var i = 0; i < retainers.Count; i++)
@@ -140,7 +140,7 @@ public sealed class RetainerTemplateService
                 break;
 
             case RetainerTemplatePreset.MarketSeller:
-                settings.PlayerInventoryFreeSlotReserve = 40;
+                settings.PlayerInventoryFreeSlotReserve = PlayerInventoryPolicy.MinimumVacantSlots;
                 settings.DefaultMaxUtilization = 0.95;
                 settings.AllowPaidRetainerFallbackToFree = true;
                 for (var i = 0; i < retainers.Count; i++)
@@ -206,9 +206,9 @@ public sealed class RetainerTemplateService
             imported.Planning.DefaultMaxUtilization = 0.95;
         }
 
-        if (imported.Planning.PlayerInventoryFreeSlotReserve < 0)
+        if (imported.Planning.PlayerInventoryFreeSlotReserve < PlayerInventoryPolicy.MinimumVacantSlots)
         {
-            imported.Planning.PlayerInventoryFreeSlotReserve = 0;
+            imported.Planning.PlayerInventoryFreeSlotReserve = PlayerInventoryPolicy.MinimumVacantSlots;
         }
 
         return imported;

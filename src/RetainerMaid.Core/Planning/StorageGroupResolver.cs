@@ -55,7 +55,8 @@ public static class StorageGroupResolver
         string? uiCategoryName,
         bool isEquippable,
         StorageGroupSettings? settings = null,
-        string? searchCategoryName = null)
+        string? searchCategoryName = null,
+        bool exchangesForDyeableGear = false)
     {
         // 1. Explicit per-item user override.
         if (settings is not null
@@ -86,7 +87,7 @@ public static class StorageGroupResolver
             return StorageGroup.Housing;
         }
 
-        if (ContainsAny(name, "Totem"))
+        if (ContainsAny(name, "Totem") || exchangesForDyeableGear)
         {
             return StorageGroup.BattleTotems;
         }

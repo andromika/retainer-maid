@@ -194,13 +194,21 @@ public sealed class DispositionService : IDispositionService
             };
         }
 
+        // 2.5 Armoury Chest items stay in the Armoury Chest unless eligible for Armoire / Glamour Dresser,
+        // or gray non-glamour gear (IL > 1) that is a candidate for desynthesis / NPC sale.
+        if (context.Container.Type == ContainerType.ArmouryChest)
+        {
+            return ResolveArmouryChest(context, classification, topConfidence, rules);
+        }
+
         var storageGroup = StorageGroupResolver.Resolve(
             context.ItemStack.ItemId,
             context.Metadata?.Name,
             context.Metadata?.UiCategoryName,
             context.Metadata?.IsEquippable == true,
             context.StorageGroups,
-            context.Metadata?.SearchCategoryName);
+            context.Metadata?.SearchCategoryName,
+            context.Metadata?.ExchangesForDyeableGear == true);
 
         // 3. P1 Immediately Useful -> Keep Accessible only when it is a genuine quick-access item
         if (classification.HasTag(ClassificationTags.ImmediatelyUseful))
@@ -394,6 +402,146 @@ public sealed class DispositionService : IDispositionService
             rules,
             ["Preserve pending clarification; never auto-sell or discard."],
             null);
+    }
+
+    private static DispositionDecision ResolveArmouryChest(
+        ItemEvaluationContext context,
+        ClassificationResult classification,
+        float topConfidence,
+        IReadOnlyList<string> rules)
+    {
+        var meta = context.Metadata;
+
+        // 1. Armoire or Glamour Dresser opportunities are the only storage destinations outside the Armoury Chest.
+        if (classification.HasTag(ClassificationTags.ArmoireEligible))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                FindExplanation(classification, "p4.storage_optimization", "Eligible for Armoire storage."),
+                topConfidence,
+                rules,
+                ["Armoire and Glamour Dresser manipulation is advisory only."],
+                "Armoire");
+        }
+
+        if (classification.HasTag(ClassificationTags.GlamourDresserDuplicate))
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                FindExplanation(classification, "p4.storage_optimization", "Item already exists in the Glamour Dresser."),
+                topConfidence,
+                rules,
+                ["Armoire and Glamour Dresser manipulation is advisory only."],
+                "Glamour Dresser");
+        }
+
+        if (meta is { IsEquippable: true, EquipLevel: 1, ItemLevel: <= 1, IsArmoireEligible: false })
+        {
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                "Cosmetic glamour item in the Armoury Chest can be stored in the Glamour Dresser.",
+                topConfidence,
+                rules,
+                ["Armoire and Glamour Dresser manipulation is advisory only."],
+                "Glamour Dresser");
+        }
+
+        // 2. Gray non-glamour gear (IL > 1) in the Armoury Chest is likely for desynthesis or NPC sale.
+        if (IsGrayNonGlamArmouryGear(context.ItemStack, meta, context.Settings.ProtectedItems) && meta is not null)
+        {
+            var canDesynth = meta.DesynthLevel > 0;
+            var canVendor = meta.VendorSellPrice > 0;
+
+            if (classification.HasTag(ClassificationTags.NpcTrashCandidate)
+                && !classification.HasTag(ClassificationTags.Unknown)
+                && !classification.HasTag(ClassificationTags.NeedsReview))
+            {
+                return BuildDecision(
+                    classification,
+                    ItemDisposition.PrepareForNpcSale,
+                    canDesynth
+                        ? "Gray non-glamour gear (IL > 1) in the Armoury Chest; review for desynthesis or NPC sale."
+                        : FindExplanation(classification, "p7.npc_trash", "Gray non-glamour gear (IL > 1) in the Armoury Chest; eligible for NPC sale review."),
+                    topConfidence,
+                    rules,
+                    ["Requires explicit review and double confirmation (SELL)."],
+                    canDesynth ? "Desynthesis / NPC Vendor" : "NPC Vendor");
+            }
+
+            var destination = (canDesynth, canVendor) switch
+            {
+                (true, true) => "Desynthesis / NPC Vendor",
+                (true, false) => "Desynthesis",
+                _ => "NPC Vendor",
+            };
+            var reason = (canDesynth, canVendor) switch
+            {
+                (true, true) => "Gray non-glamour gear (IL > 1) in the Armoury Chest; likely for desynthesis or NPC sale.",
+                (true, false) => "Gray non-glamour gear (IL > 1) in the Armoury Chest; likely for desynthesis.",
+                _ => "Gray non-glamour gear (IL > 1) in the Armoury Chest; likely for NPC sale.",
+            };
+            return BuildDecision(
+                classification,
+                ItemDisposition.AdvisoryOnly,
+                reason,
+                topConfidence,
+                rules,
+                ["Review manually before desynthesizing or selling to an NPC."],
+                destination);
+        }
+
+        // 3. Otherwise, keep the item in the Armoury Chest; never recommend moving it to retainers or bags.
+        return BuildDecision(
+            classification,
+            ItemDisposition.Keep,
+            "Kept in the Armoury Chest; only move out to the Glamour Dresser or Armoire.",
+            topConfidence,
+            rules,
+            [],
+            context.Container.DisplayName);
+    }
+
+    internal static bool IsGrayNonGlamArmouryGear(
+        ItemStack stack,
+        ItemMetadata? meta,
+        ProtectedItemSettings? protectedSettings = null)
+    {
+        if (meta is null || !meta.IsEquippable)
+        {
+            return false;
+        }
+
+        if (string.Equals(stack.SubContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal)
+            || string.Equals(meta.UiCategoryName, "Soul Crystal", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (meta.Rarity != 1 || meta.ItemLevel <= 1)
+        {
+            return false;
+        }
+
+        if (meta.IsArmoireEligible || meta.IsIndisposable || meta.IsUnique)
+        {
+            return false;
+        }
+
+        if (ProtectedRuleEvaluator.IsModifiedEquipment(stack, meta))
+        {
+            return false;
+        }
+
+        if (protectedSettings is not null
+            && ProtectionCatalog.Evaluate(stack.ItemId, meta, protectedSettings) != ProtectionKind.None)
+        {
+            return false;
+        }
+
+        return meta.DesynthLevel > 0 || meta.VendorSellPrice > 0;
     }
 
     private static DispositionDecision BuildDecision(

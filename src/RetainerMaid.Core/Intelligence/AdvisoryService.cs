@@ -97,7 +97,8 @@ public sealed class AdvisoryService
                     meta?.UiCategoryName,
                     meta?.IsEquippable == true,
                     groupSettings,
-                    meta?.SearchCategoryName);
+                    meta?.SearchCategoryName,
+                    meta?.ExchangesForDyeableGear == true);
                 var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, null, null,
                     isProtectedOrEquipped ? "Protected" : "None");
 
@@ -192,12 +193,21 @@ public sealed class AdvisoryService
                 }
 
                 // Glamour Dresser storage / duplicate advisory.
+                var isGrayNonGlamArmoury = container.Type == ContainerType.ArmouryChest
+                    && !isProtectedOrEquipped
+                    && context?.StackOverrides?.GetValueOrDefault(slotKey)?.IsProtectedOverride != true
+                    && DispositionService.IsGrayNonGlamArmouryGear(item, meta, ruleSettings.ProtectedItems);
+                var isLv1CosmeticGlam = meta is { IsEquippable: true, EquipLevel: 1, ItemLevel: <= 1, IsArmoireEligible: false };
+                var isGlamourDresserAdvisory = decision?.Action == ItemDisposition.AdvisoryOnly
+                    && (decision.SuggestedDestination is null
+                        || string.Equals(decision.SuggestedDestination, "Glamour Dresser", StringComparison.OrdinalIgnoreCase));
+
                 if (meta is not null
                     && meta.IsEquippable
-                    && meta.EquipLevel > 1
                     && !meta.IsArmoireEligible
-                    && (decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true
-                        || (!isProtectedOrEquipped && decision?.Action == ItemDisposition.AdvisoryOnly)))
+                    && !isGrayNonGlamArmoury
+                    && ((meta.EquipLevel > 1 && decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true)
+                        || (!isProtectedOrEquipped && isGlamourDresserAdvisory && (meta.EquipLevel > 1 || isLv1CosmeticGlam))))
                 {
                     var isDresserDup = decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
                     recommendations.Add(new AdvisoryRecommendation
@@ -225,6 +235,78 @@ public sealed class AdvisoryService
                         AffectedStacks = [stack with { DestinationContainerName = "Glamour Dresser" }],
                         SafetyStatus = AdvisorySafetyStatus.Informational,
                     });
+                }
+
+                // Gray non-glamour gear (IL > 1) in Armoury Chest: likely for desynthesis or selling to an NPC.
+                if (isGrayNonGlamArmoury && meta is not null)
+                {
+                    if (meta.DesynthLevel > 0)
+                    {
+                        var canVendor = meta.VendorSellPrice > 0;
+                        recommendations.Add(new AdvisoryRecommendation
+                        {
+                            Category = AdvisoryCategory.Desynthesis,
+                            SlotKey = slotKey,
+                            ItemId = item.ItemId,
+                            ItemName = itemName,
+                            Quantity = item.Quantity,
+                            ContainerId = container.ContainerId,
+                            ContainerName = container.DisplayName,
+                            SuggestedAction = canVendor ? "Desynth or Sell" : "Desynth",
+                            Reason = canVendor
+                                ? "Gray non-glamour gear (IL > 1) in the Armoury Chest is likely for desynthesis or selling to an NPC."
+                                : "Gray non-glamour gear (IL > 1) in the Armoury Chest is likely for desynthesis.",
+                            DiagnosticExplanation = $"Armoury Chest common non-glamour gear (Rarity {meta.Rarity}, IL {meta.ItemLevel}, Desynth {meta.DesynthLevel}, Vendor {meta.VendorSellPrice:N0}g).",
+                            EstimatedBenefit = canVendor
+                                ? $"Frees 1 Armoury Chest slot (desynth or {meta.VendorSellPrice:N0}g NPC)"
+                                : "Frees 1 Armoury Chest slot (desynth)",
+                            StorageGroup = group,
+                            SlotsFreed = 1,
+                            IsSlotImpactKnown = true,
+                            AffectedStacks = [stack],
+                            IsDisposalSuggestion = true,
+                            Warning = "Review manually before desynthesizing or selling to an NPC.",
+                            SafetyStatus = AdvisorySafetyStatus.RequiresManualReview,
+                        });
+                    }
+                    else if (meta.VendorSellPrice > 0 && decision?.Action != ItemDisposition.PrepareForNpcSale)
+                    {
+                        var assessment = _safetyService.Evaluate(
+                            DestructiveActionKind.NpcSale,
+                            item,
+                            container,
+                            meta,
+                            own,
+                            decision,
+                            null,
+                            ruleSettings,
+                            context?.Reacquisition ?? ruleSettings.Reacquisition);
+
+                        if (assessment.IsAllowed)
+                        {
+                            recommendations.Add(new AdvisoryRecommendation
+                            {
+                                Category = AdvisoryCategory.NpcSale,
+                                SlotKey = slotKey,
+                                ItemId = item.ItemId,
+                                ItemName = itemName,
+                                Quantity = item.Quantity,
+                                ContainerId = container.ContainerId,
+                                ContainerName = container.DisplayName,
+                                SuggestedAction = "Sell",
+                                Reason = "Gray non-glamour gear (IL > 1) in the Armoury Chest is likely for selling to an NPC.",
+                                DiagnosticExplanation = assessment.DiagnosticDetails,
+                                EstimatedBenefit = $"Frees 1 Armoury Chest slot ({meta.VendorSellPrice:N0}g NPC)",
+                                StorageGroup = group,
+                                SlotsFreed = 1,
+                                IsSlotImpactKnown = true,
+                                AffectedStacks = [stack],
+                                IsDisposalSuggestion = true,
+                                Warning = "NPC sales cannot be undone. Review every item before you confirm.",
+                                SafetyStatus = ToSafetyStatus(assessment.Status),
+                            });
+                        }
+                    }
                 }
 
                 // Calamity Salvager reclaim advisory.
@@ -662,6 +744,7 @@ public sealed class AdvisoryService
     private static string SourceSlotLabel(ContainerSnapshot? source) => source?.Type switch
     {
         ContainerType.PlayerInventory => "player inventory",
+        ContainerType.ArmouryChest => "Armoury Chest",
         ContainerType.Retainer => "retainer",
         ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => "saddlebag",
         _ => "storage",

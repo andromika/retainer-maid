@@ -653,18 +653,24 @@ public sealed class OrganizerState
         if (_state is null || _metadataService is null || _plan is null || !_plan.HasUnresolvedLimbo)
             return null;
 
-        var limboSet = _plan.DecisionLimboSlotKeys.ToHashSet(StringComparer.Ordinal);
         var assigned = _plan.Layout.Placements.Select(PlannedSlotLayout.KeyOf).ToHashSet(StringComparer.Ordinal);
-        var limboStacks = new List<(string Key, ItemStack Stack)>();
+        var stacksByKey = new Dictionary<string, ItemStack>(StringComparer.Ordinal);
         foreach (var entry in _state.Containers)
         {
             foreach (var stack in entry.Snapshot.Items)
             {
                 var key = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
-                if (limboSet.Contains(key) && !assigned.Contains(key))
-                {
-                    limboStacks.Add((key, stack));
-                }
+                stacksByKey[key] = stack;
+            }
+        }
+
+        // Preserve _plan.DecisionLimboSlotKeys order (most insignificant items first).
+        var limboStacks = new List<(string Key, ItemStack Stack)>();
+        foreach (var key in _plan.DecisionLimboSlotKeys)
+        {
+            if (!assigned.Contains(key) && stacksByKey.TryGetValue(key, out var stack))
+            {
+                limboStacks.Add((key, stack));
             }
         }
 

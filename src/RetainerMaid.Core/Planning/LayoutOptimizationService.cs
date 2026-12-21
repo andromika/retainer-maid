@@ -66,7 +66,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             .Where(s => s.Entry.Snapshot.Type == ContainerType.Retainer
                 && metadataById.TryGetValue(s.Item.ItemId, out var m)
                 && StorageGroupResolver.Resolve(s.Item.ItemId, m.Name, m.UiCategoryName, m.IsEquippable,
-                    settings.StorageGroups, m.SearchCategoryName) == StorageGroup.Housing)
+                    settings.StorageGroups, m.SearchCategoryName, m.ExchangesForDyeableGear) == StorageGroup.Housing)
             .GroupBy(s => s.Entry.Snapshot.ContainerId, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
@@ -95,6 +95,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         var placements = new Dictionary<string, PlannedItemPlacement>(allSlots.Count, StringComparer.Ordinal);
         var plannedSlotsUsed = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
+        var plannedImmediateSaleSlots = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
         var plannedCategorySlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal);
         var plannedGroupSlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<StorageGroup, int>(), StringComparer.Ordinal);
         var plannedSecondarySlots = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
@@ -120,7 +121,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 metadata?.UiCategoryName,
                 metadata?.IsEquippable == true,
                 settings.StorageGroups,
-                metadata?.SearchCategoryName);
+                metadata?.SearchCategoryName,
+                metadata?.ExchangesForDyeableGear == true);
             var groupMap = plannedGroupSlots[containerId];
             groupMap[group] = groupMap.GetValueOrDefault(group) + slotDelta;
 
@@ -138,7 +140,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 metadata?.UiCategoryName,
                 metadata?.IsEquippable == true,
                 settings.StorageGroups,
-                metadata?.SearchCategoryName);
+                metadata?.SearchCategoryName,
+                metadata?.ExchangesForDyeableGear == true);
             var cohesionKey = GetCategoryCohesionKey(metadata, group);
             if (cohesionKey is not null)
             {
@@ -239,18 +242,25 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             // Armoury Chest items stay where they are unless the user pins them elsewhere.
             if (cInfo.Type == ContainerType.ArmouryChest && !hasValidPin)
             {
+                var isNpcSale = dispAction == ItemDisposition.PrepareForNpcSale;
                 placements[slot.SlotKey] = new PlannedItemPlacement
                 {
                     OriginalStack = slot.Item,
                     SourceContainerId = cInfo.ContainerId,
                     TargetContainerId = cInfo.ContainerId,
                     PlannedQuantity = slot.Item.Quantity,
-                    ChangeKind = PlannedChangeKind.Unchanged,
+                    ChangeKind = isNpcSale ? PlannedChangeKind.PlannedNpcSale : PlannedChangeKind.Unchanged,
                     Disposition = dispAction,
-                    Reason = "Kept in the Armoury Chest.",
+                    Reason = isNpcSale
+                        ? (decision?.Reason ?? "Queued for NPC sale review.")
+                        : "Kept in the Armoury Chest.",
                     IsProtected = false,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
+                if (isNpcSale)
+                {
+                    plannedImmediateSaleSlots[cInfo.ContainerId]++;
+                }
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
                 continue;
             }
@@ -290,6 +300,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     IsProtected = false,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
+                plannedImmediateSaleSlots[cInfo.ContainerId]++;
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
                 continue;
             }
@@ -303,7 +314,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var storageGroup = itemMeta is null
                 ? StorageGroup.Miscellaneous
                 : StorageGroupResolver.Resolve(slot.Item.ItemId, itemMeta.Name,
-                    itemMeta.UiCategoryName, itemMeta.IsEquippable, settings.StorageGroups, itemMeta.SearchCategoryName);
+                    itemMeta.UiCategoryName, itemMeta.IsEquippable, settings.StorageGroups, itemMeta.SearchCategoryName,
+                    itemMeta.ExchangesForDyeableGear);
             var isHousing = storageGroup == StorageGroup.Housing;
             var cohesionKey = GetCategoryCohesionKey(itemMeta, storageGroup);
             var canCoalesceRetainerCategory = availableRetainerCount > 1
@@ -460,6 +472,16 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 inertiaOk = false;
             if (inertiaOk && !isPinned)
             {
+                var usedForRegular = item.Container.Type == ContainerType.PlayerInventory
+                    ? plannedSlotsUsed[item.Container.ContainerId] - plannedImmediateSaleSlots[item.Container.ContainerId]
+                    : plannedSlotsUsed[item.Container.ContainerId];
+                if (usedForRegular >= item.Container.EffectiveCapacity)
+                {
+                    inertiaOk = false;
+                }
+            }
+            if (inertiaOk && !isPinned)
+            {
                 inertiaOk = CanAcceptWithDiversity(
                     item.Container,
                     uiCat,
@@ -498,10 +520,14 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         // Deterministic ordering so layout results are reproducible across runs.
-        // Pinned items and curated rules are placed first so they keep priority over generic category cohesion.
+        // Pinned items and normal/curated items are placed first; bottom-of-the-barrel low-importance
+        // items are placed last (from least to most insignificant) so they never crowd out important items.
         needsRelocation = needsRelocation
             .OrderByDescending(m => !string.IsNullOrWhiteSpace(m.PinnedContainerId))
+            .ThenBy(m => SpaceAllocationImportance.Evaluate(m.Metadata, settings.CurrentItemLevel, settings.StorageGroups).IsLowImportance)
             .ThenByDescending(m => m.CuratedTargets is not null)
+            .ThenBy(m => SpaceAllocationImportance.Evaluate(m.Metadata, settings.CurrentItemLevel, settings.StorageGroups),
+                SpaceAllocationImportance.AllocationPriorityComparer)
             .ThenBy(m => m.Slot.Item.ContainerId, StringComparer.Ordinal)
             .ThenBy(m => m.Slot.Item.SubContainerKey, StringComparer.Ordinal)
             .ThenBy(m => m.Slot.Item.SlotIndex)
@@ -531,9 +557,17 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 var isSame = string.Equals(candidateId, sourceId, StringComparison.Ordinal);
                 var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
                 var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
+                var projectedRegularInTarget = targetMeta.Type == ContainerType.PlayerInventory
+                    ? (plannedSlotsUsed[candidateId] - plannedImmediateSaleSlots[candidateId]) + pendingInTarget
+                    : projectedInTarget;
                 var capLimit = isPinned ? targetMeta.Capacity : targetMeta.EffectiveCapacity;
 
-                if (!isSame && (projectedInTarget >= capLimit || projectedInTarget >= targetMeta.Capacity))
+                if (targetMeta.Type == ContainerType.PlayerInventory && !isPinned && projectedRegularInTarget >= targetMeta.EffectiveCapacity)
+                {
+                    continue;
+                }
+
+                if (!isSame && (projectedRegularInTarget >= capLimit || projectedInTarget >= targetMeta.Capacity))
                 {
                     continue;
                 }
@@ -578,8 +612,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     var targetMeta = containerMeta[candidateId];
                     var pendingInTarget = pendingOutgoingByContainer.GetValueOrDefault(candidateId);
                     var projectedInTarget = plannedSlotsUsed[candidateId] + pendingInTarget;
+                    var projectedRegularInTarget = targetMeta.Type == ContainerType.PlayerInventory
+                        ? (plannedSlotsUsed[candidateId] - plannedImmediateSaleSlots[candidateId]) + pendingInTarget
+                        : projectedInTarget;
 
-                    if (projectedInTarget < targetMeta.EffectiveCapacity && projectedInTarget < targetMeta.Capacity)
+                    if (projectedRegularInTarget < targetMeta.EffectiveCapacity && projectedInTarget < targetMeta.Capacity)
                     {
                         chosenTarget = candidateId;
                         usedSoftCapFallback = true;
@@ -812,7 +849,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             if (snap.Type == ContainerType.PlayerInventory)
             {
                 settings.RetainerRoles.TryGetValue(id, out var playerRole);
-                var eff = Math.Max(0, snap.Capacity - Math.Max(0, settings.PlayerInventoryFreeSlotReserve));
+                var eff = PlayerInventoryPolicy.EffectiveRegularCapacity(snap.Capacity, settings.PlayerInventoryFreeSlotReserve);
                 map[id] = new ContainerMeta(id, snap.DisplayName, snap.Type, StorageTier.Tier0_PlayerInventory, snap.IsAvailable, snap.Capacity, eff, playerRole?.Priority ?? 0, playerRole);
                 continue;
             }

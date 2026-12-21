@@ -42,8 +42,25 @@ public sealed class CuratedArrangementSettings
 
     public CuratedRulePreference Preference(string id)
     {
-        if (!Rules.TryGetValue(id, out var value)) Rules[id] = value = new();
+        if (!Rules.TryGetValue(id, out var value))
+        {
+            if (id == "staple-items" && Rules.Remove("phoenix", out var legacy))
+            {
+                Rules[id] = value = legacy;
+            }
+            else
+            {
+                Rules[id] = value = new();
+            }
+        }
         return value;
+    }
+
+    internal CuratedRulePreference? FindPreference(string id)
+    {
+        if (Rules.TryGetValue(id, out var value)) return value;
+        if (id == "staple-items" && Rules.TryGetValue("phoenix", out value)) return value;
+        return null;
     }
 }
 
@@ -62,7 +79,7 @@ public sealed class CuratedArrangementRules
         new("dungeon-gear", "Green dungeon gear", [CuratedTarget.GrandCompanyReview]),
         new("accessories", "Green and blue accessories", [CuratedTarget.GrandCompanyReview]),
         new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MarketReview, CuratedTarget.DesynthReview, CuratedTarget.FutureMarketRetainer, CuratedTarget.MainInventory]),
-        new("phoenix", "Phoenix Down", [CuratedTarget.MainInventory]),
+        new("staple-items", "Staple Items", [CuratedTarget.MainInventory]),
         new("deep-pots", "Deep Dungeon potions", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("old-medicine", "Old-content tinctures and gemdraughts", [CuratedTarget.NpcSaleReview, CuratedTarget.OldContentRetainer]),
         new("field-materials", "Field Operations materials", [CuratedTarget.OldContentRetainer, CuratedTarget.FieldOperationsRetainer]),
@@ -116,6 +133,7 @@ public sealed class CuratedArrangementRules
         if (!settings.Enabled) return null;
         var n = m.Name;
         bool Has(params string[] words) => words.Any(w => n.Contains(w, StringComparison.OrdinalIgnoreCase));
+        bool IsName(params string[] names) => names.Any(name => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
         bool Category(string value) => string.Equals(m.UiCategoryName, value, StringComparison.OrdinalIgnoreCase);
         var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony")
             || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
@@ -127,11 +145,11 @@ public sealed class CuratedArrangementRules
         var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
         var oldMedicine = Has("Tincture", "Gemdraught") && m.ItemLevel > 0 && m.ItemLevel <= settings.OldContentMaxItemLevel;
         foreach (var rule in Definitions)
-            if (settings.Rules.GetValueOrDefault(rule.Id) is { Enabled: true } preference && preference.ItemIds.Contains(m.ItemId))
+            if (settings.FindPreference(rule.Id) is { Enabled: true } preference && preference.ItemIds.Contains(m.ItemId))
                 return rule.Id;
         foreach (var rule in Definitions)
         {
-            if (settings.Rules.GetValueOrDefault(rule.Id)?.Enabled == false) continue;
+            if (settings.FindPreference(rule.Id)?.Enabled == false) continue;
             var match = rule.Id switch
             {
                 "expired-invitations" => expired,
@@ -146,7 +164,7 @@ public sealed class CuratedArrangementRules
                 "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
                 "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,
                 "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
-                "phoenix" => string.Equals(n, "Phoenix Down", StringComparison.OrdinalIgnoreCase),
+                "staple-items" => IsName("Phoenix Down", "Grade 8 Dark Matter", "Superior Spiritbond Potion"),
                 "deep-pots" => Has("Sustaining Potion", "Empyrean Potion", "Orthos Potion", "Heaven-on-High Potion"),
                 "old-medicine" => oldMedicine,
                 "field-materials" => !m.IsEquippable && (Has("Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal", "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Bozjan Cluster", "Sanguinite", "Loathsome Memory", "Tortured Memory", "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Timeworn Artifact", "Luminous Crystal", "Occult Crystal", "Prismatic Ingot")
@@ -161,7 +179,7 @@ public sealed class CuratedArrangementRules
     public static IReadOnlyList<CuratedTarget> Targets(string id, CuratedArrangementSettings settings)
     {
         var allowed = Definitions.First(r => r.Id == id).Targets;
-        var preferred = settings.Rules.GetValueOrDefault(id)?.Targets;
+        var preferred = settings.FindPreference(id)?.Targets;
         if (preferred is null) return allowed;
         var filtered = preferred.Where(allowed.Contains).Distinct().ToList();
         return filtered.Count == 0 ? allowed : filtered;

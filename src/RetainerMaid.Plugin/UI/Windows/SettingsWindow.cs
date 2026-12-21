@@ -320,11 +320,11 @@ public sealed class SettingsWindow
         ImGui.TextColored(p.TextSecondary, "Configure player free-slot reserves, unavailable-retainer fallback, and per-retainer compartment roles.");
         ImGui.Spacing();
 
-        var freeReserve = _planningSettings.PlayerInventoryFreeSlotReserve;
+        var freeReserve = Math.Max(PlayerInventoryPolicy.MinimumVacantSlots, _planningSettings.PlayerInventoryFreeSlotReserve);
         ImGui.SetNextItemWidth(160f * s.Scale);
         if (ImGui.InputInt("Player Inventory Free-Slot Reserve", ref freeReserve))
         {
-            _planningSettings.PlayerInventoryFreeSlotReserve = Math.Clamp(freeReserve, 0, 140);
+            _planningSettings.PlayerInventoryFreeSlotReserve = Math.Clamp(freeReserve, PlayerInventoryPolicy.MinimumVacantSlots, 140);
         }
 
         ImGui.SameLine(0, 16f * s.Scale);
@@ -333,6 +333,22 @@ public sealed class SettingsWindow
         if (ImGui.SliderFloat("Default Max Utilization", ref maxUtil, 0.50f, 1.00f, "%.0f%%"))
         {
             _planningSettings.DefaultMaxUtilization = Math.Clamp(maxUtil, 0.10, 1.0);
+        }
+
+        var currentIl = _planningSettings.CurrentItemLevel;
+        ImGui.SetNextItemWidth(160f * s.Scale);
+        if (ImGui.InputInt("Current Item Level", ref currentIl))
+        {
+            _planningSettings.CurrentItemLevel = Math.Clamp(currentIl, 0, 9999);
+        }
+        if (ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                var materiaCutoff = Math.Max(0, _planningSettings.CurrentItemLevel - SpaceAllocationImportance.MateriaItemLevelMargin);
+                ImGui.TextUnformatted($"Used for space allocation priority and Decision Limbo. Piety/Tenacity materia below iLvl {materiaCutoff} (Current IL - {SpaceAllocationImportance.MateriaItemLevelMargin}) are ranked as low-importance.");
+            }
         }
 
         var allowFallback = _planningSettings.AllowPaidRetainerFallbackToFree;

@@ -41,9 +41,10 @@ public sealed class RetainerRoleConfig
 
 public sealed class PlanningSettings
 {
-    public int PlayerInventoryFreeSlotReserve { get; set; } = 35;
+    public int PlayerInventoryFreeSlotReserve { get; set; } = PlayerInventoryPolicy.MinimumVacantSlots;
     public double DefaultMaxUtilization { get; set; } = 0.95;
     public bool AllowPaidRetainerFallbackToFree { get; set; } = true;
+    public int CurrentItemLevel { get; set; } = 770;
     public OrganizationMode OrganizationMode { get; set; } = OrganizationMode.UserDefined;
     public StorageGroupSettings StorageGroups { get; init; } = new();
     public CuratedArrangementSettings Curated { get; set; } = new();

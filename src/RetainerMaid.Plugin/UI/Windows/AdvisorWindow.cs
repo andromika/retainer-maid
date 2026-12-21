@@ -473,21 +473,24 @@ public sealed class AdvisorWindow
                 SlotsImpactText = "Slot impact unavailable",
             },
             null));
-        list.Add((
-            AdvisorFilterTab.ValueAndTurnIns,
-            new RecommendationCardModel
-            {
-                Id = "deferred_desynth",
-                Title = FormatAdvisoryTitle(AdvisoryCategory.Desynthesis),
-                GroupLabel = FormatAdvisoryGroup(AdvisoryCategory.Desynthesis),
-                ActionLabel = "Deferred",
-                Description = "This recommendation is not active yet. It waits for a verified ItemId catalog.",
-                CategoryBadge = "DESYNTHESIS",
-                CategoryIcon = FontAwesomeIcon.Hammer,
-                AccentColor = MaidColors.StatusCached,
-                SlotsImpactText = "Slot impact unavailable",
-            },
-            null));
+        if (!_advisories.Any(a => a.Category == AdvisoryCategory.Desynthesis))
+        {
+            list.Add((
+                AdvisorFilterTab.ValueAndTurnIns,
+                new RecommendationCardModel
+                {
+                    Id = "deferred_desynth",
+                    Title = FormatAdvisoryTitle(AdvisoryCategory.Desynthesis),
+                    GroupLabel = FormatAdvisoryGroup(AdvisoryCategory.Desynthesis),
+                    ActionLabel = "Deferred",
+                    Description = "This recommendation is not active yet. It waits for a verified ItemId catalog.",
+                    CategoryBadge = "DESYNTHESIS",
+                    CategoryIcon = FontAwesomeIcon.Hammer,
+                    AccentColor = MaidColors.StatusCached,
+                    SlotsImpactText = "Slot impact unavailable",
+                },
+                null));
+        }
 
         return list;
     }

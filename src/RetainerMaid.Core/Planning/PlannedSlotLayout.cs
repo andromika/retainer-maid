@@ -128,6 +128,11 @@ public static class PlannedSlotLayout
             }
 
             // Pass 3: fill remaining slots in the current placement order without sorting.
+            // For Player Inventory with >= 2 bags reserved, place items marked for immediate sale
+            // into the reserved last 2 bags (staging & immediate-sale zone) so bags 1-2 hold kept items.
+            var playerReservedStart = type == ContainerType.PlayerInventory && totalSlots >= PlayerInventoryPolicy.MinimumVacantSlots
+                ? totalSlots - PlayerInventoryPolicy.MinimumVacantSlots
+                : -1;
             foreach (var p in group)
             {
                 var originKey = KeyOf(p);
@@ -147,6 +152,10 @@ public static class PlannedSlotLayout
 
                     cursor = start;
                     limit = start + range;
+                }
+                else if (playerReservedStart >= 0 && PlayerInventoryPolicy.IsImmediateSalePlacement(p))
+                {
+                    cursor = playerReservedStart;
                 }
 
                 while (cursor < limit && occupied[cursor] is not null)

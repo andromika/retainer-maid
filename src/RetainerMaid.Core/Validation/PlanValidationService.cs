@@ -87,12 +87,26 @@ public sealed class PlanValidationService : IPlanValidationService
         // 3. Validate DAG dependencies & acyclicity
         ValidateDag(moveGraph.Operations, errors);
 
-        // 4. Validate layout container capacities
+        // 4. Validate layout container capacities and player inventory 2-bag vacant reserve
         foreach (var summary in layout.Containers)
         {
             if (summary.Capacity > 0 && summary.PlannedOccupiedSlots > summary.Capacity)
             {
                 errors.Add($"Container '{summary.DisplayName}' exceeds capacity ({summary.PlannedOccupiedSlots}/{summary.Capacity}).");
+            }
+
+            if (summary.Type == ContainerType.PlayerInventory && summary.Capacity >= PlayerInventoryPolicy.MinimumVacantSlots)
+            {
+                var maxRegularSlots = summary.Capacity - PlayerInventoryPolicy.MinimumVacantSlots;
+                var nonSaleOccupied = layout.Placements.Count(p =>
+                    string.Equals(p.TargetContainerId, summary.ContainerId, StringComparison.Ordinal)
+                    && p.ConsolidateIntoSlotKey is null
+                    && !PlayerInventoryPolicy.IsImmediateSalePlacement(p));
+                if (nonSaleOccupied > maxRegularSlots)
+                {
+                    errors.Add(
+                        $"Player Inventory must keep at least {PlayerInventoryPolicy.MinimumVacantBags} full inventories ({PlayerInventoryPolicy.MinimumVacantSlots} slots) vacant for staging and immediate-sale items ({nonSaleOccupied}/{maxRegularSlots} regular slots used).");
+                }
             }
         }
 

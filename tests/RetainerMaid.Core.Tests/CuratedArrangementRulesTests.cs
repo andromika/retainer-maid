@@ -38,6 +38,10 @@ public sealed class CuratedArrangementRulesTests
         Assert.Null(Match(Meta("Common Vendor Dye", "Dye")));
         Assert.Equal("rng", Match(Meta("Venture Coffer")));
         Assert.Equal("tokens", Match(Meta("Allagan Tomestone Token", "Miscellany")));
+        Assert.Equal("staple-items", Match(Meta("Phoenix Down", "Medicine")));
+        Assert.Equal("staple-items", Match(Meta("Grade 8 Dark Matter", "Other")));
+        Assert.Equal("staple-items", Match(Meta("Superior Spiritbond Potion", "Medicine", 620)));
+        Assert.Null(Match(Meta("Grade 7 Dark Matter", "Other")));
         Assert.Equal("deep-pots", Match(Meta("Sustaining Potion", "Medicine", 620)));
         Assert.Equal("top-food", Match(Meta("Meal", "Meal", 600)));
         Assert.Null(Match(Meta("Older Meal", "Meal", 590)));
@@ -124,8 +128,8 @@ public sealed class CuratedArrangementRulesTests
             CuratedArrangementRules.Targets("rare-dyes", settings));
 
         // Targets from other rules are not allowed.
-        settings.Preference("phoenix").Targets = [CuratedTarget.Saddlebag, CuratedTarget.MainInventory];
-        Assert.Equal([CuratedTarget.MainInventory], CuratedArrangementRules.Targets("phoenix", settings));
+        settings.Preference("staple-items").Targets = [CuratedTarget.Saddlebag, CuratedTarget.MainInventory];
+        Assert.Equal([CuratedTarget.MainInventory], CuratedArrangementRules.Targets("staple-items", settings));
 
         // User can drop a listed target, and an empty list falls back to defaults.
         settings.Preference("expired-invitations").Targets = [CuratedTarget.PremiumSaddlebag];
@@ -133,6 +137,25 @@ public sealed class CuratedArrangementRulesTests
         settings.Preference("tokens").Targets = [CuratedTarget.MainInventory];
         Assert.Equal([CuratedTarget.PremiumSaddlebag, CuratedTarget.Saddlebag, CuratedTarget.LastRetainer],
             CuratedArrangementRules.Targets("tokens", settings));
+    }
+
+    [Fact]
+    public void LegacyPhoenixPreferenceMigratesToStapleItems()
+    {
+        var settings = new CuratedArrangementSettings();
+        settings.Rules["phoenix"] = new CuratedRulePreference { Enabled = false, ItemIds = [999] };
+
+        Assert.Null(CuratedArrangementRules.Match(Meta("Phoenix Down"), settings, 600, 620, false));
+        Assert.Null(CuratedArrangementRules.Match(Meta("Grade 8 Dark Matter"), settings, 600, 620, false));
+        Assert.Null(CuratedArrangementRules.Match(Meta("Superior Spiritbond Potion"), settings, 600, 620, false));
+
+        var pref = settings.Preference("staple-items");
+        Assert.False(pref.Enabled);
+        Assert.Contains(999u, pref.ItemIds);
+        Assert.False(settings.Rules.ContainsKey("phoenix"));
+
+        pref.Enabled = true;
+        Assert.Equal("staple-items", CuratedArrangementRules.Match(new ItemMetadata { ItemId = 999, Name = "Custom Staple" }, settings, 600, 620, false));
     }
 
     [Fact]

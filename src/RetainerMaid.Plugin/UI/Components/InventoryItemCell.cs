@@ -131,7 +131,7 @@ public static class InventoryItemCell
                 : isBeingDragged
                     ? 0.35f
                     : cell.IsLocked
-                        ? 0.5f
+                        ? 0.24f
                         : !cell.MatchesActiveFilter
                             ? 0.24f
                             : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
@@ -144,7 +144,11 @@ public static class InventoryItemCell
             // 2. Real FFXIV item icon via ITextureProvider (with clean monogram fallback if headless)
             if (meta is not null && assets.TryGetItemIcon(meta.IconId, stack.IsHq, out var tex) && tex is not null)
             {
-                var color = diffTint.HasValue ? Vector4.Lerp(Vector4.One, diffTint.Value, 0.75f) : Vector4.One;
+                var color = diffTint.HasValue
+                    ? Vector4.Lerp(Vector4.One, diffTint.Value, 0.75f)
+                    : cell.IsLocked
+                        ? new Vector4(0.62f, 0.62f, 0.68f, 1f)
+                        : Vector4.One;
                 color.W = alpha;
                 var tint = MaidColors.ToU32(color);
                 drawList.AddImageRounded(tex.Handle, iconMin, iconMax, Vector2.Zero, Vector2.One, tint, MathF.Max(1f, s.CellRounding - 1f));
@@ -322,11 +326,12 @@ public static class InventoryItemCell
 
         if (cell.IsLocked)
         {
+            var badgeAlpha = MathF.Max(alpha, 0.45f);
             var badgeMin = new Vector2(max.X - (15f * scale), pos.Y + 1f);
             var badgeMax = new Vector2(max.X - 1f, pos.Y + (14f * scale));
-            drawList.AddRectFilled(badgeMin, badgeMax, MaidColors.ToU32(new Vector4(0.09f, 0.11f, 0.18f, 0.94f * alpha)), 2f);
-            drawList.AddRect(badgeMin, badgeMax, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusLocked, alpha)), 2f, ImDrawFlags.None, 1f);
-            MaidIcon.DrawAt(drawList, badgeMin + new Vector2(2f * scale, 1f * scale), FontAwesomeIcon.Lock, MaidColors.WithAlpha(MaidColors.StatusLocked, alpha));
+            drawList.AddRectFilled(badgeMin, badgeMax, MaidColors.ToU32(new Vector4(0.09f, 0.11f, 0.18f, 0.94f * badgeAlpha)), 2f);
+            drawList.AddRect(badgeMin, badgeMax, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.StatusLocked, badgeAlpha)), 2f, ImDrawFlags.None, 1f);
+            MaidIcon.DrawAt(drawList, badgeMin + new Vector2(2f * scale, 1f * scale), FontAwesomeIcon.Lock, MaidColors.WithAlpha(MaidColors.StatusLocked, badgeAlpha));
             return;
         }
 

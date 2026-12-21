@@ -126,7 +126,16 @@ public sealed class DesiredLayoutService
             }
             else
             {
-                slot = Enumerable.Range(0, containers[target].Capacity).FirstOrDefault(i => !used[target].Contains(i), -1);
+                var startSlot = containers[target].Type == ContainerType.PlayerInventory
+                    && containers[target].Capacity >= PlayerInventoryPolicy.MinimumVacantSlots
+                    && PlayerInventoryPolicy.IsImmediateSaleDisposition(_dispositions.GetValueOrDefault(key))
+                    ? containers[target].Capacity - PlayerInventoryPolicy.MinimumVacantSlots
+                    : 0;
+                slot = Enumerable.Range(startSlot, containers[target].Capacity - startSlot).FirstOrDefault(i => !used[target].Contains(i), -1);
+                if (slot < 0 && startSlot > 0)
+                {
+                    slot = Enumerable.Range(0, startSlot).FirstOrDefault(i => !used[target].Contains(i), -1);
+                }
             }
             if (slot < 0)
                 return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.DestinationCapacityExceeded, $"{containers[target].DisplayName} has insufficient space.");
@@ -1479,7 +1488,19 @@ public sealed class DesiredLayoutService
             .ToHashSet(StringComparer.Ordinal);
         _limboSlotKeys.RemoveWhere(k => !eligibleKeys.Contains(k) || assigned.Contains(k));
         var unassigned = eligibleKeys.Count(k => !assigned.Contains(k));
-        var limboKeys = _limboSlotKeys.OrderBy(k => k, StringComparer.Ordinal).ToList();
+        var limboItemByKey = _state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .ToDictionary(
+                s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                s => s.ItemId,
+                StringComparer.Ordinal);
+        var limboKeys = _limboSlotKeys
+            .OrderBy(k => limboItemByKey.TryGetValue(k, out var itemId)
+                ? SpaceAllocationImportance.Evaluate(_metadataService.GetItemMetadata(itemId), _planningSettings.CurrentItemLevel, _planningSettings.StorageGroups)
+                : new SpaceAllocationRank(SpaceInsignificanceTier.Normal),
+                SpaceAllocationImportance.DecisionLimboComparer)
+            .ThenBy(k => k, StringComparer.Ordinal)
+            .ToList();
         // Partial drafts cannot be validated against occupied source slots yet.
         var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout) : new MoveGraph { IsFeasible = true };
         var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions) : new PlanValidationResult();

@@ -101,6 +101,8 @@ public sealed class LuminaMetadataService : IMetadataService
         }
 
         var hasCabinet = tables.CabinetByItemId.TryGetValue(itemId, out var cabinetRowId);
+        var hasGatherLevel = tables.NonTimedGatherableLevels.TryGetValue(itemId, out var gatherLevel);
+        tables.MateriaStatByItemId.TryGetValue(itemId, out var materiaStatName);
 
         return new ItemMetadata
         {
@@ -135,11 +137,18 @@ public sealed class LuminaMetadataService : IMetadataService
             IsEquippable = row.EquipSlotCategory.RowId > 0,
             DesynthLevel = row.Desynth,
             AetherialReduce = row.AetherialReduce,
+            IsUnrestrictedNpcVendorItem = tables.UnrestrictedVendorItemIds.Contains(itemId),
+            IsNonTimedGatherable = hasGatherLevel,
+            GatheringLevel = hasGatherLevel ? gatherLevel : (byte)0,
+            IsNormalRaidNonDyeableExchange = tables.NormalRaidNonDyeableExchangeIds.Contains(itemId),
+            ExchangesForDyeableGear = tables.DyeableGearExchangeIds.Contains(itemId),
+            MateriaStatName = materiaStatName ?? string.Empty,
         };
     }
 
     private static LookupTables BuildLookupTables(IDataManager dataManager)
     {
+        var itemSheet = dataManager.GetExcelSheet<Item>();
         var cabinetByItem = new Dictionary<uint, uint>();
         var cabinetSheet = dataManager.GetExcelSheet<Cabinet>();
         if (cabinetSheet is not null)
@@ -191,13 +200,328 @@ public sealed class LuminaMetadataService : IMetadataService
             }
         }
 
+        var unrestrictedVendorItems = BuildUnrestrictedVendorItems(dataManager);
+        var nonTimedGatherableLevels = BuildNonTimedGatherableLevels(dataManager, itemSheet);
+        var (normalRaidNonDyeable, dyeableGearExchanges) = BuildRaidExchangeLookups(dataManager, itemSheet);
+        var materiaStats = BuildMateriaStatLookup(dataManager);
+
         var orderedCategories = uiCategories.OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList();
-        return new LookupTables(cabinetByItem, ingredients, results, orderedCategories);
+        return new LookupTables(
+            cabinetByItem,
+            ingredients,
+            results,
+            orderedCategories,
+            unrestrictedVendorItems,
+            nonTimedGatherableLevels,
+            normalRaidNonDyeable,
+            dyeableGearExchanges,
+            materiaStats);
+    }
+
+    private static HashSet<uint> BuildUnrestrictedVendorItems(IDataManager dataManager)
+    {
+        var unrestricted = new HashSet<uint>();
+        var gilShopSheet = dataManager.GetExcelSheet<GilShop>();
+        var gilShopItemSheet = dataManager.GetSubrowExcelSheet<GilShopItem>();
+        if (gilShopSheet is null || gilShopItemSheet is null)
+        {
+            return unrestricted;
+        }
+
+        foreach (var subrowCollection in gilShopItemSheet)
+        {
+            var shopId = subrowCollection.RowId;
+            if (!gilShopSheet.TryGetRow(shopId, out var shop))
+            {
+                continue;
+            }
+
+            if (shop.Quest.RowId != 0 || shop.FestivalId != 0)
+            {
+                continue;
+            }
+
+            foreach (var entry in subrowCollection)
+            {
+                var itemId = entry.Item.RowId;
+                if (itemId == 0)
+                {
+                    continue;
+                }
+
+                if (entry.AchievementRequired.RowId != 0 || entry.StateRequired != 0)
+                {
+                    continue;
+                }
+
+                var hasQuestGate = false;
+                for (var i = 0; i < entry.QuestRequired.Count; i++)
+                {
+                    if (entry.QuestRequired[i].RowId != 0)
+                    {
+                        hasQuestGate = true;
+                        break;
+                    }
+                }
+
+                if (hasQuestGate)
+                {
+                    continue;
+                }
+
+                if (entry.Item.IsValid && entry.Item.Value.PriceMid > 0)
+                {
+                    unrestricted.Add(itemId);
+                }
+            }
+        }
+
+        return unrestricted;
+    }
+
+    private static Dictionary<uint, byte> BuildNonTimedGatherableLevels(
+        IDataManager dataManager,
+        ExcelSheet<Item>? itemSheet)
+    {
+        var levelsByItem = new Dictionary<uint, byte>();
+        var pointSheet = dataManager.GetExcelSheet<GatheringPoint>();
+        var transientSheet = dataManager.GetExcelSheet<GatheringPointTransient>();
+        var gatheringItemSheet = dataManager.GetExcelSheet<GatheringItem>();
+        if (pointSheet is null || gatheringItemSheet is null)
+        {
+            return levelsByItem;
+        }
+
+        foreach (var point in pointSheet)
+        {
+            if (!point.GatheringPointBase.IsValid)
+            {
+                continue;
+            }
+
+            var pointBase = point.GatheringPointBase.Value;
+            // Standard Mining (0), Quarrying (1), Logging (2), Harvesting (3).
+            if (pointBase.GatheringType.RowId > 3)
+            {
+                continue;
+            }
+
+            if (transientSheet is not null && transientSheet.TryGetRow(point.RowId, out var transient))
+            {
+                if (transient.GatheringRarePopTimeTable.RowId != 0)
+                {
+                    continue;
+                }
+
+                var isEphemeral = transient.EphemeralStartTime != ushort.MaxValue
+                    && transient.EphemeralEndTime != ushort.MaxValue
+                    && transient.EphemeralStartTime != transient.EphemeralEndTime;
+                if (isEphemeral)
+                {
+                    continue;
+                }
+            }
+
+            for (var i = 0; i < pointBase.Item.Count; i++)
+            {
+                var gatheringItemRowId = pointBase.Item[i].RowId;
+                if (gatheringItemRowId == 0 || !gatheringItemSheet.TryGetRow(gatheringItemRowId, out var gatheringItem))
+                {
+                    continue;
+                }
+
+                var itemId = gatheringItem.Item.RowId;
+                if (itemId == 0)
+                {
+                    continue;
+                }
+
+                if (itemSheet is not null && itemSheet.TryGetRow(itemId, out var itemRow))
+                {
+                    var itemName = itemRow.Name.ExtractText();
+                    if (itemName.Contains("Timeworn", StringComparison.OrdinalIgnoreCase)
+                        || itemName.Contains("Treasure Map", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+
+                var level = gatheringItem.GatheringItemLevel.IsValid
+                    ? gatheringItem.GatheringItemLevel.Value.GatheringItemLevel
+                    : pointBase.GatheringLevel;
+                if (level == 0)
+                {
+                    level = pointBase.GatheringLevel;
+                }
+
+                if (!levelsByItem.TryGetValue(itemId, out var existing) || (level > 0 && level < existing))
+                {
+                    levelsByItem[itemId] = level;
+                }
+            }
+        }
+
+        return levelsByItem;
+    }
+
+    private static (HashSet<uint> NormalRaidNonDyeable, HashSet<uint> DyeableGearExchanges) BuildRaidExchangeLookups(
+        IDataManager dataManager,
+        ExcelSheet<Item>? itemSheet)
+    {
+        var normalRaidNonDyeable = new HashSet<uint>();
+        var dyeableGearExchanges = new HashSet<uint>();
+        var specialShopSheet = dataManager.GetExcelSheet<SpecialShop>();
+        if (specialShopSheet is null || itemSheet is null)
+        {
+            return (normalRaidNonDyeable, dyeableGearExchanges);
+        }
+
+        // Track what each Miscellany cost item exchanges for across all SpecialShops.
+        var exchangesForGear = new HashSet<uint>();
+        var exchangesForDyeable = new HashSet<uint>();
+        var exchangesForCollectible = new HashSet<uint>();
+
+        foreach (var shop in specialShopSheet)
+        {
+            for (var i = 0; i < shop.Item.Count; i++)
+            {
+                var entry = shop.Item[i];
+                var receivesGear = false;
+                var receivesDyeableGear = false;
+                var receivesCollectible = false;
+
+                for (var r = 0; r < entry.ReceiveItems.Count; r++)
+                {
+                    var recRef = entry.ReceiveItems[r].Item;
+                    if (recRef.RowId == 0 || !itemSheet.TryGetRow(recRef.RowId, out var recItem))
+                    {
+                        continue;
+                    }
+
+                    if (recItem.EquipSlotCategory.RowId > 0 && recItem.LevelItem.RowId > 1)
+                    {
+                        receivesGear = true;
+                        if (recItem.DyeCount > 0)
+                        {
+                            receivesDyeableGear = true;
+                        }
+                    }
+                    else if (recItem.ItemUICategory.IsValid)
+                    {
+                        var recCat = recItem.ItemUICategory.Value.Name.ExtractText();
+                        if (recCat is "Minion" or "Mount" or "Orchestrion Roll" or "Hairstyle" or "Emote")
+                        {
+                            receivesCollectible = true;
+                        }
+                    }
+                }
+
+                if (!receivesGear && !receivesCollectible)
+                {
+                    continue;
+                }
+
+                for (var c = 0; c < entry.ItemCosts.Count; c++)
+                {
+                    var costId = entry.ItemCosts[c].ItemCost.RowId;
+                    if (costId == 0 || !itemSheet.TryGetRow(costId, out var costItem))
+                    {
+                        continue;
+                    }
+
+                    var costCat = costItem.ItemUICategory.IsValid
+                        ? costItem.ItemUICategory.Value.Name.ExtractText()
+                        : string.Empty;
+                    if (!string.Equals(costCat, "Miscellany", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (receivesGear)
+                    {
+                        exchangesForGear.Add(costId);
+                    }
+
+                    if (receivesDyeableGear)
+                    {
+                        exchangesForDyeable.Add(costId);
+                    }
+
+                    if (receivesCollectible)
+                    {
+                        exchangesForCollectible.Add(costId);
+                    }
+                }
+            }
+        }
+
+        foreach (var costId in exchangesForGear)
+        {
+            if (exchangesForDyeable.Contains(costId))
+            {
+                dyeableGearExchanges.Add(costId);
+                continue;
+            }
+
+            if (exchangesForCollectible.Contains(costId))
+            {
+                continue;
+            }
+
+            if (itemSheet.TryGetRow(costId, out var costItem)
+                && costItem.IsUntradable
+                && !costItem.Name.ExtractText().Contains("Totem", StringComparison.OrdinalIgnoreCase))
+            {
+                normalRaidNonDyeable.Add(costId);
+            }
+        }
+
+        return (normalRaidNonDyeable, dyeableGearExchanges);
+    }
+
+    private static Dictionary<uint, string> BuildMateriaStatLookup(IDataManager dataManager)
+    {
+        var statByItem = new Dictionary<uint, string>();
+        var materiaSheet = dataManager.GetExcelSheet<Materia>();
+        if (materiaSheet is null)
+        {
+            return statByItem;
+        }
+
+        foreach (var row in materiaSheet)
+        {
+            if (!row.BaseParam.IsValid)
+            {
+                continue;
+            }
+
+            var statName = row.BaseParam.Value.Name.ExtractText();
+            if (string.IsNullOrWhiteSpace(statName))
+            {
+                continue;
+            }
+
+            for (var i = 0; i < row.Item.Count; i++)
+            {
+                var itemId = row.Item[i].RowId;
+                if (itemId != 0)
+                {
+                    statByItem[itemId] = statName;
+                }
+            }
+        }
+
+        return statByItem;
     }
 
     private sealed record LookupTables(
         Dictionary<uint, uint> CabinetByItemId,
         HashSet<uint> IngredientItemIds,
         HashSet<uint> CraftableResultItemIds,
-        IReadOnlyList<string> UiCategoryNames);
+        IReadOnlyList<string> UiCategoryNames,
+        HashSet<uint> UnrestrictedVendorItemIds,
+        Dictionary<uint, byte> NonTimedGatherableLevels,
+        HashSet<uint> NormalRaidNonDyeableExchangeIds,
+        HashSet<uint> DyeableGearExchangeIds,
+        Dictionary<uint, string> MateriaStatByItemId);
 }

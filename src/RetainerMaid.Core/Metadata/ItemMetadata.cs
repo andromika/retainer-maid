@@ -34,4 +34,22 @@ public sealed class ItemMetadata
     public bool IsEquippable { get; init; }
     public ushort DesynthLevel { get; init; }
     public ushort AetherialReduce { get; init; }
+
+    /// <summary>True when purchasable for gil from an unrestricted NPC vendor (no quest/achievement/state/festival gate).</summary>
+    public bool IsUnrestrictedNpcVendorItem { get; init; }
+
+    /// <summary>True when gatherable from a standard non-timed, non-ephemeral gathering node.</summary>
+    public bool IsNonTimedGatherable { get; init; }
+
+    /// <summary>Minimum gathering level among non-timed nodes that yield this item (0 if not non-timed gatherable).</summary>
+    public byte GatheringLevel { get; init; }
+
+    /// <summary>True for Normal Raid Miscellany drops that exchange exclusively for non-dyeable equippable gear.</summary>
+    public bool IsNormalRaidNonDyeableExchange { get; init; }
+
+    /// <summary>True for Miscellany totems/books that exchange for dyeable equippable gear.</summary>
+    public bool ExchangesForDyeableGear { get; init; }
+
+    /// <summary>BaseParam stat name for Materia items (e.g., "Piety", "Tenacity"), or empty if not materia.</summary>
+    public string MateriaStatName { get; init; } = string.Empty;
 }
