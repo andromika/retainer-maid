@@ -37,6 +37,7 @@ public sealed class AdvisorWindow
     private readonly OrganizerState _organizerState;
     private readonly Action<MaidNavSection> _onNavigate;
     private readonly AdvisoryAggregationService _aggregation = new();
+    private readonly AdvisoryVisitGroupingService _visitGrouping = new();
 
     private CharacterInventoryState? _state;
     private ReorganizationPlan? _plan;
@@ -45,6 +46,7 @@ public sealed class AdvisorWindow
 
     private AdvisorFilterTab _selectedTab = AdvisorFilterTab.All;
     private string _searchQuery = string.Empty;
+    private bool _bulkByRetainer = true;
     private readonly HashSet<string> _expandedAffected = new(StringComparer.Ordinal);
     private readonly HashSet<string> _collapsedGroups = new(StringComparer.Ordinal);
 
@@ -121,6 +123,14 @@ public sealed class AdvisorWindow
             return;
         }
 
+        if (_bulkByRetainer)
+        {
+            DrawBulkVisits(_state, theme);
+            foreach (var entry in filtered.Where(c => !c.Card.Id.StartsWith("grp_", StringComparison.Ordinal)))
+                DrawCard(entry.Card, entry.OnAction, theme);
+            return;
+        }
+
         if (filtered.Count == 0)
         {
             ImGui.Spacing();
@@ -162,21 +172,7 @@ public sealed class AdvisorWindow
             {
                 foreach (var entry in group)
                 {
-                    var expanded = _expandedAffected.Contains(entry.Card.Id);
-                    if (RecommendationCard.Draw(entry.Card, theme, _assets, expanded, out var toggle))
-                    {
-                        entry.OnAction?.Invoke();
-                    }
-
-                    if (toggle)
-                    {
-                        if (!_expandedAffected.Remove(entry.Card.Id))
-                        {
-                            _expandedAffected.Add(entry.Card.Id);
-                        }
-                    }
-
-                    ImGui.Spacing();
+                    DrawCard(entry.Card, entry.OnAction, theme);
                 }
             }
 
@@ -215,6 +211,7 @@ public sealed class AdvisorWindow
         }
 
         ImGui.NewLine();
+        ImGui.Checkbox("Bulk by retainer visit", ref _bulkByRetainer);
         ImGui.SetNextItemWidth(MathF.Min(280f * theme.Style.Scale, ImGui.GetContentRegionAvail().X));
         ImGui.InputTextWithHint("##AdvSearch", "Filter ledger...", ref _searchQuery, 128);
         if (!string.IsNullOrWhiteSpace(_searchQuery))
@@ -225,6 +222,96 @@ public sealed class AdvisorWindow
                 _searchQuery = string.Empty;
             }
         }
+    }
+
+    private void DrawCard(RecommendationCardModel card, Action? action, MaidTheme theme)
+    {
+        if (RecommendationCard.Draw(card, theme, _assets, _expandedAffected.Contains(card.Id), out var toggle))
+            action?.Invoke();
+        if (toggle && !_expandedAffected.Remove(card.Id)) _expandedAffected.Add(card.Id);
+        ImGui.Spacing();
+    }
+
+    private void DrawBulkVisits(CharacterInventoryState state, MaidTheme theme)
+    {
+        var query = _searchQuery.Trim();
+        var recommendations = _advisories.Where(r => MatchesTab(StyleFor(r.Category).Tab, _selectedTab))
+            .Where(r => query.Length == 0 || new[] { r.ItemName, r.ContainerName, r.SuggestedAction,
+                    r.Reason, r.DestinationContainerName ?? "", FormatAdvisoryTitle(r.Category), FormatAdvisoryGroup(r.Category) }
+                .Any(s => s.Contains(query, StringComparison.OrdinalIgnoreCase))
+                || r.AffectedStacks.Any(s => s.ItemName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || s.SourceContainerName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        var visits = _visitGrouping.Group(state, recommendations);
+        if (visits.Count == 0 && _selectedTab != AdvisorFilterTab.Snapshots)
+            ImGui.TextColored(theme.Palette.TextMuted, "No bulk actions match the selected filter.");
+        foreach (var visit in visits)
+        {
+            var key = "visit_" + (visit.ContainerId ?? "other");
+            using var id = ImRaii.PushId(key);
+            var collapsed = _collapsedGroups.Contains(key);
+            if (MaidButton.Icon(collapsed ? FontAwesomeIcon.ChevronRight : FontAwesomeIcon.ChevronDown,
+                    theme, "toggle", collapsed ? "Expand visit" : "Collapse visit"))
+            {
+                if (!_collapsedGroups.Remove(key)) _collapsedGroups.Add(key);
+                collapsed = _collapsedGroups.Contains(key);
+            }
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            MaidPanel.DrawSectionHeader(visit.ContainerId is null ? visit.Name : $"Visit: {visit.Name}",
+                theme, $"{visit.Actions.Count} action groups");
+            if (collapsed) continue;
+            for (var i = 0; i < visit.Actions.Count; i++)
+            {
+                var action = visit.Actions[i];
+                var first = action.Stacks[0];
+                var (_, icon, badge, accent) = StyleFor(action.Category);
+                var step = action.Step switch
+                {
+                    AdvisoryVisitStep.Withdraw => "Withdraw",
+                    AdvisoryVisitStep.Deposit => "Deposit",
+                    AdvisoryVisitStep.AtRetainer => "At retainer",
+                    _ => action.Action,
+                };
+                var destination = first.DestinationContainerName ?? action.Destination;
+                var card = new RecommendationCardModel
+                {
+                    Id = $"{key}_{i}",
+                    Title = $"{step} · {FormatAdvisoryTitle(action.Category)}",
+                    ActionLabel = action.Action,
+                    Description = (action.Step == AdvisoryVisitStep.Deposit
+                        ? "Deposit after the items have been collected from their source."
+                        : action.Step == AdvisoryVisitStep.Withdraw
+                            ? "Collect these items during this retainer visit before continuing the suggested action."
+                            : "Review the suggested action and affected stacks.")
+                        + " " + string.Join(" ", action.Reasons),
+                    CategoryBadge = badge, CategoryIcon = icon, AccentColor = accent,
+                    IconId = first.IconId, IsHq = first.IsHq,
+                    SubjectText = first.ItemName + (action.Stacks.Count > 1 ? $" +{action.Stacks.Count - 1} more" : ""),
+                    SourceText = visit.ContainerId is null ? first.SourceContainerName : visit.Name, DestinationText = destination,
+                    QuantityText = $"{action.Stacks.Count} stacks · {action.Stacks.Sum(s => s.Quantity)} items",
+                    Warning = string.Join(" ", action.Warnings
+                        .Concat(action.IsDeferred ? ["Deferred recommendation."] : [])
+                        .Concat(action.SafetyStatus == AdvisorySafetyStatus.Protected ? ["Protected item."] : [])),
+                    AffectedStacks = action.Stacks, ActionButtonLabel = "Locate",
+                };
+                DrawCard(card, () => NavigateBulkAction(action), theme);
+            }
+            ImGui.Spacing();
+        }
+    }
+
+    private void NavigateBulkAction(AdvisoryVisitAction action)
+    {
+        if (action.Category == AdvisoryCategory.NpcSale)
+        {
+            _onNavigate(MaidNavSection.Selling);
+            return;
+        }
+        if (!SlotKeyReference.TryParse(action.Stacks[0].SlotKey, out var reference)) return;
+        _organizerState.FocusSlotKey(reference, action.Stacks[0].DestinationContainerId,
+            action.Category is AdvisoryCategory.Relocation or AdvisoryCategory.Consolidation
+                ? OrganizerViewMode.Planned : OrganizerViewMode.Original);
+        _onNavigate(MaidNavSection.Organizer);
     }
 
     private static bool MatchesTab(AdvisorFilterTab itemTab, AdvisorFilterTab activeTab)

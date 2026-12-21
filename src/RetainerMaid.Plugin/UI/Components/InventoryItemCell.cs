@@ -101,14 +101,20 @@ public static class InventoryItemCell
         }
 
         var drawList = ImGui.GetWindowDrawList();
+        var isOutgoingGhost = organizerState.ViewMode == OrganizerViewMode.Diff
+            && cell.VisualKind == InventoryCellVisualKind.OutgoingGhost;
 
         // 1. Cell background
         var bgCol = !container.IsAvailable
             ? p.CellUnavailableBg
-            : isEmpty
+            : isEmpty || isOutgoingGhost
                 ? (hovered && container.IsEditable ? p.CellHoverBg : p.CellEmptyBg)
                 : (hovered ? p.CellHoverBg : p.CellBg);
         drawList.AddRectFilled(pos, max, MaidColors.ToU32(bgCol), s.CellRounding);
+        var diffTint = isEmpty || isOutgoingGhost || organizerState.ViewMode != OrganizerViewMode.Diff ? (Vector4?)null
+            : cell.IsDisposalSuggested ? MaidColors.DiffNpcSale
+            : cell.IsConsolidated ? MaidColors.DiffConsolidation
+            : cell.IsDiffMoved ? MaidColors.DiffMovingOut : null;
 
         if (!isEmpty)
         {
@@ -125,17 +131,18 @@ public static class InventoryItemCell
                     : !cell.MatchesActiveFilter
                         ? 0.24f
                         : cell.VisualKind == InventoryCellVisualKind.OutgoingGhost
-                            ? 0.45f
+                            ? (isOutgoingGhost ? 0.18f : 0.45f)
                             : 1.0f;
 
             var pad = MathF.Max(2f, 2.5f * s.Scale);
             var iconMin = new Vector2(pos.X + pad, pos.Y + pad);
             var iconMax = new Vector2(max.X - pad, max.Y - pad);
-
             // 2. Real FFXIV item icon via ITextureProvider (with clean monogram fallback if headless)
             if (meta is not null && assets.TryGetItemIcon(meta.IconId, stack.IsHq, out var tex) && tex is not null)
             {
-                var tint = MaidColors.ToU32(new Vector4(1f, 1f, 1f, alpha));
+                var color = diffTint.HasValue ? Vector4.Lerp(Vector4.One, diffTint.Value, 0.75f) : Vector4.One;
+                color.W = alpha;
+                var tint = MaidColors.ToU32(color);
                 drawList.AddImageRounded(tex.Handle, iconMin, iconMax, Vector2.Zero, Vector2.One, tint, MathF.Max(1f, s.CellRounding - 1f));
             }
             else
@@ -144,7 +151,7 @@ public static class InventoryItemCell
                 var ts = ImGui.CalcTextSize(fallbackLabel);
                 var tx = pos.X + ((size.X - ts.X) * 0.5f);
                 var ty = pos.Y + ((size.Y - ts.Y) * 0.5f);
-                drawList.AddText(new Vector2(tx, ty), MaidColors.ToU32(MaidColors.WithAlpha(p.TextSecondary, alpha)), fallbackLabel);
+                drawList.AddText(new Vector2(tx, ty), MaidColors.ToU32(MaidColors.WithAlpha(diffTint ?? p.TextSecondary, alpha)), fallbackLabel);
             }
 
             // 3. Game rarity trim along bottom inner edge
@@ -171,7 +178,9 @@ public static class InventoryItemCell
             }
 
             // 5. Top-right state indicator
-            DrawTopRightStateMarker(drawList, cell, pos, max, s.Scale, alpha);
+            if (!isOutgoingGhost)
+                DrawTopRightStateMarker(drawList, cell, pos, max, s.Scale, alpha,
+                    organizerState.ViewMode != OrganizerViewMode.Diff || cell.IsDiffMoved);
 
             // 6. Stack quantity overlay at bottom-right
             if (cell.DisplayQuantity > 1 || cell.IsConsolidated)
@@ -195,7 +204,11 @@ public static class InventoryItemCell
         var isNavigationTarget = !isEmpty && organizerState.IsNavigationTarget(cell.OriginSlotKey);
 
         // 7. Cell frame border: Navigation target > Drop Target > Selected > User protection > Search Match > Default.
-        if (isNavigationTarget)
+        if (isOutgoingGhost)
+        {
+            // Outgoing stacks remain visible as a faint trace of their original slot.
+        }
+        else if (isNavigationTarget)
         {
             drawList.AddRectFilled(pos - new Vector2(3f, 3f), max + new Vector2(3f, 3f), MaidColors.ToU32(MaidColors.NavigationHighlightFill), s.CellRounding + 2f);
             drawList.AddRect(pos - new Vector2(3f, 3f), max + new Vector2(3f, 3f), MaidColors.ToU32(MaidColors.NavigationHighlightSurround), s.CellRounding + 2f, ImDrawFlags.None, 5f);
@@ -227,6 +240,13 @@ public static class InventoryItemCell
         else
         {
             drawList.AddRect(pos, max, MaidColors.ToU32(p.BorderSubtle), s.CellRounding, ImDrawFlags.None, 1f);
+        }
+
+        if (diffTint.HasValue)
+        {
+            var inset = new Vector2(1.5f * s.Scale);
+            drawList.AddRect(pos + inset, max - inset, MaidColors.ToU32(diffTint.Value),
+                MathF.Max(1f, s.CellRounding - 1f), ImDrawFlags.None, MathF.Max(3f, 3.5f * s.Scale));
         }
 
         // 8. Tooltip & Context Menu for occupied cells (suppress tooltip while actively dragging)
@@ -273,7 +293,8 @@ public static class InventoryItemCell
         Vector2 pos,
         Vector2 max,
         float scale,
-        float alpha)
+        float alpha,
+        bool showMovement)
     {
         var cornerSize = MathF.Max(7f, 9f * scale);
         var p1 = new Vector2(max.X - cornerSize, pos.Y + 1f);
@@ -302,7 +323,7 @@ public static class InventoryItemCell
             return;
         }
 
-        if (cell.IsMovingOut)
+        if (showMovement && cell.IsMovingOut)
         {
             drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffMovingOut, 0.92f * alpha)));
             return;
@@ -314,7 +335,7 @@ public static class InventoryItemCell
             return;
         }
 
-        if (cell.IsNewlyAssigned)
+        if (showMovement && cell.IsNewlyAssigned)
         {
             drawList.AddTriangleFilled(p1, p2, p3, MaidColors.ToU32(MaidColors.WithAlpha(MaidColors.DiffNewlyAssigned, 0.92f * alpha)));
         }
@@ -365,7 +386,7 @@ public static class InventoryItemCell
             }
         }
 
-        if (cell.StackOverride is not null && ImGui.MenuItem("Revert Stack Override to Proposal"))
+        if (cell.StackOverride is not null && ImGui.MenuItem("Return stack to original inventory list"))
         {
             callbacks.OnRevertStacks(targetKeys);
         }

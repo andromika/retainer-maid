@@ -316,6 +316,13 @@ public sealed class DesiredLayoutService
         var previousSlots = PlannedSlotLayout.ComputeOrganizerVisual(_currentPlan.Layout, _state);
         if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
         {
+            if (!placementsByKey.ContainsKey(movingStacks[0].SlotKey)
+                && placementsByKey.Any(p => p.Value.TargetContainerId == targetContainerId
+                    && p.Value.ConsolidateIntoSlotKey is null
+                    && previousSlots.GetValueOrDefault(p.Key, -1) == preferredTargetLinearSlot.Value))
+                return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.InvalidSlotIndex,
+                    "Choose an empty draft slot for a stack from the original inventory.");
+
             var occupiedDrop = TryHandleOccupiedSlotDrop(
                 movingStacks[0].SlotKey,
                 movingStacks[0].Stack,
@@ -665,8 +672,10 @@ public sealed class DesiredLayoutService
                     ItemId = found.Stack.ItemId,
                     IsHq = found.Stack.IsHq,
                     LastKnownQuantity = found.Stack.Quantity,
-                    TargetContainerId = isProtected ? null : prev?.TargetContainerId,
-                    PreferredTargetLinearSlot = isProtected ? null : prev?.PreferredTargetLinearSlot,
+                    TargetContainerId = isProtected ? found.Container.ContainerId : prev?.TargetContainerId,
+                    PreferredTargetLinearSlot = isProtected
+                        ? SlotLinearMapper.ToLinear(found.Container.Type, found.Stack.SubContainerKey, found.Stack.SlotIndex, 0, found.Container.Capacity)
+                        : prev?.PreferredTargetLinearSlot,
                     IsProtectedOverride = isProtected ? true : null,
                     IsAmbiguous = false,
                     AmbiguityReason = null,

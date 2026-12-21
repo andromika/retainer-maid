@@ -98,6 +98,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly MainWindow _mainWindow;
     private readonly Dictionary<string, ContainerWindow> _popOutWindows = new(StringComparer.Ordinal);
     private readonly OriginalInventoryWindow _originalInventoryWindow;
+    private readonly PlannerWizardWindow _plannerWizardWindow;
     private readonly InventoryGridCallbacks _gridCallbacks;
 
     private readonly IDebouncer _scanDebouncer;
@@ -202,6 +203,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
         _originalInventoryWindow = new OriginalInventoryWindow(_themeManager, _organizerState, _assetProvider, _gridCallbacks);
+        _plannerWizardWindow = new PlannerWizardWindow(_themeManager, _desiredLayout, _organizerState, PublishPlannerDraft);
 
         _dashboardView = new DashboardWindow(
             _themeManager,
@@ -226,11 +228,8 @@ public sealed class Plugin : IDalamudPlugin
             () => NavigateToSection(MaidNavSection.Execution),
             TriggerScanOnFrameworkThread,
             () => _originalInventoryWindow.IsOpen = true,
-            () =>
-            {
-                _latestPlan = _desiredLayout.CurrentPlan;
-                PublishPlanToAllViews();
-            });
+            _plannerWizardWindow.Open,
+            PublishPlannerDraft);
 
         _assignmentsView = new AssignmentsWindow(
             _themeManager,
@@ -316,6 +315,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _windowSystem.AddWindow(_mainWindow);
         _windowSystem.AddWindow(_originalInventoryWindow);
+        _windowSystem.AddWindow(_plannerWizardWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
@@ -931,6 +931,12 @@ public sealed class Plugin : IDalamudPlugin
         PublishPlanToAllViews();
     }
 
+    private void PublishPlannerDraft()
+    {
+        _latestPlan = _desiredLayout.CurrentPlan;
+        PublishPlanToAllViews();
+    }
+
     private void PublishPlanToAllViews()
     {
         _assignmentsView.UpdateHeuristicContext(_latestPrices, _latestOwnership);
@@ -943,7 +949,8 @@ public sealed class Plugin : IDalamudPlugin
             _latestOwnership,
             _latestOverrides,
             _desiredLayout.Overrides,
-            _planningSettings);
+            _planningSettings,
+            _latestAdvisories);
 
         _dashboardView.UpdateContext(
             _latestState,
@@ -1522,6 +1529,7 @@ public sealed class Plugin : IDalamudPlugin
             _planningSettings.DefaultMaxUtilization = Math.Clamp(loaded.DefaultMaxUtilization, 0.10, 1.0);
             _planningSettings.AllowPaidRetainerFallbackToFree = loaded.AllowPaidRetainerFallbackToFree;
             _planningSettings.OrganizationMode = loaded.OrganizationMode;
+            if (loaded.Curated is not null) _planningSettings.Curated = loaded.Curated;
             if (loaded.StorageGroups is not null)
             {
                 _planningSettings.StorageGroups.ItemOverrides.Clear();
@@ -1581,6 +1589,7 @@ public sealed class Plugin : IDalamudPlugin
                 AllowPaidRetainerFallbackToFree = _planningSettings.AllowPaidRetainerFallbackToFree,
                 OrganizationMode = _planningSettings.OrganizationMode,
                 StorageGroups = _planningSettings.StorageGroups,
+                Curated = _planningSettings.Curated,
                 HeuristicCategoryPrioritiesByReceiver = _planningSettings.HeuristicCategoryPrioritiesByReceiver,
                 AllowDataCenterFallback = _marketSettings.AllowDataCenterFallback,
                 MarketMaxBatchSize = _marketSettings.MaxBatchSize,
@@ -1659,6 +1668,7 @@ public sealed class Plugin : IDalamudPlugin
         public bool AllowPaidRetainerFallbackToFree { get; init; } = true;
         public OrganizationMode OrganizationMode { get; init; } = OrganizationMode.UserDefined;
         public StorageGroupSettings? StorageGroups { get; init; }
+        public CuratedArrangementSettings? Curated { get; init; }
         public Dictionary<string, HeuristicCategoryPriorities>? HeuristicCategoryPrioritiesByReceiver { get; init; }
         public bool AllowDataCenterFallback { get; init; } = true;
         public int MarketMaxBatchSize { get; init; } = 100;

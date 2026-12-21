@@ -60,6 +60,7 @@ public sealed class SettingsWindow
     private readonly IReadOnlyList<IRuleEvaluator> _builtInRules = ClassificationService.CreateDefaultBuiltInRules();
 
     private SettingsDrawer _activeDrawer = SettingsDrawer.Appearance;
+    private readonly Dictionary<string, string> _curatedIdInputs = new(StringComparer.Ordinal);
     private CharacterInventoryState? _state;
     private ReorganizationPlan? _plan;
     private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
@@ -334,6 +335,10 @@ public sealed class SettingsWindow
             _planningSettings.AllowPaidRetainerFallbackToFree = allowFallback;
         }
 
+        ImGui.Spacing();
+        MaidPanel.DrawLaceSeparator(theme);
+        DrawCuratedRules(theme);
+
         if (MaidButton.Secondary("Save Organization Policies & Recalculate Plan", theme))
         {
             _onPersistSettings();
@@ -543,6 +548,89 @@ public sealed class SettingsWindow
             ImGui.EndTable();
         }
     }
+
+    private void DrawCuratedRules(MaidTheme theme)
+    {
+        var settings = _planningSettings.Curated;
+        MaidPanel.DrawSectionHeader("Curated arrangement rules", theme);
+        var enabled = settings.Enabled;
+        if (ImGui.Checkbox("Enable curated rules", ref enabled)) settings.Enabled = enabled;
+        if (!enabled) return;
+        ImGui.TextWrapped("Rules run during intelligent organization. Targets are tried in order. Review actions never discard or sell automatically.");
+        var oldLevel = settings.OldContentMaxItemLevel;
+        if (ImGui.InputInt("Old-content maximum item level", ref oldLevel))
+            settings.OldContentMaxItemLevel = Math.Max(0, oldLevel);
+        var tight = settings.TightSpaceFreeSlots;
+        if (ImGui.InputInt("Tight-space free-slot threshold", ref tight))
+            settings.TightSpaceFreeSlots = Math.Max(0, tight);
+
+        var retainers = (_state?.Containers ?? []).Select(c => c.Snapshot)
+            .Where(c => c.Type == ContainerType.Retainer && c.IsAvailable).ToList();
+        foreach (var target in new[] { CuratedTarget.OldContentRetainer, CuratedTarget.FieldOperationsRetainer, CuratedTarget.FutureMarketRetainer })
+        {
+            settings.RetainerTargets.TryGetValue(target, out var selected);
+            var label = retainers.FirstOrDefault(r => r.ContainerId == selected)?.DisplayName ?? "Unassigned";
+            using var combo = ImRaii.Combo($"##role_{target}", $"{CuratedTargetLabel(target)} · {label}");
+            if (!combo) continue;
+            if (ImGui.Selectable("Unassigned", selected is null)) settings.RetainerTargets.Remove(target);
+            foreach (var retainer in retainers)
+                if (ImGui.Selectable($"{retainer.DisplayName}##{retainer.ContainerId}", selected == retainer.ContainerId))
+                    settings.RetainerTargets[target] = retainer.ContainerId;
+        }
+
+        foreach (var rule in CuratedArrangementRules.Definitions)
+        {
+            using var id = ImRaii.PushId(rule.Id);
+            var pref = settings.Preference(rule.Id);
+            var active = pref.Enabled;
+            if (ImGui.Checkbox("##enabled", ref active)) pref.Enabled = active;
+            ImGui.SameLine();
+            if (!ImGui.TreeNode(rule.Label)) continue;
+            var targets = CuratedArrangementRules.Targets(rule.Id, settings).ToList();
+            for (var i = 0; i < targets.Count; i++)
+            {
+                using var rowId = ImRaii.PushId(i);
+                ImGui.SetNextItemWidth(210f * theme.Style.Scale);
+                using (var combo = ImRaii.Combo("##target", CuratedTargetLabel(targets[i])))
+                    if (combo)
+                        foreach (var choice in Enum.GetValues<CuratedTarget>())
+                            if (ImGui.Selectable(CuratedTargetLabel(choice), targets[i] == choice)) targets[i] = choice;
+                ImGui.SameLine();
+                using (ImRaii.Disabled(i == 0))
+                    if (ImGui.SmallButton("Up")) (targets[i - 1], targets[i]) = (targets[i], targets[i - 1]);
+                ImGui.SameLine();
+                if (ImGui.SmallButton("Remove")) { targets.RemoveAt(i); i--; }
+            }
+            if (ImGui.SmallButton("Add target")) targets.Add(CuratedTarget.MainInventory);
+            if (ImGui.SmallButton("Default targets")) targets = rule.Targets.ToList();
+            pref.Targets = targets;
+            if (!_curatedIdInputs.TryGetValue(rule.Id, out var ids))
+                _curatedIdInputs[rule.Id] = ids = string.Join(", ", pref.ItemIds.Order());
+            if (ImGui.InputText("Additional item IDs", ref ids, 1024))
+            {
+                _curatedIdInputs[rule.Id] = ids;
+                pref.ItemIds = ids.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => uint.TryParse(s, out var value) ? value : 0).Where(v => v > 0).ToHashSet();
+            }
+            ImGui.TreePop();
+        }
+    }
+
+    private static string CuratedTargetLabel(CuratedTarget target) => target switch
+    {
+        CuratedTarget.MainInventory => "Main inventory",
+        CuratedTarget.Saddlebag => "Chocobo Saddlebag",
+        CuratedTarget.PremiumSaddlebag => "Premium Saddlebag",
+        CuratedTarget.LastPaidRetainer => "Last paid retainer",
+        CuratedTarget.LastRetainer => "Last retainer",
+        CuratedTarget.OldContentRetainer => "Old content retainer",
+        CuratedTarget.FieldOperationsRetainer => "Field Operations retainer",
+        CuratedTarget.FutureMarketRetainer => "Future market sale retainer",
+        CuratedTarget.GrandCompanyReview => "Review GC turn-in",
+        CuratedTarget.MarketReview => "Review market sale",
+        CuratedTarget.NpcSaleReview => "Review NPC sale",
+        _ => "Review discard",
+    };
 
     private void DrawRulesDrawer(MaidTheme theme)
     {

@@ -1,0 +1,134 @@
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+
+namespace RetainerMaid.Core.Planning;
+
+public enum CuratedTarget
+{
+    MainInventory, Saddlebag, PremiumSaddlebag, LastPaidRetainer, LastRetainer,
+    OldContentRetainer, FieldOperationsRetainer, FutureMarketRetainer,
+    GrandCompanyReview, MarketReview, NpcSaleReview, DiscardReview,
+}
+
+public sealed record CuratedRuleDefinition(string Id, string Label, CuratedTarget[] Targets);
+
+public sealed class CuratedRulePreference
+{
+    public bool Enabled { get; set; } = true;
+    public List<CuratedTarget>? Targets { get; set; }
+    // Additional exact item IDs for cases where the game metadata cannot identify a family.
+    public HashSet<uint> ItemIds { get; set; } = [];
+}
+
+public sealed class CuratedArrangementSettings
+{
+    public bool Enabled { get; set; } = true;
+    public int OldContentMaxItemLevel { get; set; } = 660;
+    public int TightSpaceFreeSlots { get; set; } = 5;
+    public Dictionary<string, CuratedRulePreference> Rules { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<CuratedTarget, string> RetainerTargets { get; set; } = [];
+
+    public CuratedRulePreference Preference(string id)
+    {
+        if (!Rules.TryGetValue(id, out var value)) Rules[id] = value = new();
+        return value;
+    }
+}
+
+public sealed class CuratedArrangementRules
+{
+    public static IReadOnlyList<CuratedRuleDefinition> Definitions { get; } =
+    [
+        new("expired-invitations", "Expired Ceremony Invitations", [CuratedTarget.PremiumSaddlebag, CuratedTarget.LastPaidRetainer, CuratedTarget.DiscardReview]),
+        new("invitations", "Ceremony Invitations", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
+        new("rare-dyes", "Rare dyes", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
+        new("dyes-glam", "Dyes and glamour supplies", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
+        new("rng", "RNG redeemables", [CuratedTarget.Saddlebag, CuratedTarget.LastRetainer, CuratedTarget.PremiumSaddlebag]),
+        new("gc-ticket", "Grand Company Teleport Tickets", [CuratedTarget.MainInventory]),
+        new("dungeon-gear", "Green dungeon gear", [CuratedTarget.GrandCompanyReview]),
+        new("accessories", "Green and blue accessories", [CuratedTarget.GrandCompanyReview]),
+        new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MarketReview, CuratedTarget.FutureMarketRetainer]),
+        new("phoenix", "Phoenix Down", [CuratedTarget.MainInventory]),
+        new("deep-pots", "Deep Dungeon potions", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
+        new("old-medicine", "Old-content tinctures and gemdraughts", [CuratedTarget.NpcSaleReview, CuratedTarget.OldContentRetainer]),
+        new("field-materials", "Field Operations materials", [CuratedTarget.OldContentRetainer, CuratedTarget.FieldOperationsRetainer]),
+        new("top-food", "Highest item-level food", [CuratedTarget.MainInventory]),
+        new("top-medicine", "Highest item-level medicine", [CuratedTarget.MainInventory]),
+        new("tokens", "Tokens and tickets", [CuratedTarget.PremiumSaddlebag, CuratedTarget.Saddlebag, CuratedTarget.LastRetainer]),
+    ];
+
+    public static string? Match(ItemMetadata m, CuratedArrangementSettings settings, uint highestFood, uint highestMedicine, bool ownedOrRegistered)
+    {
+        if (!settings.Enabled) return null;
+        var n = m.Name;
+        bool Has(params string[] words) => words.Any(w => n.Contains(w, StringComparison.OrdinalIgnoreCase));
+        bool Category(string value) => string.Equals(m.UiCategoryName, value, StringComparison.OrdinalIgnoreCase);
+        var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony");
+        var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
+        var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
+        var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
+        var oldMedicine = Has("Tincture", "Gemdraught") && m.ItemLevel > 0 && m.ItemLevel <= settings.OldContentMaxItemLevel;
+        foreach (var rule in Definitions)
+            if (settings.Rules.GetValueOrDefault(rule.Id) is { Enabled: true } preference && preference.ItemIds.Contains(m.ItemId))
+                return rule.Id;
+        foreach (var rule in Definitions)
+        {
+            if (settings.Rules.GetValueOrDefault(rule.Id)?.Enabled == false) continue;
+            var match = rule.Id switch
+            {
+                "expired-invitations" => expired,
+                "invitations" => invitation && !expired,
+                "rare-dyes" => dye && m.Rarity > 1,
+                "dyes-glam" => dye || Has("Terebinth", "Glamour Prism", "Glamour Dispeller", "Standard Spectrum", "Wide Spectrum"),
+                "top-food" => Category("Meal") && highestFood > 0 && m.ItemLevel == highestFood,
+                "top-medicine" => Category("Medicine") && !oldMedicine && highestMedicine > 0 && m.ItemLevel == highestMedicine,
+                "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox", "Sack of Bronze", "Sack of Silver", "Sack of Gold", "Sack of Platinum", "Sack of Copper", "Sack of Iron"),
+                "tokens" => (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
+                "gc-ticket" => Has("Grand Company Teleport Ticket"),
+                "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
+                "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3 && m.EquipLevel > 1,
+                "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
+                "phoenix" => string.Equals(n, "Phoenix Down", StringComparison.OrdinalIgnoreCase),
+                "deep-pots" => Has("Sustaining Potion", "Empyrean Potion", "Orthos Potion", "Heaven-on-High Potion"),
+                "old-medicine" => oldMedicine,
+                "field-materials" => Has("Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal", "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Bozjan Cluster", "Bozjan Clusters", "Sanguinite", "Loathsome Memory", "Tortured Memory", "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Timeworn Artifact", "Luminous Crystal", "Occult Crystal", "Prismatic Ingot"),
+                _ => false,
+            };
+            if (match) return rule.Id;
+        }
+        return null;
+    }
+
+    public static IReadOnlyList<CuratedTarget> Targets(string id, CuratedArrangementSettings settings)
+        => (IReadOnlyList<CuratedTarget>?)settings.Rules.GetValueOrDefault(id)?.Targets
+           ?? Definitions.First(r => r.Id == id).Targets;
+
+    public static (uint Food, uint Medicine) HighestLevels(IEnumerable<ItemMetadata> items)
+    {
+        var list = items.ToList();
+        uint Highest(string category) => list.Where(m => string.Equals(m.UiCategoryName, category, StringComparison.OrdinalIgnoreCase))
+            .Select(m => m.ItemLevel).DefaultIfEmpty(0u).Max();
+        return (Highest("Meal"), Highest("Medicine"));
+    }
+
+    public static bool IsReview(CuratedTarget target) => target is CuratedTarget.GrandCompanyReview
+        or CuratedTarget.MarketReview or CuratedTarget.NpcSaleReview or CuratedTarget.DiscardReview;
+
+    public static IEnumerable<string> ResolveContainers(CuratedTarget target, CharacterInventoryState state, PlanningSettings settings)
+    {
+        var available = state.Containers.Select(c => c.Snapshot).Where(c => DesiredLayoutService.IsPlannerInventory(c, settings)).ToList();
+        var retainers = available.Where(c => c.Type == ContainerType.Retainer)
+            .OrderBy(c => c.RetainerId ?? ulong.MaxValue).ThenBy(c => c.ContainerId, StringComparer.Ordinal).ToList();
+        return target switch
+        {
+            CuratedTarget.MainInventory => available.Where(c => c.Type == ContainerType.PlayerInventory).Select(c => c.ContainerId),
+            CuratedTarget.Saddlebag => available.Where(c => c.Type == ContainerType.Saddlebag).Select(c => c.ContainerId),
+            CuratedTarget.PremiumSaddlebag => available.Where(c => c.Type == ContainerType.PremiumSaddlebag).Select(c => c.ContainerId),
+            CuratedTarget.LastRetainer => retainers.TakeLast(1).Select(c => c.ContainerId),
+            CuratedTarget.LastPaidRetainer => retainers.Where((c, i) => c.IsPaidRetainer ?? i >= 2).TakeLast(1).Select(c => c.ContainerId),
+            CuratedTarget.OldContentRetainer or CuratedTarget.FieldOperationsRetainer or CuratedTarget.FutureMarketRetainer
+                => settings.Curated.RetainerTargets.TryGetValue(target, out var id) && retainers.Any(c => c.ContainerId == id) ? [id] : [],
+            _ => [],
+        };
+    }
+}

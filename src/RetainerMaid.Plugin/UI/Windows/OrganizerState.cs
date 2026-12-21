@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
@@ -142,6 +143,8 @@ public sealed class InventoryCellViewModel
     public bool IsConsolidated { get; init; }
     public bool IsMovingOut { get; init; }
     public bool IsProposedNpcSale { get; init; }
+    public bool IsDisposalSuggested { get; init; }
+    public bool IsDiffMoved { get; init; }
     public bool IsDraggable { get; init; }
     public bool MatchesActiveFilter { get; init; } = true;
     public bool IsSearchHighlight { get; init; }
@@ -196,6 +199,8 @@ public sealed class OrganizerState
     private IMetadataService? _metadataService;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
     private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
+    private HashSet<string> _disposalSuggestionKeys = new(StringComparer.Ordinal);
+    private Dictionary<string, ContainerType> _containerTypes = new(StringComparer.Ordinal);
     private OwnershipAnalysisResult? _ownership;
     private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
     private IReadOnlyDictionary<string, StackLayoutOverride> _stackOverrides = new Dictionary<string, StackLayoutOverride>();
@@ -403,6 +408,7 @@ public sealed class OrganizerState
 
     public CharacterInventoryState? InventoryState => _state;
     public ReorganizationPlan? Plan => _plan;
+    public string GetItemName(uint itemId) => _metadataService?.GetItemMetadata(itemId)?.Name ?? $"Item #{itemId}";
     public IReadOnlyDictionary<string, string> ContainerDisplayNames
     {
         get
@@ -431,7 +437,8 @@ public sealed class OrganizerState
         OwnershipAnalysisResult? ownership,
         IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
         IReadOnlyDictionary<string, StackLayoutOverride> stackOverrides,
-        PlanningSettings planningSettings)
+        PlanningSettings planningSettings,
+        IReadOnlyList<AdvisoryRecommendation>? advisories = null)
     {
         if (_state?.CharacterContentId != state?.CharacterContentId)
             _unavailableRetainers.Clear();
@@ -441,6 +448,13 @@ public sealed class OrganizerState
         _metadataService = metadataService;
         _prices = prices;
         _dispositions = dispositions;
+        _containerTypes = (state?.Containers ?? []).ToDictionary(c => c.Snapshot.ContainerId,
+            c => c.Snapshot.Type, StringComparer.Ordinal);
+        _disposalSuggestionKeys = (advisories ?? [])
+            .Where(a => !a.IsDeferred && a.Category is AdvisoryCategory.NpcSale
+                or AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis)
+            .SelectMany(a => a.AffectedStacks.Select(s => s.SlotKey).Append(a.SlotKey))
+            .ToHashSet(StringComparer.Ordinal);
         _ownership = ownership;
         _itemOverrides = itemOverrides;
         _stackOverrides = stackOverrides;
@@ -679,6 +693,7 @@ public sealed class OrganizerState
 
         var supportedEntries = _state.Containers
             .Where(c => IsSupportedCabinetContainer(c.Snapshot))
+            .Where(c => _viewMode == OrganizerViewMode.Original || DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings))
             .OrderBy(c => GetContainerSortOrder(c.Snapshot))
             .ThenBy(c => c.Snapshot.DisplayName, StringComparer.Ordinal)
             .ToList();
@@ -723,6 +738,7 @@ public sealed class OrganizerState
                                    || c.IsConsolidated
                                    || c.IsMovingOut
                                    || c.IsProposedNpcSale
+                                   || c.IsDisposalSuggested
                                    || c.IsUserPinned);
                 if (!hasAnyChange && string.IsNullOrWhiteSpace(Filters.ContainerFilter))
                 {
@@ -998,6 +1014,10 @@ public sealed class OrganizerState
 
         var isNpcSale = placement?.ChangeKind == PlannedChangeKind.PlannedNpcSale
             || disposition?.Action == ItemDisposition.PrepareForNpcSale;
+        var isDisposalSuggested = isNpcSale || disposition?.Action == ItemDisposition.PrepareForMarketBoard
+            || _disposalSuggestionKeys.Contains(originKey);
+        var isDiffMoved = placement is not null
+            && !SameBroadInventory(placement.SourceContainerId, placement.TargetContainerId);
 
         var matchesFilter = EvaluateFilterMatch(
             stack,
@@ -1009,6 +1029,7 @@ public sealed class OrganizerState
             isConsolidated,
             isMovingOut,
             isNpcSale,
+            isDisposalSuggested,
             out var isSearchMatch);
 
         return new InventoryCellViewModel
@@ -1034,10 +1055,21 @@ public sealed class OrganizerState
             IsConsolidated = isConsolidated,
             IsMovingOut = isMovingOut,
             IsProposedNpcSale = isNpcSale,
+            IsDisposalSuggested = isDisposalSuggested,
+            IsDiffMoved = isDiffMoved,
             IsDraggable = isEditableContainer && visualKind == InventoryCellVisualKind.Occupied && !isProtected,
             MatchesActiveFilter = matchesFilter,
             IsSearchHighlight = isSearchMatch,
         };
+    }
+
+    private bool SameBroadInventory(string source, string target)
+    {
+        if (string.Equals(source, target, StringComparison.Ordinal)) return true;
+        return _containerTypes.TryGetValue(source, out var sourceType)
+            && _containerTypes.TryGetValue(target, out var targetType)
+            && sourceType is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag
+            && targetType is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag;
     }
 
     private bool EvaluateFilterMatch(
@@ -1050,6 +1082,7 @@ public sealed class OrganizerState
         bool isConsolidated,
         bool isMovingOut,
         bool isNpcSale,
+        bool isDisposalSuggested,
         out bool isSearchMatch)
     {
         isSearchMatch = false;
@@ -1123,7 +1156,7 @@ public sealed class OrganizerState
             return false;
         }
 
-        var changed = isNewlyAssigned || isConsolidated || isMovingOut || isNpcSale;
+        var changed = isNewlyAssigned || isConsolidated || isMovingOut || isDisposalSuggested;
         return Filters.MovementFilter switch
         {
             OrganizerMovementFilter.ChangedOnly => changed || isUserPinned,

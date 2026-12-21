@@ -251,6 +251,7 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var service = new DesiredLayoutService(repository: _repository);
         service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        service.KeepRemainingInPlace(now);
         var initialPlan = service.ReSort(now.AddMilliseconds(1)).UpdatedPlan!;
 
         // The user explicitly sorts before making a manual move.
@@ -333,6 +334,7 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var service = new DesiredLayoutService(repository: _repository);
         service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), settings, now);
+        service.KeepRemainingInPlace(now);
         service.SetStacksProtected(["retainer:1|RetainerPage1|5"], true, now.AddMilliseconds(10));
 
         // Manually place ZZZ first; regular refresh/navigation keeps it there.
@@ -377,6 +379,7 @@ public sealed class OrganizerInteractionTests : IDisposable
         };
         var service = new DesiredLayoutService(repository: _repository);
         service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+        service.KeepRemainingInPlace(now);
 
         // Dropping an item into a far slot leaves gaps in the planned grid.
         var move = service.TryMoveStacks(["retainer:1|RetainerPage1|0"], "retainer:1", 5, now.AddMilliseconds(10));
@@ -424,6 +427,7 @@ public sealed class OrganizerInteractionTests : IDisposable
         };
         var service = new DesiredLayoutService(repository: _repository);
         service.SynchronizeState(state, metadata, dispositions, EmptyItemOverrides(), new PlanningSettings(), now);
+        service.KeepRemainingInPlace(now);
 
         // User swaps ZZZ items so 201 is before 200.
         var move = service.TryMoveStacks(["retainer:1|RetainerPage1|1"], "retainer:1", 2, now.AddMilliseconds(10));
@@ -440,7 +444,7 @@ public sealed class OrganizerInteractionTests : IDisposable
     }
 
     [Fact]
-    public void NewPlanner_StartsAtCurrentInventoryUntilIntelligentOrganizationIsRequested()
+    public void NewPlanner_StartsEmptyAndCompletesOnlyAfterAllStacksAreAssigned()
     {
         var now = DateTimeOffset.UtcNow;
         var stacks = new[]
@@ -456,23 +460,32 @@ public sealed class OrganizerInteractionTests : IDisposable
             s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.MoveToFreeRetainer));
         var service = new DesiredLayoutService();
         var initial = service.SynchronizeState(state, MakeMetadata(), decisions, EmptyItemOverrides(), new PlanningSettings(), now);
-        var slots = PlannedSlotLayout.Compute(initial.Layout, state);
-        Assert.Equal(5, slots["player:inventory|Inventory1|5"]);
-        Assert.Equal(38, slots["player:inventory|Inventory2|3"]);
+        Assert.Empty(initial.Layout.Placements);
+        Assert.Equal(2, initial.UnassignedStackCount);
+        Assert.False(initial.IsComplete);
         Assert.Equal(0, initial.Layout.PhysicalMoveCount);
         Assert.Equal(0, initial.Layout.ConsolidationCount);
         Assert.Empty(initial.MoveGraph.Operations);
+
+        var moved = service.TryMoveStacks(["player:inventory|Inventory1|5"], "retainer:1", 0, now.AddMilliseconds(100));
+        Assert.True(moved.Accepted);
+        Assert.Equal(1, moved.UpdatedPlan!.UnassignedStackCount);
+        Assert.Empty(moved.UpdatedPlan.MoveGraph.Operations);
+        var kept = service.KeepRemainingInPlace(now.AddMilliseconds(200));
+        Assert.True(kept.Accepted);
+        Assert.True(kept.UpdatedPlan!.IsComplete);
 
         var organized = service.RecalculateProposal(now.AddSeconds(1));
         Assert.True(organized.Accepted);
         Assert.True(organized.UpdatedPlan!.Layout.PhysicalMoveCount > 0);
         var undone = service.Undo(now.AddSeconds(2));
-        Assert.Equal(0, undone.UpdatedPlan!.Layout.PhysicalMoveCount);
-        Assert.Equal(5, PlannedSlotLayout.Compute(undone.UpdatedPlan.Layout, state)["player:inventory|Inventory1|5"]);
+        Assert.Equal(kept.UpdatedPlan.Layout.PhysicalMoveCount, undone.UpdatedPlan!.Layout.PhysicalMoveCount);
+        Assert.True(undone.UpdatedPlan.IsComplete);
         service.Redo(now.AddSeconds(3));
         var reset = service.ResetToCurrentInventory(now.AddSeconds(4));
         Assert.Equal(0, reset.UpdatedPlan!.Layout.PhysicalMoveCount);
-        Assert.Equal(5, PlannedSlotLayout.Compute(reset.UpdatedPlan.Layout, state)["player:inventory|Inventory1|5"]);
+        Assert.Empty(reset.UpdatedPlan.Layout.Placements);
+        Assert.Equal(2, reset.UpdatedPlan.UnassignedStackCount);
     }
 
     [Fact]
@@ -493,6 +506,7 @@ public sealed class OrganizerInteractionTests : IDisposable
             s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.Keep));
         var service = new DesiredLayoutService();
         service.SynchronizeState(state, metadata, decisions, EmptyItemOverrides(), new PlanningSettings(), now);
+        service.KeepRemainingInPlace(now);
 
         var sorted = service.SortContainerByGameOrder("retainer:1", now.AddSeconds(1));
         Assert.True(sorted.Accepted);
@@ -573,6 +587,32 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.Contains(merge.UpdatedPlan!.Layout.Placements, p => p.ConsolidateIntoSlotKey is not null);
         var slots = PlannedSlotLayout.Compute(merge.UpdatedPlan.Layout, state);
         Assert.Equal(slots["retainer:1|RetainerPage1|1"], slots["retainer:1|RetainerPage1|0"]);
+    }
+
+    [Fact]
+    public void Wizard_ReducesToSelectedRetainers_AndReviewsTrashWithoutDisposal()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 2, now, [], 1),
+            MakeContainer("retainer:2", "Two", ContainerType.Retainer, 2, now, [], 2),
+            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now,
+                [MakeStack("retainer:3", "RetainerPage1", 0, 100, 1), MakeStack("retainer:3", "RetainerPage1", 1, 101, 1)], 3),
+        ]);
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:3|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.PrepareForNpcSale),
+        };
+        var groups = new Dictionary<string, HashSet<StorageGroup>>();
+        var overrides = new Dictionary<string, StackLayoutOverride>();
+        var reduced = PlannerWizard.Suggest(state, MakeMetadata(), new PlanningSettings(), decisions, overrides,
+            PlannerWizardGoal.ReduceRetainers, groups, new HashSet<string> { "retainer:1", "retainer:2" });
+        Assert.Empty(reduced.UnassignedKeys);
+        Assert.All(reduced.Destinations.Values, id => Assert.Contains(id, new[] { "retainer:1", "retainer:2" }));
+        var review = PlannerWizard.Suggest(state, MakeMetadata(), new PlanningSettings(), decisions, overrides,
+            PlannerWizardGoal.ReviewTrash, groups);
+        Assert.Equal(new[] { "retainer:3|RetainerPage1|0" }, review.TrashReviewKeys);
+        Assert.All(review.Destinations.Values, id => Assert.Equal("retainer:3", id));
     }
 
     private static StackLayoutOverride MakeSlotOverride(ItemStack stack, int slot) => new()

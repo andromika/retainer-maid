@@ -50,7 +50,7 @@ public sealed class OrganizerWindow
     private readonly Action _onScanRequested;
     private readonly Action _openOriginals;
     private readonly Action _publishDraft;
-    private readonly PlannerWizardPanel _wizard = new();
+    private readonly Action _openWizard;
     private bool _splitView;
 
     private bool _showFilterDrawer;
@@ -69,6 +69,7 @@ public sealed class OrganizerWindow
         Action onNavigateToExecution,
         Action onScanRequested,
         Action openOriginals,
+        Action openWizard,
         Action publishDraft)
     {
         _themeManager = themeManager;
@@ -84,6 +85,7 @@ public sealed class OrganizerWindow
         _onNavigateToExecution = onNavigateToExecution;
         _onScanRequested = onScanRequested;
         _openOriginals = openOriginals;
+        _openWizard = openWizard;
         _publishDraft = publishDraft;
     }
 
@@ -122,7 +124,7 @@ public sealed class OrganizerWindow
         ImGui.SameLine();
         ImGui.Checkbox("Split view", ref _splitView);
         ImGui.SameLine();
-        if (MaidButton.Secondary("Planning Wizard", theme)) _wizard.IsOpen = !_wizard.IsOpen;
+        if (MaidButton.Secondary("Planning Wizard", theme)) _openWizard();
         ImGui.SameLine();
         if (MaidButton.Small("Keep remaining in place", theme))
         {
@@ -130,13 +132,6 @@ public sealed class OrganizerWindow
             _organizerState.SetFeedback(result.Message, !result.Accepted);
             if (result.Accepted) _publishDraft();
         }
-        _wizard.Draw(_desiredLayout, _organizerState, theme, _publishDraft);
-        if (_splitView)
-        {
-            using var sources = ImRaii.Child("##PlannerSplitSources", new Vector2(0, 220f * s.Scale), true);
-            if (sources) OriginalInventoryWindow.DrawSources(_organizerState, theme, _assets, _gridCallbacks);
-        }
-
         // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
         DrawTopViewAndSearchStrip(plan, theme);
 
@@ -164,7 +159,26 @@ public sealed class OrganizerWindow
             + ImGui.GetTextLineHeightWithSpacing()
             + ImGui.GetFrameHeightWithSpacing()
             + (4f * s.Scale);
-        using (var cabinetScroll = ImRaii.Child("##OrganizerCabinetScroll", new Vector2(0, -footerReserve), false))
+        var splitHeight = MathF.Max(100f * s.Scale, ImGui.GetContentRegionAvail().Y - footerReserve);
+        var splitTable = _splitView && ImGui.BeginTable("##PlannerSplit", 2,
+            ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.Resizable | ImGuiTableFlags.BordersInnerV);
+        if (splitTable)
+        {
+            ImGui.TableNextColumn();
+            using (var sources = ImRaii.Child("##PlannerSplitSources", new Vector2(0, splitHeight), true))
+            {
+                if (sources)
+                {
+                    ImGui.TextColored(p.TextPrimary, "Original inventories");
+                    OriginalInventoryWindow.DrawSources(_organizerState, theme, _assets, _gridCallbacks);
+                }
+            }
+            ImGui.TableNextColumn();
+            ImGui.TextColored(p.TextPrimary, "Planner draft");
+        }
+        var cabinetChildSize = splitTable ? new Vector2(0, MathF.Max(60f * s.Scale, splitHeight - ImGui.GetTextLineHeightWithSpacing()))
+            : new Vector2(0, -footerReserve);
+        using (var cabinetScroll = ImRaii.Child("##OrganizerCabinetScroll", cabinetChildSize, splitTable))
         {
             if (cabinetScroll)
             {
@@ -261,6 +275,7 @@ public sealed class OrganizerWindow
                     18f * s.Scale);
             }
         }
+        if (splitTable) ImGui.EndTable();
 
         // 4. Persistent Summary Toolbar (Section 7.4)
         DrawSummaryToolbar(plan, theme);
@@ -612,11 +627,11 @@ public sealed class OrganizerWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        MaidBadge.Draw(FontAwesomeIcon.ArrowRight, "Moving Out", MaidColors.DiffMovingOut, theme);
+        MaidBadge.Draw(FontAwesomeIcon.ArrowRight, "Moved", MaidColors.DiffMovingOut, theme);
         ImGui.SameLine(0, 6f * s.Scale);
         MaidBadge.Draw(FontAwesomeIcon.Compress, "Consolidation", MaidColors.DiffConsolidation, theme);
         ImGui.SameLine(0, 6f * s.Scale);
-        MaidBadge.Draw(FontAwesomeIcon.Coins, "Proposed NPC Sale", MaidColors.DiffNpcSale, theme);
+        MaidBadge.Draw(FontAwesomeIcon.Coins, "GC / Sell / Desynth", MaidColors.DiffNpcSale, theme);
         ImGui.SameLine(0, 6f * s.Scale);
         MaidBadge.Draw(FontAwesomeIcon.Star, "Newly Assigned", MaidColors.DiffNewlyAssigned, theme);
         ImGui.SameLine(0, 6f * s.Scale);

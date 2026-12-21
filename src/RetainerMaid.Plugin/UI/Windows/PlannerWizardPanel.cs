@@ -27,13 +27,14 @@ public sealed class PlannerWizardPanel
         var goalIndex = (int)_goal;
         if (ImGui.Combo("Goal", ref goalIndex, goals, goals.Length))
         {
-            _goal = (PlannerWizardGoal)goalIndex; _chooseTypes = false; _suggestion = null;
+            _goal = (PlannerWizardGoal)goalIndex; _chooseTypes = false; _suggestion = null; _retained.Clear();
         }
         var inventories = planner.PlannerInventories;
         var retainers = inventories.Where(c => c.Type == ContainerType.Retainer)
             .OrderBy(c => c.DisplayName, StringComparer.Ordinal).ToList();
         if (_goal == PlannerWizardGoal.ReduceRetainers)
         {
+            _retained.IntersectWith(retainers.Select(c => c.ContainerId));
             if (retainers.Count < 2)
             {
                 ImGui.TextWrapped("At least two available retainers are required for this goal.");
@@ -93,7 +94,7 @@ public sealed class PlannerWizardPanel
             var keys = _suggestion.TrashReviewKeys.ToHashSet(StringComparer.Ordinal);
             foreach (var stack in state.InventoryState?.Containers.SelectMany(c => c.Snapshot.Items) ?? [])
                 if (keys.Contains($"{stack.ContainerId}|{stack.SubContainerKey}|{stack.SlotIndex}"))
-                    ImGui.TextUnformatted($"Item #{stack.ItemId} × {stack.Quantity}");
+                    ImGui.TextUnformatted($"{state.GetItemName(stack.ItemId)} × {stack.Quantity}");
             ImGui.TextWrapped("Trash suggestions require review. Nothing is sold or discarded by this wizard.");
         }
         else

@@ -56,6 +56,18 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         var distinctIds = allSlots.Select(s => s.Item.ItemId).Distinct().ToList();
         var metadataById = metadataService.GetItemMetadataBatch(distinctIds);
+        var levels = CuratedArrangementRules.HighestLevels(metadataById.Values);
+        var itemCounts = allSlots.GroupBy(s => s.Item.ItemId).ToDictionary(g => g.Key, g => g.Count());
+        var curatedTargets = CuratedArrangementRules.Definitions.ToDictionary(r => r.Id, r =>
+        {
+            var ids = new List<string>();
+            foreach (var target in CuratedArrangementRules.Targets(r.Id, settings.Curated))
+            {
+                if (CuratedArrangementRules.IsReview(target)) break;
+                ids.AddRange(CuratedArrangementRules.ResolveContainers(target, state, settings));
+            }
+            return ids.Distinct(StringComparer.Ordinal).ToList();
+        }, StringComparer.Ordinal);
         var housingByRetainer = allSlots
             .Where(s => s.Entry.Snapshot.Type == ContainerType.Retainer
                 && metadataById.TryGetValue(s.Item.ItemId, out var m)
@@ -132,6 +144,12 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 stackOverride = candidateStackOv;
             }
             metadataById.TryGetValue(slot.Item.ItemId, out var itemMeta);
+            var ownedGlam = itemCounts.GetValueOrDefault(slot.Item.ItemId) > 1
+                || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
+                || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+            var curatedId = itemMeta is null ? null : CuratedArrangementRules.Match(
+                itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam);
+            var curated = curatedId is null ? null : curatedTargets[curatedId];
 
             var dispAction = decision?.Action ?? ItemDisposition.Unknown;
             var heuristicResult = itemMeta is null
@@ -224,7 +242,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
             var isHousing = itemMeta is not null && StorageGroupResolver.Resolve(slot.Item.ItemId, itemMeta.Name,
                 itemMeta.UiCategoryName, itemMeta.IsEquippable, settings.StorageGroups, itemMeta.SearchCategoryName) == StorageGroup.Housing;
-            if (isStaticDisposition && !hasValidPin && !isHousing
+            if (isStaticDisposition && !hasValidPin && !isHousing && curated is null
                 && !(hasDifferentHeuristicReceiver && heuristicResult?.HardLocked != true))
             {
                 placements[slot.SlotKey] = new PlannedItemPlacement
@@ -256,7 +274,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 hasValidPin ? stackOverride?.PreferredTargetLinearSlot : null,
                 usageProfile,
                 heuristicCategoryId,
-                heuristicCategoryName));
+                heuristicCategoryName,
+                curated));
         }
 
         var slotsFreedByConsolidation = 0;
@@ -767,6 +786,10 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             return [pinned.ContainerId];
         }
 
+        if (slot.CuratedTargets is { } curated)
+            return curated.Where(id => containers.TryGetValue(id, out var c) && c.Tier != StorageTier.Excluded)
+                .Append(slot.Container.ContainerId).Distinct(StringComparer.Ordinal).ToList();
+
         var disp = slot.Decision?.Action ?? ItemDisposition.Keep;
         var uiCat = NormalizeCategory(slot.Metadata?.UiCategoryName);
         var storageGroup = StorageGroupResolver.Resolve(slot.Slot.Item.ItemId, slot.Metadata?.Name, slot.Metadata?.UiCategoryName, slot.Metadata?.IsEquippable == true, settings.StorageGroups, slot.Metadata?.SearchCategoryName);
@@ -975,6 +998,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             return string.Equals(slot.Container.ContainerId, slot.PinnedContainerId, StringComparison.Ordinal);
         }
 
+        if (slot.CuratedTargets is not null)
+            return string.Equals(slot.Container.ContainerId, candidates[0], StringComparison.Ordinal);
+
         var currentTier = slot.Container.Tier;
         var primaryTier = containers[candidates[0]].Tier;
 
@@ -1072,7 +1098,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         int? PreferredTargetLinearSlot,
         ItemUsageProfile? UsageProfile,
         string HeuristicCategoryId,
-        string HeuristicCategoryName);
+        string HeuristicCategoryName,
+        IReadOnlyList<string>? CuratedTargets);
 
     private static PlayerStorageProfile BuildHeuristicProfile(CharacterInventoryState state)
     {
