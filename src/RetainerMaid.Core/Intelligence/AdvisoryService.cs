@@ -124,7 +124,6 @@ public sealed class AdvisoryService
                             var action = review switch
                             {
                                 CuratedTarget.GrandCompanyReview => "Review GC turn-in",
-                                CuratedTarget.MarketReview => "Review market sale",
                                 CuratedTarget.NpcSaleReview => "Review NPC sale",
                                 _ => "Review discard",
                             };

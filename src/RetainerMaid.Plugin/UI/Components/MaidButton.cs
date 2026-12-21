@@ -50,11 +50,11 @@ public static class MaidButton
         return ImGui.Button(label, size);
     }
 
-    public static bool Small(string label, MaidTheme theme, bool active = false)
+    public static bool Small(string label, MaidTheme theme, bool active = false, Vector2? framePadding = null)
     {
         var p = theme.Palette;
         var s = theme.Style.Scale;
-        var padding = new Vector2(8f * s, 4f * s);
+        var padding = framePadding ?? new Vector2(8f * s, 4f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         
         if (!active)
@@ -101,13 +101,18 @@ public static class MaidButton
     /// <summary>
     /// Icon-only button using Dalamud's FontAwesome icon font (never a default-font emoji glyph).
     /// </summary>
-    public static bool Icon(FontAwesomeIcon icon, MaidTheme theme, string id, string? tooltip = null, bool active = false)
+    public static bool Icon(FontAwesomeIcon icon, MaidTheme theme, string id, string? tooltip = null, bool active = false, Vector2? framePadding = null)
     {
         bool clicked;
+        var s = theme.Style.Scale;
         ImGui.PushFont(UiBuilder.IconFont);
         try
         {
-            clicked = Small($"{MaidIcon.Glyph(icon)}##{id}", theme, active);
+            var padding = framePadding ?? new Vector2(8f * s, 4f * s);
+            var glyph = MaidIcon.Glyph(icon);
+            var glyphSize = ImGui.CalcTextSize(glyph);
+            var side = MathF.Max(glyphSize.X + (padding.X * 2f), glyphSize.Y + (padding.Y * 2f));
+            clicked = SmallSized($"{glyph}##{id}", theme, new Vector2(side, side), active, padding);
         }
         finally
         {
@@ -194,10 +199,10 @@ public static class MaidButton
         return clicked;
     }
 
-    private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active)
+    private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active, Vector2? framePadding = null)
     {
         var s = theme.Style.Scale;
-        var padding = new Vector2(8f * s, 4f * s);
+        var padding = framePadding ?? new Vector2(8f * s, 4f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         
         if (!active)
