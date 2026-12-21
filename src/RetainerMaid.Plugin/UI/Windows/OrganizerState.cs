@@ -489,6 +489,41 @@ public sealed class OrganizerState
     public bool IsDragActive => DraggingSlotKeys.Count > 0;
     public string? DragCandidateSlotKey { get; set; }
     public System.Numerics.Vector2 DragCandidateStartPos { get; set; }
+    public string? PendingSingleSelectSlotKey { get; set; }
+    public bool IsBoxSelectCandidate { get; set; }
+    public bool IsBoxSelecting { get; set; }
+    public System.Numerics.Vector2 BoxSelectStartPos { get; set; }
+    public System.Numerics.Vector2 BoxSelectCurrentPos { get; set; }
+    public bool BoxSelectAdditive { get; set; }
+    public HashSet<string> BoxSelectBaseKeys { get; } = new(StringComparer.Ordinal);
+    private readonly List<(string SlotKey, System.Numerics.Vector2 Min, System.Numerics.Vector2 Max)> _renderedSelectableCells = [];
+
+    public void BeginBoxSelectFrame() => _renderedSelectableCells.Clear();
+
+    public void RegisterRenderedSelectableCell(string slotKey, System.Numerics.Vector2 min, System.Numerics.Vector2 max)
+        => _renderedSelectableCells.Add((slotKey, min, max));
+
+    public void UpdateBoxSelect(System.Numerics.Vector2 mousePos)
+    {
+        BoxSelectCurrentPos = mousePos;
+        var min = System.Numerics.Vector2.Min(BoxSelectStartPos, BoxSelectCurrentPos);
+        var max = System.Numerics.Vector2.Max(BoxSelectStartPos, BoxSelectCurrentPos);
+        SelectedSlotKeys.Clear();
+        if (BoxSelectAdditive)
+        {
+            foreach (var key in BoxSelectBaseKeys)
+            {
+                SelectedSlotKeys.Add(key);
+            }
+        }
+        foreach (var (slotKey, cellMin, cellMax) in _renderedSelectableCells)
+        {
+            if (cellMax.X >= min.X && cellMin.X <= max.X && cellMax.Y >= min.Y && cellMin.Y <= max.Y)
+            {
+                SelectedSlotKeys.Add(slotKey);
+            }
+        }
+    }
 
     public HashSet<string> CollapsedContainerIds { get; } = new(StringComparer.Ordinal);
     private readonly HashSet<string> _unavailableRetainers = new(StringComparer.Ordinal);

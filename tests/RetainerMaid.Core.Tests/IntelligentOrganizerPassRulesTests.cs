@@ -734,6 +734,399 @@ public sealed class IntelligentOrganizerPassRulesTests
         Assert.Equal("Market Staging & Materia", marketMateriaDesc);
     }
 
+    [Fact]
+    public void Relics_MoveOutOfArmouryUnlessGearsetLocked_PrioritizePremiumSaddleThenRegularSaddle()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Manderville Sword", UiCategoryName = "Gladiator's Arm", IsEquippable = true, Rarity = 4, EquipLevel = 90 },
+            [2] = new() { ItemId = 2, Name = "Anima Bow", UiCategoryName = "Archer's Arm", IsEquippable = true, Rarity = 4, EquipLevel = 60 },
+            [3] = new() { ItemId = 3, Name = "Zodiac Axe", UiCategoryName = "Marauder's Arm", IsEquippable = true, Rarity = 4, EquipLevel = 50 },
+            [4] = new() { ItemId = 4, Name = "Random Trinket", UiCategoryName = "Miscellany", StackSize = 99 },
+        });
+
+        // Case 1: Premium Saddlebag available (capacity 2 at maxUtil=1.0, holding 1 non-relic trinket).
+        // Item 1 (gearset-locked in Armoury) stays in Armoury; Item 2 (unlocked in Armoury) and Item 3 (in retainer:1)
+        // both move together into Premium Saddlebag, evicting Random Trinket to retainer:1.
+        var armLockedKey = OwnershipAssessment.MakeSlotKey("player:armoury", "ArmoryMainHand", 0);
+        var stateWithPremium = MakeState(now, [
+            MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, 50, now, [
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryMainHand", SlotIndex = 0, ItemId = 1, Quantity = 1, Flags = ItemFlags.Relic, IdentityKey = "inst:1:0" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryMainHand", SlotIndex = 1, ItemId = 2, Quantity = 1, Flags = ItemFlags.Relic, IdentityKey = "inst:2:1" },
+            ]),
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 10, now, []),
+            MakeContainer("player:premium_saddlebag", "Premium Saddlebag", ContainerType.PremiumSaddlebag, 2, now, [
+                MakeStack("player:premium_saddlebag", 0, 4),
+            ]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 3),
+            ], retainerId: 1),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        var gearsetLocked = new HashSet<string>(StringComparer.Ordinal) { armLockedKey };
+        var layoutPremium = _planner.GenerateLayout(
+            stateWithPremium, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(),
+            settings, now, gearsetLockedSlotKeys: gearsetLocked);
+
+        Assert.Equal("player:armoury", layoutPremium.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("player:premium_saddlebag", layoutPremium.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("player:premium_saddlebag", layoutPremium.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        Assert.Equal("retainer:1", layoutPremium.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+
+        // Case 2: No Premium Saddlebag -> unlocked Relics fall back to Regular Saddlebag together.
+        var stateNoPremium = MakeState(now, [
+            MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, 50, now, [
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryMainHand", SlotIndex = 0, ItemId = 1, Quantity = 1, Flags = ItemFlags.Relic, IdentityKey = "inst:1:0" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryMainHand", SlotIndex = 1, ItemId = 2, Quantity = 1, Flags = ItemFlags.Relic, IdentityKey = "inst:2:1" },
+            ]),
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 10, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 3),
+            ], retainerId: 1),
+        ]);
+
+        var layoutRegular = _planner.GenerateLayout(
+            stateNoPremium, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(),
+            settings, now, gearsetLockedSlotKeys: gearsetLocked);
+
+        Assert.Equal("player:armoury", layoutRegular.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("player:saddlebag", layoutRegular.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("player:saddlebag", layoutRegular.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+    }
+
+    [Fact]
+    public void BlueWeaponsAndNonGlamGear_AndUntradableGlam_EachConsolidateTogetherAmongRetainers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Augmented Quetzalli Blade", UiCategoryName = "Gladiator's Arm", IsEquippable = true, Rarity = 3, EquipLevel = 100 },
+            [2] = new() { ItemId = 2, Name = "Augmented Quetzalli Cuirass", UiCategoryName = "Body", IsEquippable = true, Rarity = 3, EquipLevel = 100 },
+            [3] = new() { ItemId = 3, Name = "Augmented Quetzalli Greaves", UiCategoryName = "Feet", IsEquippable = true, Rarity = 3, EquipLevel = 100 },
+            [10] = new() { ItemId = 10, Name = "Bound Event Jacket", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 1, IsUntradable = true },
+            [11] = new() { ItemId = 11, Name = "Bound Event Boots", UiCategoryName = "Feet", IsEquippable = true, Rarity = 1, EquipLevel = 1, IsUntradable = true },
+            [12] = new() { ItemId = 12, Name = "Bound Event Hat", UiCategoryName = "Head", IsEquippable = true, Rarity = 1, EquipLevel = 1, IsUntradable = true },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 10),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 3),
+                MakeStack("retainer:2", 1, 11),
+                MakeStack("retainer:2", 2, 12),
+            ], retainerId: 2),
+        ]);
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        var blueTargets = layout.Placements
+            .Where(p => p.OriginalStack.ItemId is 1 or 2 or 3)
+            .Select(p => p.TargetContainerId)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        Assert.Single(blueTargets);
+
+        var untradableGlamTargets = layout.Placements
+            .Where(p => p.OriginalStack.ItemId is 10 or 11 or 12)
+            .Select(p => p.TargetContainerId)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        Assert.Single(untradableGlamTargets);
+    }
+
+    [Fact]
+    public void ArmouryAccessories_NonGearsetNonSpecial_MoveOutToInventory3ForGcDesynthOrNpc_WhileSpecialAndXpStay()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            // Should be removed from Armoury -> Main Inventory (Inventory 3+)
+            [1] = new() { ItemId = 1, Name = "Dungeon Fending Earrings", UiCategoryName = "Earrings", IsEquippable = true, Rarity = 2, EquipLevel = 90, DesynthLevel = 650, VendorSellPrice = 300 },
+            [2] = new() { ItemId = 2, Name = "Mythril Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 1, EquipLevel = 35, DesynthLevel = 35, VendorSellPrice = 100 },
+            [3] = new() { ItemId = 3, Name = "Copper Wristlets", UiCategoryName = "Bracelets", IsEquippable = true, Rarity = 1, EquipLevel = 10, DesynthLevel = 0, VendorSellPrice = 50 },
+            // Must STAY in Armoury Chest
+            [10] = new() { ItemId = 10, Name = "Gearset Raid Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 3, EquipLevel = 100, VendorSellPrice = 400 },
+            [11] = new() { ItemId = 11, Name = "Azeyma's Earring", UiCategoryName = "Earrings", IsEquippable = true, Rarity = 2, EquipLevel = 1, VendorSellPrice = 0 },
+            [12] = new() { ItemId = 12, Name = "Brand-new Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 2, EquipLevel = 1, VendorSellPrice = 0 },
+            [13] = new() { ItemId = 13, Name = "Cassie's Earrings", UiCategoryName = "Earrings", IsEquippable = true, Rarity = 2, EquipLevel = 70, VendorSellPrice = 500 },
+            [14] = new() { ItemId = 14, Name = "Bozjan Earring", UiCategoryName = "Earrings", IsEquippable = true, Rarity = 2, EquipLevel = 80, VendorSellPrice = 500 },
+            [15] = new() { ItemId = 15, Name = "Occult Crescent Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 2, EquipLevel = 100, VendorSellPrice = 500 },
+        });
+
+        var gearsetKey = OwnershipAssessment.MakeSlotKey("player:armoury", "ArmoryRings", 3);
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, 50, now, [
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryEar", SlotIndex = 0, ItemId = 1, Quantity = 1, IdentityKey = "inst:1:0" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryRings", SlotIndex = 1, ItemId = 2, Quantity = 1, IdentityKey = "inst:2:1" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryWrist", SlotIndex = 2, ItemId = 3, Quantity = 1, IdentityKey = "inst:3:2" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryRings", SlotIndex = 3, ItemId = 10, Quantity = 1, IdentityKey = "inst:10:3" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryEar", SlotIndex = 4, ItemId = 11, Quantity = 1, IdentityKey = "inst:11:4" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryRings", SlotIndex = 5, ItemId = 12, Quantity = 1, IdentityKey = "inst:12:5" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryEar", SlotIndex = 6, ItemId = 13, Quantity = 1, IdentityKey = "inst:13:6" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryEar", SlotIndex = 7, ItemId = 14, Quantity = 1, IdentityKey = "inst:14:7" },
+                new ItemStack { ContainerId = "player:armoury", SubContainerKey = "ArmoryRings", SlotIndex = 8, ItemId = 15, Quantity = 1, IdentityKey = "inst:15:8" },
+            ]),
+        ]);
+
+        var layout = _planner.GenerateLayout(
+            state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(),
+            new PlanningSettings(), now, gearsetLockedSlotKeys: new HashSet<string>(StringComparer.Ordinal) { gearsetKey });
+        var slots = PlannedSlotLayout.Compute(layout, state, metadata);
+
+        // Disposable non-gearset accessories move out to Main Inventory (Inventory 3+, slot >= 70) with most-valuable disposal reason
+        var pGc = layout.Placements.Single(p => p.OriginalStack.ItemId == 1);
+        var pDesynth = layout.Placements.Single(p => p.OriginalStack.ItemId == 2);
+        var pNpc = layout.Placements.Single(p => p.OriginalStack.ItemId == 3);
+
+        foreach (var pl in new[] { pGc, pDesynth, pNpc })
+        {
+            Assert.Equal("player:inventory", pl.TargetContainerId);
+            Assert.True(pl.StageInInventory3Plus);
+            Assert.True(slots[PlannedSlotLayout.KeyOf(pl)] >= 70);
+        }
+        Assert.Contains("Grand Company", pGc.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("desynthesis", pDesynth.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("NPC sale", pNpc.Reason, StringComparison.OrdinalIgnoreCase);
+
+        // Gearset-locked, XP, Cassie, Bozjan, and Occult accessories all stay in Armoury Chest
+        foreach (var stayId in new uint[] { 10, 11, 12, 13, 14, 15 })
+        {
+            Assert.Equal("player:armoury", layout.Placements.Single(p => p.OriginalStack.ItemId == stayId).TargetContainerId);
+        }
+    }
+
+    [Fact]
+    public void RefinementPass_ConsolidatesReagentsClothAndMetalsIntoMaterialsRetainer_EvenWithCrafterRolesAndVacatedRelicSlots()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Iron Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Steel Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Mythril Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Alumen", UiCategoryName = "Reagent", IsCraftingIngredient = true, StackSize = 999 },
+            [5] = new() { ItemId = 5, Name = "Natron", UiCategoryName = "Reagent", IsCraftingIngredient = true, StackSize = 999 },
+            [6] = new() { ItemId = 6, Name = "Linen Cloth", UiCategoryName = "Cloth", IsCraftingIngredient = true, StackSize = 999 },
+            [7] = new() { ItemId = 7, Name = "Woolen Cloth", UiCategoryName = "Cloth", IsCraftingIngredient = true, StackSize = 999 },
+            [8] = new() { ItemId = 8, Name = "Zodiac Axe", UiCategoryName = "Marauder's Arm", IsEquippable = true, Rarity = 4, EquipLevel = 50 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:premium_saddlebag", "Premium Saddlebag", ContainerType.PremiumSaddlebag, 10, now, []),
+            MakeContainer("retainer:1", "Materials 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 3),
+                MakeStack("retainer:1", 3, 8), // Relic moves to Premium Saddlebag in 7d
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Reagents Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 4),
+                MakeStack("retainer:2", 1, 5),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Cloth Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:3", 0, 6),
+                MakeStack("retainer:3", 1, 7),
+            ], retainerId: 3),
+        ]);
+
+        // Simulate CrafterGatherer preset where every retainer has PrepareForMarketBoard in PreferredDispositions
+        var settings = new PlanningSettings();
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Crafting Metals & Lumber",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.CraftingMetals, StorageGroup.Lumber],
+            PreferredDispositions = [ItemDisposition.MoveToFreeRetainer, ItemDisposition.PrepareForMarketBoard],
+        };
+        settings.RetainerRoles["retainer:2"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:2",
+            RoleName = "Alchemy & Reagents",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.Reagents],
+            PreferredDispositions = [ItemDisposition.MoveToFreeRetainer, ItemDisposition.PrepareForMarketBoard],
+        };
+        settings.RetainerRoles["retainer:3"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:3",
+            RoleName = "Cloth & Leather",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.ClothAndLeather],
+            PreferredDispositions = [ItemDisposition.MoveToFreeRetainer, ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        // Relic moves to Premium Saddlebag; ALL metals, reagents, and cloth consolidate together into retainer:1!
+        Assert.Equal("player:premium_saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 8).TargetContainerId);
+        foreach (var matId in new uint[] { 1, 2, 3, 4, 5, 6, 7 })
+        {
+            Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == matId).TargetContainerId);
+        }
+    }
+
+    [Fact]
+    public void DuckBones_AlwaysGoTogetherWithAllaganPlatinum_WhereverItIs()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Allagan Platinum Piece", UiCategoryName = "Miscellany", IsMarketProhibited = true, VendorSellPrice = 10000, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Duck Bones", UiCategoryName = "Miscellany", IsMarketProhibited = true, VendorSellPrice = 200, StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 2), // Duck Bones starts in retainer:1
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1), // Allagan Platinum Piece pinned in retainer:2
+            ], retainerId: 2),
+        ]);
+
+        var overrides = new Dictionary<uint, UserItemOverride>
+        {
+            [1] = new() { ItemId = 1, PinnedContainerId = "retainer:2" },
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), overrides, new PlanningSettings(), now);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+    }
+
+    [Fact]
+    public void RefinementPass_EvictsNonCraftingItemsFromPrimaryMaterialsRetainerToFitReagentsAndCloth()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Iron Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Steel Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Random Hat", UiCategoryName = "Head", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+            [4] = new() { ItemId = 4, Name = "Alumen", UiCategoryName = "Reagent", IsCraftingIngredient = true, StackSize = 999 },
+            [5] = new() { ItemId = 5, Name = "Linen Cloth", UiCategoryName = "Cloth", IsCraftingIngredient = true, StackSize = 999 },
+        });
+
+        // retainer:1 (cap 4 at maxUtil=1.0) holds 2 metals + 1 non-crafting hat (only 1 free slot left).
+        // retainer:2 holds 1 reagent + 1 cloth (2 crafting mats -> needs 2 slots in retainer:1).
+        // Pass 7g evicts Random Hat from retainer:1 to retainer:2 so BOTH Alumen and Linen Cloth join Metals in retainer:1!
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Materials Retainer", ContainerType.Retainer, 4, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 3),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Other Retainer", ContainerType.Retainer, 10, now, [
+                MakeStack("retainer:2", 0, 4),
+                MakeStack("retainer:2", 1, 5),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        foreach (var matId in new uint[] { 1, 2, 4, 5 })
+        {
+            Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == matId).TargetContainerId);
+        }
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+    }
+
+    [Fact]
+    public void Totems_NeverEndUpSeparated_EvenWithStrictCategoryShareCapAndFullRetainerEviction()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [2] = new() { ItemId = 2, Name = "Zoraal Ja Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [3] = new() { ItemId = 3, Name = "Eternal Queen Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [4] = new() { ItemId = 4, Name = "Holoblade", UiCategoryName = "Miscellany", IsNormalRaidNonDyeableExchange = true, StackSize = 99 },
+            [10] = new() { ItemId = 10, Name = "Random Hat 1", UiCategoryName = "Head", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+            [11] = new() { ItemId = 11, Name = "Random Hat 2", UiCategoryName = "Head", IsEquippable = true, EquipLevel = 1, StackSize = 1 },
+        });
+
+        // retainer:1 (cap 4 at maxUtil=1.0, strict MaxCategoryShare = 0.25) holds 2 totems + 2 hats (full!).
+        // retainer:2 (cap 10) holds 2 more totems (including low-importance normal raid exchange).
+        // Pass 7i + MaxCategoryShare bypass MUST keep ALL 4 totems together in a single retainer (evicting hats if needed).
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 4, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 10),
+                MakeStack("retainer:1", 3, 11),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, now, [
+                MakeStack("retainer:2", 0, 3),
+                MakeStack("retainer:2", 1, 4),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Totems",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            MaxUtilization = 1.0,
+            MaxCategoryShare = 0.25,
+            PreferredStorageGroups = [StorageGroup.BattleTotems],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        var totemTargets = layout.Placements
+            .Where(p => p.OriginalStack.ItemId is 1 or 2 or 3 or 4)
+            .Select(p => p.TargetContainerId)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        Assert.Single(totemTargets);
+        Assert.Equal("retainer:1", totemTargets[0]);
+    }
+
+    [Fact]
+    public void Materia_IsNeverOffLimits_EvenWithIndisposableOrOffLimitsOverride()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Savage Aim Materia XII", UiCategoryName = "Materia", IsIndisposable = true, StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1, qty: 10),
+            ], retainerId: 1),
+        ]);
+
+        var overrides = new Dictionary<uint, UserItemOverride>
+        {
+            [1] = new() { ItemId = 1, IsOffLimits = true, ForcedDisposition = ItemDisposition.OffLimits },
+        };
+
+        var decisions = new DispositionService(new ClassificationService()).EvaluateInventory(
+            state,
+            metadata,
+            new Dictionary<uint, RetainerMaid.Core.MarketData.MarketPriceEvaluation>(),
+            ownership: null,
+            overrides: overrides,
+            settings: new RetainerMaid.Core.Configuration.RuleSettings());
+
+        var decision = Assert.Single(decisions).Value;
+        Assert.NotEqual(ItemDisposition.OffLimits, decision.Action);
+        Assert.DoesNotContain(ClassificationTags.OffLimits, decision.Classification.Tags);
+        Assert.DoesNotContain(ClassificationTags.Protected, decision.Classification.Tags);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, ItemDisposition action) => new()
     {
         ItemId = itemId,

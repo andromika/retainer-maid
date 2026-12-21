@@ -42,6 +42,9 @@ public sealed class CuratedArrangementRulesTests
         Assert.Equal("staple-items", Match(Meta("Grade 8 Dark Matter", "Other")));
         Assert.Equal("staple-items", Match(Meta("Superior Spiritbond Potion", "Medicine", 620)));
         Assert.Null(Match(Meta("Grade 7 Dark Matter", "Other")));
+        Assert.Equal("potsherds", Match(Meta("Gelmorran Potsherd", "Miscellany")));
+        Assert.Equal("potsherds", Match(Meta("Empyrean Potsherd", "Miscellany")));
+        Assert.Equal([CuratedTarget.Saddlebag], CuratedArrangementRules.Targets("potsherds", settings));
         Assert.Equal("deep-pots", Match(Meta("Sustaining Potion", "Medicine", 620)));
         Assert.Equal("top-food", Match(Meta("Meal", "Meal", 600)));
         Assert.Null(Match(Meta("Older Meal", "Meal", 590)));

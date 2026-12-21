@@ -567,6 +567,151 @@ public static class PlannerWizard
                 free[target.ContainerId]--;
             if (meta?.IsUnique == true) unique[target.ContainerId].Add(stack.ItemId);
         }
+
+        // Final refinement in PlannerWizard: consolidate crafting materials into the target retainer holding
+        // the most crafting materials when space allows, and keep Duck Bones with Allagan Platinum.
+        if (goal != PlannerWizardGoal.ReviewTrash)
+        {
+            static bool IsCraftingMat(ItemMetadata? m, StorageGroup g)
+                => !StorageGroupResolver.IsChocoboFood(m)
+                    && (StorageGroupResolver.IsCraftingMaterialGroup(g)
+                        || m?.IsCraftingIngredient == true
+                        || m?.UiCategoryName is "Stone" or "Metal" or "Lumber" or "Cloth" or "Leather" or "Bone" or "Reagent" or "Ingredient" or "Part" or "Parts" or "Catalyst");
+
+            var targetRetainerIds = targetRetainers.Select(r => r.ContainerId).ToHashSet(StringComparer.Ordinal);
+            var craftingCountsByRetainer = targetRetainers.ToDictionary(r => r.ContainerId, _ => 0, StringComparer.Ordinal);
+            foreach (var e in activeEnriched)
+            {
+                if (!IsCraftingMat(e.Meta, e.Group)) continue;
+                if (destinations.TryGetValue(e.Key, out var destId) && craftingCountsByRetainer.ContainsKey(destId))
+                {
+                    craftingCountsByRetainer[destId]++;
+                }
+            }
+
+            var primaryMatId = targetRetainers
+                .Where(r => craftingCountsByRetainer[r.ContainerId] > 0)
+                .OrderByDescending(r => craftingCountsByRetainer[r.ContainerId])
+                .ThenByDescending(r => free[r.ContainerId])
+                .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                .Select(r => r.ContainerId)
+                .FirstOrDefault();
+
+            if (primaryMatId is not null)
+            {
+                var outsideCrafting = activeEnriched
+                    .Where(e => !e.Locked && e.Curated is null && !e.IsImmediateSale
+                        && IsCraftingMat(e.Meta, e.Group)
+                        && destinations.TryGetValue(e.Key, out var destId)
+                        && !string.Equals(destId, primaryMatId, StringComparison.Ordinal)
+                        && targetRetainerIds.Contains(destId))
+                    .ToList();
+
+                foreach (var kindGroup in outsideCrafting
+                    .GroupBy(e => e.CohesionKey ?? e.Meta?.UiCategoryName ?? "Crafting", StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(g => g.Count()))
+                {
+                    var members = kindGroup.ToList();
+                    if (free[primaryMatId] < members.Count) continue;
+                    if (members.Any(m => m.Meta?.IsUnique == true && unique[primaryMatId].Contains(m.Stack.ItemId))) continue;
+                    foreach (var m in members)
+                    {
+                        var oldId = destinations[m.Key];
+                        free[oldId]++;
+                        if (m.Meta?.IsUnique == true) unique[oldId].Remove(m.Stack.ItemId);
+                        destinations[m.Key] = primaryMatId;
+                        free[primaryMatId]--;
+                        if (m.Meta?.IsUnique == true) unique[primaryMatId].Add(m.Stack.ItemId);
+                    }
+                }
+            }
+
+            var allaganDest = enriched
+                .Where(e => e.Meta?.Name.Contains("Allagan Platinum Piece", StringComparison.OrdinalIgnoreCase) == true
+                    && destinations.ContainsKey(e.Key))
+                .Select(e => destinations[e.Key])
+                .FirstOrDefault()
+                ?? enriched
+                    .Where(e => StorageGroupResolver.IsAllaganGilPiece(e.Meta) && destinations.ContainsKey(e.Key))
+                    .Select(e => destinations[e.Key])
+                    .FirstOrDefault();
+
+            if (allaganDest is not null && free.ContainsKey(allaganDest))
+            {
+                foreach (var e in enriched)
+                {
+                    if (e.Locked || e.Meta?.Name.Contains("Duck Bones", StringComparison.OrdinalIgnoreCase) != true) continue;
+                    if (!destinations.TryGetValue(e.Key, out var oldId) || string.Equals(oldId, allaganDest, StringComparison.Ordinal)) continue;
+                    if (free[allaganDest] <= 0) break;
+                    if (e.Meta.IsUnique && unique[allaganDest].Contains(e.Stack.ItemId)) continue;
+                    free[oldId]++;
+                    if (e.Meta.IsUnique) unique[oldId].Remove(e.Stack.ItemId);
+                    destinations[e.Key] = allaganDest;
+                    free[allaganDest]--;
+                    if (e.Meta.IsUnique) unique[allaganDest].Add(e.Stack.ItemId);
+                }
+            }
+
+            // Ensure all BattleTotems assigned to active retainers stay together in a single retainer (swapping non-totems out if needed).
+            var activeTotems = activeEnriched
+                .Where(e => !e.Locked && e.Curated is null && e.Group == StorageGroup.BattleTotems
+                    && destinations.TryGetValue(e.Key, out var dId) && targetRetainerIds.Contains(dId))
+                .ToList();
+            if (activeTotems.Count > 1
+                && activeTotems.Select(e => destinations[e.Key]).Distinct(StringComparer.Ordinal).Count() > 1)
+            {
+                var totemsByRet = activeTotems
+                    .GroupBy(e => destinations[e.Key], StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+                var totemHome = targetRetainers
+                    .OrderByDescending(r => r.Capacity >= activeTotems.Count)
+                    .ThenByDescending(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(StorageGroup.BattleTotems) == true)
+                    .ThenByDescending(r => totemsByRet.GetValueOrDefault(r.ContainerId))
+                    .ThenByDescending(r => free[r.ContainerId])
+                    .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                    .FirstOrDefault();
+
+                if (totemHome is not null)
+                {
+                    var homeId = totemHome.ContainerId;
+                    foreach (var totem in activeTotems.Where(e => !string.Equals(destinations[e.Key], homeId, StringComparison.Ordinal)))
+                    {
+                        if (totem.Meta?.IsUnique == true && unique[homeId].Contains(totem.Stack.ItemId)) continue;
+                        var oldId = destinations[totem.Key];
+                        if (free[homeId] <= 0)
+                        {
+                            // Swap with a non-totem, non-locked item in homeId
+                            var swapCandidate = activeEnriched.FirstOrDefault(other =>
+                                !other.Locked && other.Group != StorageGroup.BattleTotems
+                                && destinations.TryGetValue(other.Key, out var od) && string.Equals(od, homeId, StringComparison.Ordinal)
+                                && (other.Meta?.IsUnique != true || !unique[oldId].Contains(other.Stack.ItemId)));
+                            if (swapCandidate is null) break;
+                            if (swapCandidate.Meta?.IsUnique == true)
+                            {
+                                unique[homeId].Remove(swapCandidate.Stack.ItemId);
+                                unique[oldId].Add(swapCandidate.Stack.ItemId);
+                            }
+                            if (totem.Meta?.IsUnique == true)
+                            {
+                                unique[oldId].Remove(totem.Stack.ItemId);
+                                unique[homeId].Add(totem.Stack.ItemId);
+                            }
+                            destinations[swapCandidate.Key] = oldId;
+                            destinations[totem.Key] = homeId;
+                        }
+                        else
+                        {
+                            free[oldId]++;
+                            if (totem.Meta?.IsUnique == true) unique[oldId].Remove(totem.Stack.ItemId);
+                            destinations[totem.Key] = homeId;
+                            free[homeId]--;
+                            if (totem.Meta?.IsUnique == true) unique[homeId].Add(totem.Stack.ItemId);
+                        }
+                    }
+                }
+            }
+        }
+
         var orderedUnassigned = unassigned
             .OrderBy(k => importanceByKey.GetValueOrDefault(k), SpaceAllocationImportance.DecisionLimboComparer)
             .ThenBy(k => k, StringComparer.Ordinal)

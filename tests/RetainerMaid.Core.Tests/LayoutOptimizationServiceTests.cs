@@ -403,7 +403,8 @@ public sealed class LayoutOptimizationServiceTests
         var lumberTargets = layout.Placements.Where(p => p.OriginalStack.ItemId is >= 200 and <= 204).Select(p => p.TargetContainerId).ToList();
 
         Assert.All(stoneTargets, id => Assert.Equal("retainer:1", id));
-        Assert.All(lumberTargets, id => Assert.Equal("retainer:2", id));
+        // Pass 7g consolidates Lumber into retainer:1 (the retainer with the most crafting materials) since space allows.
+        Assert.All(lumberTargets, id => Assert.Equal("retainer:1", id));
     }
 
     [Fact]
@@ -451,9 +452,9 @@ public sealed class LayoutOptimizationServiceTests
         var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), settings, now, stackOverrides: stackOverrides);
 
         // 5 Lumber cannot fit in retainer:1 (only 3 free), so all 5 go together to retainer:2;
-        // 3 Stone fit whole in retainer:1. Zero categories split!
+        // Pass 7g then consolidates the 3 Stone into retainer:2 alongside Lumber since space allows. Zero categories split!
         Assert.All(layout.Placements.Where(p => p.OriginalStack.ItemId == 100), p => Assert.Equal("retainer:2", p.TargetContainerId));
-        Assert.All(layout.Placements.Where(p => p.OriginalStack.ItemId == 200), p => Assert.Equal("retainer:1", p.TargetContainerId));
+        Assert.All(layout.Placements.Where(p => p.OriginalStack.ItemId == 200), p => Assert.Equal("retainer:2", p.TargetContainerId));
     }
 
     [Fact]
@@ -636,8 +637,9 @@ public sealed class LayoutOptimizationServiceTests
             reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2));
 
         Assert.Empty(suggestion.UnassignedKeys);
+        // All Metals and Lumber consolidate together into retainer:1 (primary materials retainer), while curated Phoenix Down goes to Player Inventory.
         Assert.Equal("retainer:1", suggestion.Destinations["retainer:3|RetainerPage1|0"]);
-        Assert.Equal("retainer:2", suggestion.Destinations["retainer:3|RetainerPage1|1"]);
+        Assert.Equal("retainer:1", suggestion.Destinations["retainer:3|RetainerPage1|1"]);
         Assert.Equal("player:inventory", suggestion.Destinations["retainer:3|RetainerPage1|2"]);
     }
 

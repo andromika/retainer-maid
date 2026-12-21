@@ -20,10 +20,15 @@ public static class ProtectionCatalog
 {
     private static readonly string[] SpecialAccessoryNamePatterns =
     [
-        "Cassie's Earrings",
+        "Cassie's Earring",
+        "Cassie Earring",
         "Bozjan Earring",
         "Neophyte Ring",
-        // Pre-order / promotional earrings.
+        "Neophyte's Ring",
+        "Brand-new Ring",
+        // Pre-order / promotional XP earrings.
+        "Aetheryte Earring",
+        "Ala Mhigan Earring",
         "Menphina's Earring",
         "Menphina's Earrings",
         "Azeyma's Earring",
@@ -45,6 +50,7 @@ public static class ProtectionCatalog
         "Law's Order",
         "Augmented Law's Order",
         "Occult Crescent",
+        "Occult ",
         "Phantom ",
     ];
 

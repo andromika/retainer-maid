@@ -135,8 +135,11 @@ public sealed class DispositionService : IDispositionService
             }
         }
 
+        var isMateria = StorageGroupResolver.IsMateriaItem(context.Metadata);
+
         // 1. Hard P0 Safety: Protected or Off-Limits items cannot enter automated selling or unapproved moves.
-        if (classification.HasTag(ClassificationTags.OffLimits) || classification.HasTag(ClassificationTags.Protected))
+        // Materia is never Off-Limits.
+        if (!isMateria && (classification.HasTag(ClassificationTags.OffLimits) || classification.HasTag(ClassificationTags.Protected)))
         {
             var protEval = classification.Evaluations.FirstOrDefault(e => e.RuleId == RuleSettings.ProtectedRuleId);
             return new DispositionDecision
@@ -157,7 +160,8 @@ public sealed class DispositionService : IDispositionService
         }
 
         // 2. User Forced Disposition (only when not P0 protected; still blocks unsafe NPC sale of Unknown/Indisposable items)
-        if (context.UserOverride?.ForcedDisposition is { } forced)
+        if (context.UserOverride?.ForcedDisposition is { } forced
+            && !(isMateria && forced == ItemDisposition.OffLimits))
         {
             if (forced == ItemDisposition.PrepareForNpcSale
                 && (classification.HasTag(ClassificationTags.Unknown) || context.Metadata is null || context.Metadata.IsIndisposable))
@@ -493,6 +497,31 @@ public sealed class DispositionService : IDispositionService
                 destination);
         }
 
+        // 2.5 Non-gearset accessories in Armoury Chest (excluding XP & special accessories) are staged for GC, desynth, or NPC sale.
+        if (IsDisposableArmouryAccessory(context.ItemStack, meta, context.Settings.ProtectedItems) && meta is not null)
+        {
+            var isGc = meta.Rarity is 2 or 3;
+            var canDesynth = meta.DesynthLevel > 0;
+            var destination = isGc
+                ? "Grand Company Expert Delivery"
+                : canDesynth
+                    ? "Desynthesis"
+                    : "NPC Vendor";
+            var reason = isGc
+                ? "Non-gearset accessory in the Armoury Chest; remove for Grand Company turn-in."
+                : canDesynth
+                    ? "Non-gearset accessory in the Armoury Chest; remove for desynthesis."
+                    : "Non-gearset accessory in the Armoury Chest; remove for NPC sale.";
+            return BuildDecision(
+                classification,
+                isGc || canDesynth ? ItemDisposition.AdvisoryOnly : ItemDisposition.PrepareForNpcSale,
+                reason,
+                topConfidence,
+                rules,
+                ["Removed from Armoury Chest to Main Inventory (Inventory 3+) for disposal."],
+                destination);
+        }
+
         // 3. Otherwise, keep the item in the Armoury Chest; never recommend moving it to retainers or bags.
         return BuildDecision(
             classification,
@@ -542,6 +571,39 @@ public sealed class DispositionService : IDispositionService
         }
 
         return meta.DesynthLevel > 0 || meta.VendorSellPrice > 0;
+    }
+
+    internal static bool IsDisposableArmouryAccessory(
+        ItemStack stack,
+        ItemMetadata? meta,
+        ProtectedItemSettings? protectedSettings = null)
+    {
+        if (meta is null || !meta.IsEquippable)
+        {
+            return false;
+        }
+
+        var isAccessorySlot = stack.SubContainerKey is "ArmoryEar" or "ArmoryNeck" or "ArmoryWrist" or "ArmoryRings"
+            || string.Equals(meta.UiCategoryName, "Earrings", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(meta.UiCategoryName, "Necklace", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(meta.UiCategoryName, "Bracelets", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(meta.UiCategoryName, "Ring", StringComparison.OrdinalIgnoreCase);
+        if (!isAccessorySlot)
+        {
+            return false;
+        }
+
+        if (meta.IsArmoireEligible || meta.IsIndisposable || meta.Rarity == 4 || stack.Flags.HasFlag(ItemFlags.Relic))
+        {
+            return false;
+        }
+
+        if (ProtectionCatalog.Evaluate(stack.ItemId, meta, protectedSettings) != ProtectionKind.None)
+        {
+            return false;
+        }
+
+        return meta.Rarity is 2 or 3 || meta.DesynthLevel > 0 || meta.VendorSellPrice > 0;
     }
 
     private static DispositionDecision BuildDecision(

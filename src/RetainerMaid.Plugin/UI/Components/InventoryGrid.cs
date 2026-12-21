@@ -15,6 +15,74 @@ namespace RetainerMaid.Plugin.UI.Components;
 /// </summary>
 public static class InventoryGrid
 {
+    public static void HandleBoxSelection(OrganizerState state, Vector2 areaMin, Vector2 areaMax, MaidTheme theme)
+    {
+        var mouse = ImGui.GetMousePos();
+        var scrollbarMargin = ImGui.GetStyle().ScrollbarSize + 4f;
+        var inContentArea = mouse.X >= areaMin.X && mouse.X <= areaMax.X - scrollbarMargin
+            && mouse.Y >= areaMin.Y && mouse.Y <= areaMax.Y;
+
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Left)
+            && !state.IsDragActive
+            && state.DragCandidateSlotKey is null
+            && inContentArea
+            && ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+        {
+            var io = ImGui.GetIO();
+            state.IsBoxSelectCandidate = true;
+            state.IsBoxSelecting = false;
+            state.BoxSelectStartPos = mouse;
+            state.BoxSelectCurrentPos = mouse;
+            state.BoxSelectAdditive = io.KeyCtrl || io.KeyShift;
+            state.BoxSelectBaseKeys.Clear();
+            if (state.BoxSelectAdditive)
+            {
+                state.BoxSelectBaseKeys.UnionWith(state.SelectedSlotKeys);
+            }
+        }
+
+        if (state.IsBoxSelectCandidate && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            if (state.IsDragActive || state.DragCandidateSlotKey is not null)
+            {
+                state.IsBoxSelectCandidate = false;
+                state.IsBoxSelecting = false;
+            }
+            else if ((mouse - state.BoxSelectStartPos).LengthSquared() >= 25f)
+            {
+                state.IsBoxSelecting = true;
+                state.UpdateBoxSelect(mouse);
+
+                var rectMin = Vector2.Clamp(Vector2.Min(state.BoxSelectStartPos, mouse), areaMin, areaMax);
+                var rectMax = Vector2.Clamp(Vector2.Max(state.BoxSelectStartPos, mouse), areaMin, areaMax);
+                var drawList = ImGui.GetForegroundDrawList();
+                drawList.AddRectFilled(rectMin, rectMax, MaidColors.ToU32(MaidColors.WithAlpha(theme.Palette.AccentPrimary, 0.18f)), 2f);
+                drawList.AddRect(rectMin, rectMax, MaidColors.ToU32(MaidColors.WithAlpha(theme.Palette.AccentPrimary, 0.85f)), 2f, ImDrawFlags.None, 1.5f);
+            }
+        }
+
+        if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            if (state.IsBoxSelectCandidate && !state.IsBoxSelecting && !state.BoxSelectAdditive)
+            {
+                state.SelectedSlotKeys.Clear();
+                state.LastClickedSlotKey = null;
+            }
+            state.IsBoxSelectCandidate = false;
+            state.IsBoxSelecting = false;
+            state.BoxSelectBaseKeys.Clear();
+
+            if (!string.IsNullOrWhiteSpace(state.PendingSingleSelectSlotKey) && !state.IsDragActive)
+            {
+                var clickedKey = state.PendingSingleSelectSlotKey;
+                state.SelectedSlotKeys.Clear();
+                state.SelectedSlotKeys.Add(clickedKey);
+                state.LastClickedSlotKey = clickedKey;
+                state.PendingSingleSelectSlotKey = null;
+            }
+        }
+    }
+
     public static void DrawSourceGrid(ContainerGridViewModel container, OrganizerState state, MaidTheme theme,
         MaidAssetProvider assets, InventoryGridCallbacks callbacks,
         IReadOnlyList<ContainerGridViewModel>? editableTargets = null)

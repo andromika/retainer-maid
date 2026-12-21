@@ -85,6 +85,7 @@ public sealed class ContainerWindow : Window
                 .Where(c => c.IsEditable)
                 .ToList();
 
+            _organizerState.BeginBoxSelectFrame();
             InventoryGrid.DrawContainerCompartment(
                 container,
                 _organizerState,
@@ -93,6 +94,9 @@ public sealed class ContainerWindow : Window
                 _assets,
                 _callbacks,
                 isInsidePopOutWindow: true);
+            var winPos = ImGui.GetWindowPos();
+            var winSize = ImGui.GetWindowSize();
+            InventoryGrid.HandleBoxSelection(_organizerState, winPos, winPos + winSize, theme);
         }
         finally
         {

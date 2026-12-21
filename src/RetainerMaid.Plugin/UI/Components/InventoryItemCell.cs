@@ -51,6 +51,11 @@ public static class InventoryItemCell
         var active = ImGui.IsItemActive();
         var leftClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
 
+        if (!isEmpty && !string.IsNullOrWhiteSpace(cell.OriginSlotKey))
+        {
+            organizerState.RegisterRenderedSelectableCell(cell.OriginSlotKey!, pos, max);
+        }
+
         if (string.Equals(organizerState.PendingFocusSlotKey, cell.OriginSlotKey, StringComparison.Ordinal))
         {
             // Record the exact cell bounds. OrganizerWindow scrolls only its cabinet child to this rect.
@@ -60,16 +65,30 @@ public static class InventoryItemCell
         if (leftClicked)
         {
             var io = ImGui.GetIO();
-            organizerState.HandleCellSelectionClick(container, cell, io.KeyCtrl, io.KeyShift);
+            if (!isEmpty)
+            {
+                if (!io.KeyCtrl && !io.KeyShift && isSelected && organizerState.SelectedSlotKeys.Count > 1)
+                {
+                    // Keep multi-selection intact on mouse-down so dragging moves the whole batch;
+                    // collapse to this single item on mouse-release only if no drag occurred.
+                    organizerState.PendingSingleSelectSlotKey = cell.OriginSlotKey;
+                }
+                else
+                {
+                    organizerState.PendingSingleSelectSlotKey = null;
+                    organizerState.HandleCellSelectionClick(container, cell, io.KeyCtrl, io.KeyShift);
+                }
+            }
         }
 
         // Pointer-based Drag Source: raw mouse tracking so it never depends on ImGui item activation.
-        if (!isEmpty && cell.IsDraggable && !organizerState.IsDragActive)
+        if (!isEmpty && cell.IsDraggable && !organizerState.IsDragActive && !organizerState.IsBoxSelecting)
         {
             if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && ImGui.IsMouseHoveringRect(pos, max, clip: true))
             {
                 organizerState.DragCandidateSlotKey = cell.OriginSlotKey;
                 organizerState.DragCandidateStartPos = ImGui.GetMousePos();
+                organizerState.IsBoxSelectCandidate = false;
             }
             else if (organizerState.DragCandidateSlotKey == cell.OriginSlotKey
                      && ImGui.IsMouseDown(ImGuiMouseButton.Left))
@@ -83,6 +102,7 @@ public static class InventoryItemCell
                         organizerState.DraggingSlotKeys = batch.ToList();
                     }
                     organizerState.DragCandidateSlotKey = null;
+                    organizerState.PendingSingleSelectSlotKey = null;
                 }
             }
         }

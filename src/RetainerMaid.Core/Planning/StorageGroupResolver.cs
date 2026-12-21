@@ -1,3 +1,4 @@
+using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 
@@ -198,9 +199,31 @@ public static class StorageGroupResolver
                 "Han Lemon", "Xelphatol Apple", "Doman Plum", "Mamook Pear",
                 "Valfruit", "O'Ghomoro Berries", "Cieldalaes Pineapple");
 
+    public static bool IsMateriaItem(ItemMetadata? metadata)
+        => metadata is not null
+            && (ContainsAny(metadata.UiCategoryName ?? string.Empty, "Materia")
+                || ContainsAny(metadata.SearchCategoryName ?? string.Empty, "Materia")
+                || ContainsAny(metadata.Name ?? string.Empty, "Materia"));
+
     public static bool IsMagickedPrism(ItemMetadata? metadata)
         => metadata is not null
             && metadata.Name.Contains("Magicked Prism", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsRelicItem(ItemStack stack, ItemMetadata? metadata)
+        => stack.Flags.HasFlag(ItemFlags.Relic)
+            || metadata?.Rarity == 4;
+
+    public static bool IsBlueNonGlamGear(ItemMetadata? metadata)
+        => metadata is not null
+            && metadata.IsEquippable
+            && metadata.Rarity == 3
+            && metadata.EquipLevel > 1;
+
+    public static bool IsUntradableGlam(ItemMetadata? metadata)
+        => metadata is not null
+            && metadata.IsEquippable
+            && metadata.EquipLevel == 1
+            && metadata.IsUntradable;
 
     public static bool IsMarketPriorityCurrencyItem(ItemMetadata? metadata)
     {

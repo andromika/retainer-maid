@@ -293,8 +293,13 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 && containerMeta.TryGetValue(requestedPinId, out var pinnedMeta)
                 && pinnedMeta.Tier != StorageTier.Excluded;
 
-            // Armoury Chest items stay where they are unless the user pins them elsewhere.
-            if (cInfo.Type == ContainerType.ArmouryChest && !hasValidPin)
+            // Armoury Chest items stay where they are unless the user pins them elsewhere,
+            // EXCEPT non-gearset Relics (which group with other Relics) and non-gearset disposable accessories
+            // (which move out to Main Inventory Inventory 3+ for GC / desynth / NPC sale).
+            var isRelic = StorageGroupResolver.IsRelicItem(slot.Item, itemMeta);
+            var isDisposableArmouryAccessory = cInfo.Type == ContainerType.ArmouryChest
+                && DispositionService.IsDisposableArmouryAccessory(slot.Item, itemMeta);
+            if (cInfo.Type == ContainerType.ArmouryChest && !hasValidPin && !isRelic && !isDisposableArmouryAccessory)
             {
                 var isNpcSale = dispAction == ItemDisposition.PrepareForNpcSale;
                 placements[slot.SlotKey] = new PlannedItemPlacement
@@ -388,6 +393,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 && splitContainers.Count > 1;
             var canCoalesceRetainerCategory = cohesionKey is not null
                 && ((storageGroup is StorageGroup.Materia or StorageGroup.FieldOperations or StorageGroup.BattleTotems && availableRetainerCount > 0)
+                    || isRelic
+                    || (cInfo.Type == ContainerType.Retainer && (StorageGroupResolver.IsBlueNonGlamGear(itemMeta) || StorageGroupResolver.IsUntradableGlam(itemMeta)))
                     || isMarketPriorityCurrency
                     || isMagickedPrism
                     || StorageGroupResolver.IsChocoboFood(itemMeta)
@@ -565,7 +572,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     inertiaOk = false;
                 }
             }
-            if (inertiaOk && !isPinned && item.CuratedTargets is null && storageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations) && !StorageGroupResolver.IsMarketPriorityCurrencyItem(item.Metadata))
+            if (inertiaOk && !isPinned && item.CuratedTargets is null && storageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations or StorageGroup.BattleTotems) && !StorageGroupResolver.IsMarketPriorityCurrencyItem(item.Metadata))
             {
                 inertiaOk = CanAcceptWithDiversity(
                     item.Container,
@@ -614,9 +621,10 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         needsRelocation = needsRelocation
             .OrderByDescending(m => !string.IsNullOrWhiteSpace(m.PinnedContainerId))
             .ThenByDescending(m => StorageGroupResolver.IsMarketPriorityCurrencyItem(m.Metadata))
-            .ThenBy(m => m.StorageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations)
+            .ThenBy(m => m.StorageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations or StorageGroup.BattleTotems)
                 && SpaceAllocationImportance.Evaluate(m.Metadata, settings.CurrentItemLevel, settings.StorageGroups).IsLowImportance)
             .ThenByDescending(m => m.CuratedTargets is not null)
+            .ThenByDescending(m => m.StorageGroup == StorageGroup.BattleTotems)
             .ThenByDescending(m => m.StorageGroup == StorageGroup.Materia)
             .ThenByDescending(m => m.StorageGroup == StorageGroup.FieldOperations)
             .ThenBy(m => SpaceAllocationImportance.Evaluate(m.Metadata, settings.CurrentItemLevel, settings.StorageGroups),
@@ -670,7 +678,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     continue;
                 }
 
-                if (!isPinned && item.CuratedTargets is null && item.StorageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations) && !StorageGroupResolver.IsMarketPriorityCurrencyItem(item.Metadata) && !CanAcceptWithDiversity(
+                if (!isPinned && item.CuratedTargets is null && item.StorageGroup is not (StorageGroup.Materia or StorageGroup.FieldOperations or StorageGroup.BattleTotems) && !StorageGroupResolver.IsMarketPriorityCurrencyItem(item.Metadata) && !CanAcceptWithDiversity(
                         targetMeta,
                         uiCat,
                         plannedSlotsUsed[candidateId],
@@ -1093,6 +1101,16 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             return "group:ChocoboFood";
         }
 
+        if (StorageGroupResolver.IsBlueNonGlamGear(metadata))
+        {
+            return "gear:BlueNonGlam";
+        }
+
+        if (StorageGroupResolver.IsUntradableGlam(metadata))
+        {
+            return "gear:UntradableGlam";
+        }
+
         if (storageGroup == StorageGroup.Housing)
         {
             var sub = StorageGroupResolver.ResolveHousingSubCluster(metadata);
@@ -1128,7 +1146,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
     private static bool IsCraftingMaterialItem(ItemMetadata? metadata, StorageGroup group)
         => !StorageGroupResolver.IsChocoboFood(metadata)
-            && (StorageGroupResolver.IsCraftingMaterialGroup(group) || metadata?.IsCraftingIngredient == true);
+            && (StorageGroupResolver.IsCraftingMaterialGroup(group)
+                || metadata?.IsCraftingIngredient == true
+                || metadata?.UiCategoryName is "Stone" or "Metal" or "Lumber" or "Cloth" or "Leather" or "Bone" or "Reagent" or "Ingredient" or "Part" or "Parts" or "Catalyst");
 
     private static bool IsProhibitedFromSaddlebag(ContainerMeta container, ItemMetadata? metadata, StorageGroup group)
     {
@@ -1174,7 +1194,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         => role is not null
             && (role.PreferredStorageGroups.Contains(StorageGroup.MarketStaging)
                 || role.SecondaryStorageGroups.Contains(StorageGroup.MarketStaging)
-                || role.PreferredDispositions.Contains(ItemDisposition.PrepareForMarketBoard));
+                || (role.PreferredDispositions.Contains(ItemDisposition.PrepareForMarketBoard)
+                    && !HasCraftingRole(role)));
 
     private static bool IsMarketStagingRetainer(ContainerMeta container, PlanningSettings settings)
         => HasMarketRole(container.Role)
@@ -1220,7 +1241,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         {
             if (gearsetLockedKeys.Contains(slot.SlotKey)) return true;
             if (containerMeta[slot.Entry.Snapshot.ContainerId].Tier == StorageTier.Excluded) return true;
-            if (containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest) return true;
+            metadataById.TryGetValue(slot.Item.ItemId, out var slotMeta);
+            if (containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest
+                && !StorageGroupResolver.IsRelicItem(slot.Item, slotMeta)
+                && !DispositionService.IsDisposableArmouryAccessory(slot.Item, slotMeta))
+                return true;
             if (stackOverrides is not null && stackOverrides.TryGetValue(slot.SlotKey, out var ov) && !ov.IsAmbiguous)
             {
                 if (ov.IsProtectedOverride == true || !string.IsNullOrWhiteSpace(ov.TargetContainerId)) return true;
@@ -1492,14 +1517,19 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 if (isMarketPriorityCurrency && hasMarketRetainer) continue;
 
                 curatedBySlotKey.TryGetValue(slot.SlotKey, out var curated);
+                var isDisposableArmouryAcc = containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest
+                    && DispositionService.IsDisposableArmouryAccessory(slot.Item, meta);
                 var isNpcSale = decision?.Action == ItemDisposition.PrepareForNpcSale
-                    || curated.Review == CuratedTarget.NpcSaleReview;
-                var isGcTurnIn = curated.Review == CuratedTarget.GrandCompanyReview;
+                    || curated.Review == CuratedTarget.NpcSaleReview
+                    || (isDisposableArmouryAcc && meta?.Rarity is not (2 or 3) && meta?.DesynthLevel == 0);
+                var isGcTurnIn = curated.Review == CuratedTarget.GrandCompanyReview
+                    || (isDisposableArmouryAcc && meta?.Rarity is 2 or 3);
+                var isDesynthAccessory = isDisposableArmouryAcc && meta?.Rarity is not (2 or 3) && meta?.DesynthLevel > 0;
                 var isArmoireMove = (meta?.IsArmoireEligible == true
                         || decision?.Classification.HasTag(ClassificationTags.ArmoireEligible) == true)
                     && decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) != true;
 
-                if (!isNpcSale && !isGcTurnIn && !isArmoireMove) continue;
+                if (!isNpcSale && !isGcTurnIn && !isDesynthAccessory && !isArmoireMove) continue;
 
                 var currentTarget = placements[slot.SlotKey].TargetContainerId;
                 var alreadyInPlayer = string.Equals(currentTarget, playerContainer.ContainerId, StringComparison.Ordinal);
@@ -1517,15 +1547,174 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
                 var stageReason = isGcTurnIn
                     ? "Staged in Main Inventory (Inventory 3+) for Grand Company turn-in."
-                    : isArmoireMove
-                        ? "Staged in Main Inventory (Inventory 3+) to store in Armoire."
-                        : "Staged in Main Inventory (Inventory 3+) for NPC sale.";
+                    : isDesynthAccessory
+                        ? "Staged in Main Inventory (Inventory 3+) for desynthesis."
+                        : isArmoireMove
+                            ? "Staged in Main Inventory (Inventory 3+) to store in Armoire."
+                            : "Staged in Main Inventory (Inventory 3+) for NPC sale.";
                 MovePlacement(slot, meta, playerContainer.ContainerId, stageReason, stageInInventory3Plus: true);
             }
         }
 
-        // 7d. Consolidate other crafting material kinds into the retainer holding the most crafting materials
-        // whenever that primary materials retainer has enough space to fit the whole kind.
+        // 7d. Relics must all be together at the end (excluding gearset-locked relics in Armoury Chest).
+        // Non-gearset relics in Armoury Chest move out. Max priority for Premium Saddlebag, second priority
+        // for regular Saddlebag, otherwise a non-market retainer.
+        var relicSlots = allSlots.Where(slot =>
+        {
+            if (IsLockedSlot(slot)) return false;
+            metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+            return StorageGroupResolver.IsRelicItem(slot.Item, meta);
+        }).ToList();
+
+        if (relicSlots.Count > 0)
+        {
+            bool TryMakeRoomIn(string targetId, int neededFree, bool allowEvictCurated)
+            {
+                var targetMeta = containerMeta[targetId];
+                while (Math.Min(targetMeta.EffectiveCapacity - plannedSlotsUsed[targetId], targetMeta.Capacity - plannedSlotsUsed[targetId]) < neededFree)
+                {
+                    var evictable = allSlots.FirstOrDefault(other =>
+                        string.Equals(placements[other.SlotKey].TargetContainerId, targetId, StringComparison.Ordinal)
+                        && !IsLockedSlot(other)
+                        && !PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])
+                        && !StorageGroupResolver.IsRelicItem(other.Item, metadataById.GetValueOrDefault(other.Item.ItemId))
+                        && (allowEvictCurated || !curatedBySlotKey.TryGetValue(other.SlotKey, out var oc) || oc.Targets.Count == 0));
+
+                    if (evictable is null) return false;
+
+                    metadataById.TryGetValue(evictable.Item.ItemId, out var evictMeta);
+                    var evictGroup = evictMeta is null
+                        ? StorageGroup.Miscellaneous
+                        : StorageGroupResolver.Resolve(evictable.Item.ItemId, evictMeta.Name, evictMeta.UiCategoryName,
+                            evictMeta.IsEquippable, settings.StorageGroups, evictMeta.SearchCategoryName,
+                            evictMeta.ExchangesForDyeableGear, evictMeta.IsNormalRaidNonDyeableExchange);
+                    var evictProhibitedMarket = IsProhibitedFromMarketStaging(evictable.Item, evictMeta, evictGroup);
+                    var evictDest = containerMeta.Values
+                        .Where(c => c.Tier != StorageTier.Excluded
+                            && c.Type == ContainerType.Retainer
+                            && !string.Equals(c.ContainerId, targetId, StringComparison.Ordinal)
+                            && (!evictProhibitedMarket || !IsMarketStagingRetainer(c, settings))
+                            && HasRegularSpace(c.ContainerId, evictMeta, evictable.Item.ItemId))
+                        .OrderByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                        .ThenBy(c => c.Priority)
+                        .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                        .FirstOrDefault();
+
+                    if (evictDest is null) return false;
+                    MovePlacement(evictable, evictMeta, evictDest.ContainerId, $"Relocated to {evictDest.DisplayName} to make room for Relics.");
+                }
+                return true;
+            }
+
+            ContainerMeta? electedRelicTarget = null;
+            var premiumSaddle = containerMeta.Values.FirstOrDefault(c => c.Type == ContainerType.PremiumSaddlebag && c.Tier != StorageTier.Excluded);
+            var regularSaddle = containerMeta.Values.FirstOrDefault(c => c.Type == ContainerType.Saddlebag && c.Tier != StorageTier.Excluded);
+
+            // Max priority: Premium Saddlebag (can evict non-relics to fit all Relics together).
+            if (premiumSaddle is not null)
+            {
+                var alreadyInPremium = relicSlots.Count(s => string.Equals(placements[s.SlotKey].TargetContainerId, premiumSaddle.ContainerId, StringComparison.Ordinal));
+                var needed = relicSlots.Count - alreadyInPremium;
+                if (relicSlots.Count <= premiumSaddle.EffectiveCapacity && TryMakeRoomIn(premiumSaddle.ContainerId, needed, allowEvictCurated: true))
+                {
+                    electedRelicTarget = premiumSaddle;
+                }
+            }
+
+            // Second priority: Regular Saddlebag (can evict non-curated items to fit all Relics together).
+            if (electedRelicTarget is null && regularSaddle is not null)
+            {
+                var alreadyInRegular = relicSlots.Count(s => string.Equals(placements[s.SlotKey].TargetContainerId, regularSaddle.ContainerId, StringComparison.Ordinal));
+                var needed = relicSlots.Count - alreadyInRegular;
+                if (relicSlots.Count <= regularSaddle.EffectiveCapacity && TryMakeRoomIn(regularSaddle.ContainerId, needed, allowEvictCurated: false))
+                {
+                    electedRelicTarget = regularSaddle;
+                }
+            }
+
+            // Fallback: non-market retainer that fits all Relics together.
+            if (electedRelicTarget is null)
+            {
+                var relicCountByRetainer = relicSlots
+                    .GroupBy(s => placements[s.SlotKey].TargetContainerId, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+                electedRelicTarget = containerMeta.Values
+                    .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer && !IsMarketStagingRetainer(c, settings))
+                    .OrderByDescending(c => (c.EffectiveCapacity - (plannedSlotsUsed[c.ContainerId] - relicCountByRetainer.GetValueOrDefault(c.ContainerId))) >= relicSlots.Count)
+                    .ThenByDescending(c => relicCountByRetainer.GetValueOrDefault(c.ContainerId))
+                    .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                    .ThenBy(c => c.Priority)
+                    .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                    .FirstOrDefault();
+            }
+
+            if (electedRelicTarget is not null)
+            {
+                foreach (var slot in relicSlots)
+                {
+                    var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                    if (string.Equals(currentTarget, electedRelicTarget.ContainerId, StringComparison.Ordinal)) continue;
+                    metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                    if (HasRegularSpace(electedRelicTarget.ContainerId, meta, slot.Item.ItemId))
+                    {
+                        MovePlacement(slot, meta, electedRelicTarget.ContainerId, $"Consolidated Relic into {electedRelicTarget.DisplayName}.");
+                    }
+                }
+            }
+        }
+
+        // 7f & 7g. Consolidate (1) all blue weapons & non-glam gear inside retainers together, and
+        // (2) all untradable glamour among retainers together.
+        void ConsolidateRetainerGroup(Func<ItemMetadata?, bool> predicate, string groupReason)
+        {
+            var groupSlots = allSlots.Where(slot =>
+            {
+                if (IsLockedSlot(slot)) return false;
+                if (PlayerInventoryPolicy.IsImmediateSalePlacement(placements[slot.SlotKey])) return false;
+                if (curatedBySlotKey.TryGetValue(slot.SlotKey, out var cur) && cur.Targets.Count > 0) return false;
+                metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                if (StorageGroupResolver.IsRelicItem(slot.Item, meta)) return false;
+                if (!predicate(meta)) return false;
+                var targetId = placements[slot.SlotKey].TargetContainerId;
+                return containerMeta.TryGetValue(targetId, out var tm) && tm.Type == ContainerType.Retainer;
+            }).ToList();
+
+            if (groupSlots.Count <= 1) return;
+            if (groupSlots.Select(s => placements[s.SlotKey].TargetContainerId).Distinct(StringComparer.Ordinal).Count() <= 1) return;
+
+            var countByRetainer = groupSlots
+                .GroupBy(s => placements[s.SlotKey].TargetContainerId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+            var targetRetainer = containerMeta.Values
+                .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer && !IsMarketStagingRetainer(c, settings))
+                .OrderByDescending(c => (c.EffectiveCapacity - (plannedSlotsUsed[c.ContainerId] - countByRetainer.GetValueOrDefault(c.ContainerId))) >= groupSlots.Count)
+                .ThenByDescending(c => countByRetainer.GetValueOrDefault(c.ContainerId))
+                .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                .ThenBy(c => c.Priority)
+                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                .FirstOrDefault();
+
+            if (targetRetainer is null) return;
+
+            foreach (var slot in groupSlots)
+            {
+                var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                if (string.Equals(currentTarget, targetRetainer.ContainerId, StringComparison.Ordinal)) continue;
+                metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                if (HasRegularSpace(targetRetainer.ContainerId, meta, slot.Item.ItemId))
+                {
+                    MovePlacement(slot, meta, targetRetainer.ContainerId, $"{groupReason} in {targetRetainer.DisplayName}.");
+                }
+            }
+        }
+
+        ConsolidateRetainerGroup(StorageGroupResolver.IsBlueNonGlamGear, "Consolidated blue weapons and non-glamour gear");
+        ConsolidateRetainerGroup(StorageGroupResolver.IsUntradableGlam, "Consolidated untradable glamour");
+
+        // 7g. Final crafting material consolidation: run last (after Relics/GC/NPC/Armoire/Eureka/Occult have
+        // vacated slots) and pull reagents, cloth, metals, lumber, etc. from elsewhere into the retainer holding
+        // the most crafting materials whenever there is space to fit them.
         var craftingSlotsByContainer = new Dictionary<string, List<(SlotEntry Slot, ItemMetadata Meta, string KindKey)>>(StringComparer.Ordinal);
         foreach (var slot in allSlots)
         {
@@ -1562,42 +1751,286 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
             .ThenBy(c => c.Priority)
             .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
-            .FirstOrDefault();
+            .FirstOrDefault()
+            ?? containerMeta.Values
+                .Where(c => c.Tier != StorageTier.Excluded
+                    && c.Type == ContainerType.Retainer
+                    && craftingSlotsByContainer.GetValueOrDefault(c.ContainerId)?.Count > 0)
+                .OrderByDescending(c => craftingSlotsByContainer[c.ContainerId].Count)
+                .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                .ThenBy(c => c.Priority)
+                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                .FirstOrDefault();
 
         if (primaryMaterialsRetainer is not null)
         {
             var primaryId = primaryMaterialsRetainer.ContainerId;
-            var outsideByKind = craftingSlotsByContainer
+            var absorbedByAnchor = allSlots
+                .Where(s => !string.IsNullOrWhiteSpace(placements[s.SlotKey].ConsolidateIntoSlotKey))
+                .GroupBy(s => placements[s.SlotKey].ConsolidateIntoSlotKey!, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+            var outsideMaterials = craftingSlotsByContainer
                 .Where(kv => !string.Equals(kv.Key, primaryId, StringComparison.Ordinal))
                 .SelectMany(kv => kv.Value)
                 .Where(x => !IsLockedSlot(x.Slot)
                     && !PlayerInventoryPolicy.IsImmediateSalePlacement(placements[x.Slot.SlotKey])
                     && (!curatedBySlotKey.TryGetValue(x.Slot.SlotKey, out var cur) || cur.Targets.Count == 0))
-                .GroupBy(x => x.KindKey, StringComparer.OrdinalIgnoreCase)
-                .OrderByDescending(g => g.Count())
-                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            foreach (var kindGroup in outsideByKind)
+            var movedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+            void MoveSingleMaterial((SlotEntry Slot, ItemMetadata Meta, string KindKey) member)
             {
-                var members = kindGroup.ToList();
-                var freeInPrimary = Math.Min(
-                    primaryMaterialsRetainer.EffectiveCapacity - plannedSlotsUsed[primaryId],
-                    primaryMaterialsRetainer.Capacity - plannedSlotsUsed[primaryId]);
-                if (freeInPrimary < members.Count)
+                MovePlacement(member.Slot, member.Meta, primaryId, $"Consolidated crafting materials into {primaryMaterialsRetainer.DisplayName}.");
+                movedKeys.Add(member.Slot.SlotKey);
+
+                // Keep any absorbed stacks consolidated into this anchor in sync with the anchor's new container.
+                if (absorbedByAnchor.TryGetValue(member.Slot.SlotKey, out var absorbedList))
                 {
-                    continue;
+                    foreach (var absorbedSlot in absorbedList)
+                    {
+                        var absCurrent = placements[absorbedSlot.SlotKey];
+                        placements[absorbedSlot.SlotKey] = new PlannedItemPlacement
+                        {
+                            OriginalStack = absCurrent.OriginalStack,
+                            SourceContainerId = absCurrent.SourceContainerId,
+                            TargetContainerId = primaryId,
+                            PlannedQuantity = absCurrent.PlannedQuantity,
+                            ChangeKind = PlannedChangeKind.Consolidated,
+                            Disposition = absCurrent.Disposition,
+                            Reason = $"Consolidate stack into {primaryMaterialsRetainer.DisplayName}.",
+                            IsProtected = absCurrent.IsProtected,
+                            IsUserPinned = absCurrent.IsUserPinned,
+                            StageInInventory3Plus = absCurrent.StageInInventory3Plus,
+                            PreferredTargetLinearSlot = null,
+                            ConsolidateIntoSlotKey = absCurrent.ConsolidateIntoSlotKey,
+                        };
+                    }
+                }
+            }
+
+            bool TryEvictNonCraftingFromPrimary(int neededFree)
+            {
+                while (Math.Min(primaryMaterialsRetainer.EffectiveCapacity - plannedSlotsUsed[primaryId], primaryMaterialsRetainer.Capacity - plannedSlotsUsed[primaryId]) < neededFree)
+                {
+                    var evictable = allSlots.FirstOrDefault(other =>
+                    {
+                        if (!string.Equals(placements[other.SlotKey].TargetContainerId, primaryId, StringComparison.Ordinal)) return false;
+                        if (IsLockedSlot(other) || PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])) return false;
+                        if (curatedBySlotKey.TryGetValue(other.SlotKey, out var oc) && oc.Targets.Count > 0) return false;
+                        metadataById.TryGetValue(other.Item.ItemId, out var om);
+                        var og = om is null
+                            ? StorageGroup.Miscellaneous
+                            : StorageGroupResolver.Resolve(other.Item.ItemId, om.Name, om.UiCategoryName,
+                                om.IsEquippable, settings.StorageGroups, om.SearchCategoryName,
+                                om.ExchangesForDyeableGear, om.IsNormalRaidNonDyeableExchange);
+                        if (IsCraftingMaterialItem(om, og)) return false;
+                        return true;
+                    });
+
+                    if (evictable is null) return false;
+
+                    metadataById.TryGetValue(evictable.Item.ItemId, out var evictMeta);
+                    var evictGroup = evictMeta is null
+                        ? StorageGroup.Miscellaneous
+                        : StorageGroupResolver.Resolve(evictable.Item.ItemId, evictMeta.Name, evictMeta.UiCategoryName,
+                            evictMeta.IsEquippable, settings.StorageGroups, evictMeta.SearchCategoryName,
+                            evictMeta.ExchangesForDyeableGear, evictMeta.IsNormalRaidNonDyeableExchange);
+                    var evictProhibitedMarket = IsProhibitedFromMarketStaging(evictable.Item, evictMeta, evictGroup);
+                    var evictDest = containerMeta.Values
+                        .Where(c => c.Tier != StorageTier.Excluded
+                            && c.Type == ContainerType.Retainer
+                            && !string.Equals(c.ContainerId, primaryId, StringComparison.Ordinal)
+                            && (!evictProhibitedMarket || !IsMarketStagingRetainer(c, settings))
+                            && HasRegularSpace(c.ContainerId, evictMeta, evictable.Item.ItemId))
+                        .OrderByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                        .ThenBy(c => c.Priority)
+                        .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                        .FirstOrDefault();
+
+                    if (evictDest is null) return false;
+                    MovePlacement(evictable, evictMeta, evictDest.ContainerId, $"Relocated to {evictDest.DisplayName} to make room for crafting materials.");
+                }
+                return true;
+            }
+
+            void TryMoveMaterialBatch(List<(SlotEntry Slot, ItemMetadata Meta, string KindKey)> batch)
+            {
+                var remainingMembers = batch.Where(m => !movedKeys.Contains(m.Slot.SlotKey)).ToList();
+                if (remainingMembers.Count == 0) return;
+
+                var hasUniqueConflict = remainingMembers.Any(m => m.Meta.IsUnique && plannedUniqueItemIds[primaryId].Contains(m.Slot.Item.ItemId));
+                if (hasUniqueConflict) return;
+
+                if (!TryEvictNonCraftingFromPrimary(remainingMembers.Count)) return;
+
+                foreach (var member in remainingMembers)
+                {
+                    MoveSingleMaterial(member);
+                }
+            }
+
+            // First try moving entire crafting material kinds together.
+            foreach (var kindGroup in outsideMaterials
+                .GroupBy(x => x.KindKey, StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                TryMoveMaterialBatch(kindGroup.ToList());
+            }
+
+            // Second pass: if a kind was split across multiple outside containers and one container's chunk fits, move it.
+            foreach (var chunk in outsideMaterials
+                .Where(x => !movedKeys.Contains(x.Slot.SlotKey))
+                .GroupBy(x => (ContainerId: placements[x.Slot.SlotKey].TargetContainerId, x.KindKey))
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key.KindKey, StringComparer.OrdinalIgnoreCase))
+            {
+                TryMoveMaterialBatch(chunk.ToList());
+            }
+
+            // Third pass: if free slots still remain in primaryMaterialsRetainer, fill them with any remaining outside materials.
+            foreach (var member in outsideMaterials.Where(x => !movedKeys.Contains(x.Slot.SlotKey)))
+            {
+                if (!HasRegularSpace(primaryId, member.Meta, member.Slot.Item.ItemId)) break;
+                MoveSingleMaterial(member);
+            }
+        }
+
+        // 7h. Duck Bones always go together with Allagan Platinum Piece (or other Allagan gil piece) wherever it is.
+        var allaganAnchorTarget = allSlots
+            .Where(s => metadataById.TryGetValue(s.Item.ItemId, out var m)
+                && m.Name.Contains("Allagan Platinum Piece", StringComparison.OrdinalIgnoreCase))
+            .Select(s => placements[s.SlotKey].TargetContainerId)
+            .FirstOrDefault()
+            ?? allSlots
+                .Where(s => metadataById.TryGetValue(s.Item.ItemId, out var m)
+                    && StorageGroupResolver.IsAllaganGilPiece(m))
+                .Select(s => placements[s.SlotKey].TargetContainerId)
+                .FirstOrDefault();
+
+        if (!string.IsNullOrWhiteSpace(allaganAnchorTarget)
+            && containerMeta.TryGetValue(allaganAnchorTarget, out var allaganTargetMeta)
+            && allaganTargetMeta.Tier != StorageTier.Excluded)
+        {
+            foreach (var slot in allSlots)
+            {
+                if (IsLockedSlot(slot)) continue;
+                if (!metadataById.TryGetValue(slot.Item.ItemId, out var meta)) continue;
+                if (!meta.Name.Contains("Duck Bones", StringComparison.OrdinalIgnoreCase)) continue;
+                var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                if (string.Equals(currentTarget, allaganAnchorTarget, StringComparison.Ordinal)) continue;
+                if (plannedSlotsUsed[allaganAnchorTarget] < allaganTargetMeta.Capacity
+                    && (meta.IsUnique != true || !plannedUniqueItemIds[allaganAnchorTarget].Contains(slot.Item.ItemId)))
+                {
+                    MovePlacement(slot, meta, allaganAnchorTarget, $"Placed Duck Bones alongside Allagan Platinum in {allaganTargetMeta.DisplayName}.");
+                }
+            }
+        }
+
+        // 7i. Totems (BattleTotems: totems, raid books, normal raid exchange, weapon & gear coffers)
+        // must NEVER end up separated across retainers when any single retainer can hold them all.
+        var totemSlots = allSlots.Where(slot =>
+        {
+            if (IsLockedSlot(slot)) return false;
+            if (PlayerInventoryPolicy.IsImmediateSalePlacement(placements[slot.SlotKey])) return false;
+            if (curatedBySlotKey.TryGetValue(slot.SlotKey, out var cur) && cur.Targets.Count > 0) return false;
+            if (!metadataById.TryGetValue(slot.Item.ItemId, out var meta)) return false;
+            var group = StorageGroupResolver.Resolve(
+                slot.Item.ItemId,
+                meta.Name,
+                meta.UiCategoryName,
+                meta.IsEquippable,
+                settings.StorageGroups,
+                meta.SearchCategoryName,
+                meta.ExchangesForDyeableGear,
+                meta.IsNormalRaidNonDyeableExchange);
+            return group == StorageGroup.BattleTotems;
+        }).ToList();
+
+        if (totemSlots.Count > 1
+            && totemSlots.Select(s => placements[s.SlotKey].TargetContainerId).Distinct(StringComparer.Ordinal).Count() > 1)
+        {
+            var totemCountByContainer = totemSlots
+                .GroupBy(s => placements[s.SlotKey].TargetContainerId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+            var nonMarketRetainers = containerMeta.Values
+                .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer && !IsMarketStagingRetainer(c, settings))
+                .ToList();
+            if (nonMarketRetainers.Count == 0)
+            {
+                nonMarketRetainers = containerMeta.Values
+                    .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer)
+                    .ToList();
+            }
+
+            var electedTotemRetainer = nonMarketRetainers
+                .OrderByDescending(c => c.EffectiveCapacity >= totemSlots.Count)
+                .ThenByDescending(c => c.Role?.PreferredStorageGroups.Contains(StorageGroup.BattleTotems) == true)
+                .ThenByDescending(c => (c.EffectiveCapacity - (plannedSlotsUsed[c.ContainerId] - totemCountByContainer.GetValueOrDefault(c.ContainerId))) >= totemSlots.Count)
+                .ThenByDescending(c => totemCountByContainer.GetValueOrDefault(c.ContainerId))
+                .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                .ThenBy(c => c.Priority)
+                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                .FirstOrDefault();
+
+            if (electedTotemRetainer is not null)
+            {
+                var totemHomeId = electedTotemRetainer.ContainerId;
+                var outsideTotems = totemSlots
+                    .Where(s => !string.Equals(placements[s.SlotKey].TargetContainerId, totemHomeId, StringComparison.Ordinal))
+                    .ToList();
+
+                // Evict non-totem, non-locked, non-curated items from totemHomeId if needed so ALL totems fit together.
+                while (Math.Min(electedTotemRetainer.EffectiveCapacity - plannedSlotsUsed[totemHomeId], electedTotemRetainer.Capacity - plannedSlotsUsed[totemHomeId]) < outsideTotems.Count)
+                {
+                    var evictable = allSlots.FirstOrDefault(other =>
+                    {
+                        if (!string.Equals(placements[other.SlotKey].TargetContainerId, totemHomeId, StringComparison.Ordinal)) return false;
+                        if (IsLockedSlot(other) || PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])) return false;
+                        if (curatedBySlotKey.TryGetValue(other.SlotKey, out var oc) && oc.Targets.Count > 0) return false;
+                        metadataById.TryGetValue(other.Item.ItemId, out var om);
+                        var og = om is null
+                            ? StorageGroup.Miscellaneous
+                            : StorageGroupResolver.Resolve(other.Item.ItemId, om.Name, om.UiCategoryName,
+                                om.IsEquippable, settings.StorageGroups, om.SearchCategoryName,
+                                om.ExchangesForDyeableGear, om.IsNormalRaidNonDyeableExchange);
+                        return og != StorageGroup.BattleTotems;
+                    });
+
+                    if (evictable is null) break;
+
+                    metadataById.TryGetValue(evictable.Item.ItemId, out var evictMeta);
+                    var evictGroup = evictMeta is null
+                        ? StorageGroup.Miscellaneous
+                        : StorageGroupResolver.Resolve(evictable.Item.ItemId, evictMeta.Name, evictMeta.UiCategoryName,
+                            evictMeta.IsEquippable, settings.StorageGroups, evictMeta.SearchCategoryName,
+                            evictMeta.ExchangesForDyeableGear, evictMeta.IsNormalRaidNonDyeableExchange);
+                    var evictProhibitedMarket = IsProhibitedFromMarketStaging(evictable.Item, evictMeta, evictGroup);
+                    var evictDest = containerMeta.Values
+                        .Where(c => c.Tier != StorageTier.Excluded
+                            && c.Type == ContainerType.Retainer
+                            && !string.Equals(c.ContainerId, totemHomeId, StringComparison.Ordinal)
+                            && (!evictProhibitedMarket || !IsMarketStagingRetainer(c, settings))
+                            && HasRegularSpace(c.ContainerId, evictMeta, evictable.Item.ItemId))
+                        .OrderByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                        .ThenBy(c => c.Priority)
+                        .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                        .FirstOrDefault();
+
+                    if (evictDest is null) break;
+                    MovePlacement(evictable, evictMeta, evictDest.ContainerId, $"Relocated to {evictDest.DisplayName} to keep all totems together.");
                 }
 
-                var hasUniqueConflict = members.Any(m => m.Meta.IsUnique && plannedUniqueItemIds[primaryId].Contains(m.Slot.Item.ItemId));
-                if (hasUniqueConflict)
+                foreach (var slot in outsideTotems)
                 {
-                    continue;
-                }
-
-                foreach (var member in members)
-                {
-                    MovePlacement(member.Slot, member.Meta, primaryId, $"Consolidated crafting materials into {primaryMaterialsRetainer.DisplayName}.");
+                    metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                    if (HasRegularSpace(totemHomeId, meta, slot.Item.ItemId))
+                    {
+                        MovePlacement(slot, meta, totemHomeId, $"Consolidated totems together in {electedTotemRetainer.DisplayName}.");
+                    }
                 }
             }
         }
@@ -2149,7 +2582,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     break;
                 }
 
-                var take = Math.Min(remaining, AvailableCapacityForGroup(r, g.UiCategory, ignoreCategoryShareCap: g.IsMateria || g.IsFieldOps || g.IsMarketPriority));
+                var take = Math.Min(remaining, AvailableCapacityForGroup(r, g.UiCategory, ignoreCategoryShareCap: g.IsMateria || g.IsFieldOps || g.IsMarketPriority || g.IsBattleTotems));
                 if (take <= 0)
                 {
                     continue;

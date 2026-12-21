@@ -21,6 +21,13 @@ public sealed class ProtectedRuleEvaluator : IRuleEvaluator
         var stack = context.ItemStack;
         var meta = context.Metadata;
 
+        // Materia is never Off-Limits / Protected in storage containers.
+        if (StorageGroupResolver.IsMateriaItem(meta)
+            && context.Container.Type is not (ContainerType.Equipped or ContainerType.RetainerEquipped or ContainerType.RetainerMarket))
+        {
+            return null;
+        }
+
         if (context.UserOverride?.IsOffLimits == true)
         {
             tags.Add(ClassificationTags.OffLimits);

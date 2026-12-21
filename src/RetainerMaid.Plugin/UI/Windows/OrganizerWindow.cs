@@ -186,6 +186,7 @@ public sealed class OrganizerWindow
         {
             if (cabinetScroll)
             {
+                _organizerState.BeginBoxSelectFrame();
                 // Auto-scroll cabinet smoothly when dragging near top or bottom edge
                 if (_organizerState.IsDragActive)
                 {
@@ -274,6 +275,7 @@ public sealed class OrganizerWindow
                 // to draw even when far off-screen, so mouse-wheel scrolling stays free afterwards.
                 var cabinetPos = ImGui.GetWindowPos();
                 var cabinetSize = ImGui.GetWindowSize();
+                InventoryGrid.HandleBoxSelection(_organizerState, cabinetPos, cabinetPos + cabinetSize, theme);
                 _organizerState.ApplyPendingScrollFocus(
                     cabinetPos.Y,
                     cabinetPos.Y + cabinetSize.Y,
