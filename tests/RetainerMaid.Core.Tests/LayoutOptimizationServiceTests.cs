@@ -613,7 +613,7 @@ public sealed class LayoutOptimizationServiceTests
             MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, true, now, [
                 MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
                 MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
-            ], retainerId: 1),
+            ], retainerId: 3),
             MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, true, now, [
                 MakeStack("retainer:2", "RetainerPage1", 0, 200, 5),
                 MakeStack("retainer:2", "RetainerPage1", 1, 201, 5),
@@ -622,7 +622,7 @@ public sealed class LayoutOptimizationServiceTests
                 MakeStack("retainer:3", "RetainerPage1", 0, 102, 5),
                 MakeStack("retainer:3", "RetainerPage1", 1, 202, 5),
                 MakeStack("retainer:3", "RetainerPage1", 2, 300, 1),
-            ], retainerId: 3),
+            ], retainerId: 1),
         ]);
 
         var suggestion = PlannerWizard.Suggest(
@@ -633,7 +633,7 @@ public sealed class LayoutOptimizationServiceTests
             new Dictionary<string, StackLayoutOverride>(),
             PlannerWizardGoal.ReduceRetainers,
             new Dictionary<string, HashSet<StorageGroup>>(),
-            new HashSet<string> { "retainer:1", "retainer:2" });
+            reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2));
 
         Assert.Empty(suggestion.UnassignedKeys);
         Assert.Equal("retainer:1", suggestion.Destinations["retainer:3|RetainerPage1|0"]);

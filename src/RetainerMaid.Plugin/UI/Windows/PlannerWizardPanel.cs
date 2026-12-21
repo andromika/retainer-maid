@@ -13,7 +13,8 @@ public sealed class PlannerWizardPanel
     public bool IsOpen { get; set; }
     private PlannerWizardGoal _goal;
     private int _retainerCount = 2;
-    private readonly HashSet<string> _retained = new(StringComparer.Ordinal);
+    private bool _keepExceedingInNextUnlockableRetainer = true;
+    private PremiumSaddlebagReductionMode _premiumSaddlebagMode = PremiumSaddlebagReductionMode.Excluded;
     private readonly Dictionary<string, HashSet<StorageGroup>> _groups = new(StringComparer.Ordinal);
     private PlannerWizardSuggestion? _suggestion;
     private bool _chooseTypes;
@@ -27,14 +28,18 @@ public sealed class PlannerWizardPanel
         var goalIndex = (int)_goal;
         if (ImGui.Combo("Goal", ref goalIndex, goals, goals.Length))
         {
-            _goal = (PlannerWizardGoal)goalIndex; _chooseTypes = false; _suggestion = null; _retained.Clear();
+            _goal = (PlannerWizardGoal)goalIndex;
+            _chooseTypes = false;
+            _suggestion = null;
         }
         var inventories = planner.PlannerInventories;
-        var retainers = inventories.Where(c => c.Type == ContainerType.Retainer)
-            .OrderBy(c => c.DisplayName, StringComparer.Ordinal).ToList();
+        var retainers = PlannerWizard.OrderRetainersByMostRecentCreation(inventories);
+        var hasPremiumSaddlebag = inventories.Any(c => c.Type == ContainerType.PremiumSaddlebag);
+        RetainerReductionSelection? reductionSelection = null;
+        HashSet<string>? keptRetainerIds = null;
+
         if (_goal == PlannerWizardGoal.ReduceRetainers)
         {
-            _retained.IntersectWith(retainers.Select(c => c.ContainerId));
             if (retainers.Count < 2)
             {
                 ImGui.TextWrapped("At least two available retainers are required for this goal.");
@@ -43,20 +48,74 @@ public sealed class PlannerWizardPanel
             if (ImGui.InputInt("Retainers to keep", ref _retainerCount))
             {
                 _retainerCount = Math.Clamp(_retainerCount, 2, retainers.Count);
-                _retained.Clear(); _chooseTypes = false; _suggestion = null;
+                _premiumSaddlebagMode = PlannerWizard.NormalizePremiumSaddlebagMode(_premiumSaddlebagMode, _retainerCount);
+                _chooseTypes = false;
+                _suggestion = null;
             }
             _retainerCount = Math.Clamp(_retainerCount, 2, retainers.Count);
-            if (_retained.Count == 0)
-                foreach (var c in retainers.Take(_retainerCount)) _retained.Add(c.ContainerId);
-            foreach (var c in retainers)
+            _premiumSaddlebagMode = PlannerWizard.NormalizePremiumSaddlebagMode(_premiumSaddlebagMode, _retainerCount);
+
+            reductionSelection = PlannerWizard.SelectRetainersForReduction(inventories, _retainerCount);
+            keptRetainerIds = reductionSelection.KeptRetainers
+                .Select(c => c.ContainerId)
+                .ToHashSet(StringComparer.Ordinal);
+
+            ImGui.TextColored(theme.Palette.TextSecondary,
+                $"Retainers to keep (most recently created): {string.Join(", ", reductionSelection.KeptRetainers.Select(c => c.DisplayName))}");
+
+            var nextRetainer = reductionSelection.NextUnlockableRetainer;
+            var nextLabel = nextRetainer is not null
+                ? $"Keep exceeding items in next unlockable retainer ({nextRetainer.DisplayName})"
+                : "Keep exceeding items in next unlockable retainer (all retainers kept)";
+            using (ImRaii.Disabled(nextRetainer is null))
             {
-                var keep = _retained.Contains(c.ContainerId);
-                if (ImGui.Checkbox($"Keep {c.DisplayName}##{c.ContainerId}", ref keep))
+                if (ImGui.Checkbox(nextLabel, ref _keepExceedingInNextUnlockableRetainer))
                 {
-                    if (keep && _retained.Count < _retainerCount) _retained.Add(c.ContainerId);
-                    else if (!keep) _retained.Remove(c.ContainerId);
                     _suggestion = null;
                 }
+            }
+            if (_keepExceedingInNextUnlockableRetainer && nextRetainer is not null)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
+                ImGui.TextWrapped("Notice: Exceeding items placed in this retainer will be unretrievable while the retainer subscription is not active, but they will never be lost.");
+                ImGui.PopStyleColor();
+            }
+
+            var canKeepPremiumActive = hasPremiumSaddlebag && _retainerCount >= 3;
+            var keepPremiumActive = _premiumSaddlebagMode == PremiumSaddlebagReductionMode.KeepActive;
+            using (ImRaii.Disabled(!canKeepPremiumActive))
+            {
+                if (ImGui.Checkbox("Keep Premium Saddlebag considered as active (3+ retainers)", ref keepPremiumActive))
+                {
+                    _premiumSaddlebagMode = keepPremiumActive
+                        ? PremiumSaddlebagReductionMode.KeepActive
+                        : PremiumSaddlebagReductionMode.Excluded;
+                    _suggestion = null;
+                }
+            }
+
+            var offloadPremium = _premiumSaddlebagMode == PremiumSaddlebagReductionMode.OffloadArchive;
+            using (ImRaii.Disabled(!hasPremiumSaddlebag))
+            {
+                if (ImGui.Checkbox("Use Premium Saddlebag as offloading area for items not needed soon", ref offloadPremium))
+                {
+                    _premiumSaddlebagMode = offloadPremium
+                        ? PremiumSaddlebagReductionMode.OffloadArchive
+                        : PremiumSaddlebagReductionMode.Excluded;
+                    _suggestion = null;
+                }
+            }
+            if (offloadPremium && hasPremiumSaddlebag)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
+                ImGui.TextWrapped("Notice: Items offloaded to the Premium Saddlebag will be unretrievable while the Companion App subscription is not active, but they will never be lost.");
+                ImGui.PopStyleColor();
+            }
+            else if (!hasPremiumSaddlebag)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
+                ImGui.TextWrapped("Premium Saddlebag is not available in the current snapshot.");
+                ImGui.PopStyleColor();
             }
         }
         if (_goal != PlannerWizardGoal.ReviewTrash && MaidButton.Secondary(_chooseTypes ? "Hide item types" : "Choose item types per inventory", theme))
@@ -66,7 +125,12 @@ public sealed class PlannerWizardPanel
             ImGui.TextWrapped("Select the storage groups each inventory should receive. Unmatched items stay in place when space allows.");
             using var scroll = ImRaii.Child("##WizardGroups", new Vector2(0, 180f * theme.Style.Scale), true);
             if (scroll)
-                foreach (var c in inventories.Where(c => c.Type != ContainerType.Retainer || _goal != PlannerWizardGoal.ReduceRetainers || _retained.Contains(c.ContainerId)))
+                foreach (var c in inventories.Where(c =>
+                    _goal != PlannerWizardGoal.ReduceRetainers
+                    || (c.Type == ContainerType.Retainer
+                        ? keptRetainerIds?.Contains(c.ContainerId) == true
+                        : c.Type != ContainerType.PremiumSaddlebag
+                          || (_premiumSaddlebagMode == PremiumSaddlebagReductionMode.KeepActive && _retainerCount >= 3))))
                 {
                     if (!_groups.TryGetValue(c.ContainerId, out var selected)) _groups[c.ContainerId] = selected = [];
                     using var id = ImRaii.PushId(c.ContainerId);
@@ -83,10 +147,16 @@ public sealed class PlannerWizardPanel
                     }
                 }
         }
-        var valid = _goal != PlannerWizardGoal.ReduceRetainers || _retained.Count == _retainerCount;
-        using (ImRaii.Disabled(!valid))
-            if (MaidButton.Primary("Preview suggestions", theme))
-                _suggestion = planner.SuggestWizardPlan(_goal, _groups, _retained);
+        if (MaidButton.Primary("Preview suggestions", theme))
+        {
+            var reduceOptions = _goal == PlannerWizardGoal.ReduceRetainers
+                ? new ReduceRetainersOptions(
+                    _retainerCount,
+                    _keepExceedingInNextUnlockableRetainer,
+                    PlannerWizard.NormalizePremiumSaddlebagMode(_premiumSaddlebagMode, _retainerCount))
+                : null;
+            _suggestion = planner.SuggestWizardPlan(_goal, _groups, reduceOptions);
+        }
         if (_suggestion is null) return;
         ImGui.TextWrapped($"{_suggestion.Destinations.Count} assigned stacks · {_suggestion.UnassignedKeys.Count} unassigned · {_suggestion.TrashReviewKeys.Count} potential trash stacks");
         if (_goal != PlannerWizardGoal.ReviewTrash && _suggestion.UnassignedKeys.Count > 0)
@@ -104,7 +174,15 @@ public sealed class PlannerWizardPanel
         }
         else
             foreach (var group in _suggestion.Destinations.Values.GroupBy(id => id))
-                ImGui.TextUnformatted($"{inventories.FirstOrDefault(c => c.ContainerId == group.Key)?.DisplayName ?? group.Key} · {group.Count()} stacks");
+            {
+                var displayName = inventories.FirstOrDefault(c => c.ContainerId == group.Key)?.DisplayName ?? group.Key;
+                var suffix = string.Equals(group.Key, _suggestion.NextUnlockableRetainerId, StringComparison.Ordinal)
+                    ? " (next unlockable · overflow)"
+                    : string.Equals(group.Key, _suggestion.OffloadPremiumSaddlebagId, StringComparison.Ordinal)
+                        ? " (offload archive)"
+                        : string.Empty;
+                ImGui.TextUnformatted($"{displayName}{suffix} · {group.Count()} stacks");
+            }
         if (MaidButton.Primary("Apply suggestions to draft", theme))
         {
             var limboKeys = _goal != PlannerWizardGoal.ReviewTrash && _suggestion.UnassignedKeys.Count > 0

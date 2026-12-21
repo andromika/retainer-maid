@@ -8,25 +8,142 @@ namespace RetainerMaid.Core.Planning;
 
 public enum PlannerWizardGoal { Organize, ReduceRetainers, ReviewTrash }
 
+public enum PremiumSaddlebagReductionMode
+{
+    /// <summary>Premium Saddlebag is excluded as a destination during retainer reduction.</summary>
+    Excluded = 0,
+    /// <summary>Keep the Premium Saddlebag considered as active (only valid when keeping 3 or more retainers).</summary>
+    KeepActive = 1,
+    /// <summary>Use the Premium Saddlebag as an offloading area for items not needed in the near future.</summary>
+    OffloadArchive = 2,
+}
+
+public sealed record ReduceRetainersOptions(
+    int RetainersToKeep = 2,
+    bool KeepExceedingInNextUnlockableRetainer = true,
+    PremiumSaddlebagReductionMode PremiumSaddlebagMode = PremiumSaddlebagReductionMode.Excluded);
+
+public sealed record RetainerReductionSelection(
+    IReadOnlyList<ContainerSnapshot> KeptRetainers,
+    ContainerSnapshot? NextUnlockableRetainer);
+
 public sealed record PlannerWizardSuggestion(
     IReadOnlyDictionary<string, string> Destinations,
     IReadOnlyList<string> TrashReviewKeys,
-    IReadOnlyList<string> UnassignedKeys);
+    IReadOnlyList<string> UnassignedKeys,
+    string? NextUnlockableRetainerId = null,
+    string? OffloadPremiumSaddlebagId = null);
 
 public static class PlannerWizard
 {
+    private static readonly HashSet<string> ArchiveCuratedRuleIds = new(StringComparer.Ordinal)
+    {
+        "expired-invitations",
+        "old-medicine",
+        "field-materials",
+        "tokens",
+    };
+
+    private static readonly HashSet<string> ActiveCuratedRuleIds = new(StringComparer.Ordinal)
+    {
+        "invitations",
+        "rare-dyes",
+        "dyes-glam",
+        "gc-ticket",
+        "staple-items",
+        "deep-pots",
+        "top-food",
+        "top-medicine",
+        "rng",
+    };
+
+    /// <summary>
+    /// Orders retainers by creation order, most recently created first.
+    /// In FFXIV, RetainerId increases monotonically on creation regardless of bell display order.
+    /// </summary>
+    public static IReadOnlyList<ContainerSnapshot> OrderRetainersByMostRecentCreation(
+        IEnumerable<ContainerSnapshot> containers)
+        => containers
+            .Where(c => c.Type == ContainerType.Retainer)
+            .OrderByDescending(c => c.RetainerId ?? 0UL)
+            .ThenByDescending(c => c.ContainerId, StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>
+    /// Mandatorily selects the most recently created retainers to keep and identifies the next unlockable retainer.
+    /// </summary>
+    public static RetainerReductionSelection SelectRetainersForReduction(
+        IEnumerable<ContainerSnapshot> containers,
+        int retainersToKeep)
+    {
+        var ordered = OrderRetainersByMostRecentCreation(containers);
+        if (ordered.Count == 0)
+        {
+            return new([], null);
+        }
+
+        var count = Math.Clamp(retainersToKeep, 1, ordered.Count);
+        var kept = ordered.Take(count).ToList();
+        var nextUnlockable = count < ordered.Count ? ordered[count] : null;
+        return new(kept, nextUnlockable);
+    }
+
+    public static PremiumSaddlebagReductionMode NormalizePremiumSaddlebagMode(
+        PremiumSaddlebagReductionMode mode,
+        int retainersToKeep)
+        => mode == PremiumSaddlebagReductionMode.KeepActive && retainersToKeep < 3
+            ? PremiumSaddlebagReductionMode.Excluded
+            : mode;
+
     public static PlannerWizardSuggestion Suggest(
         CharacterInventoryState state, IMetadataService metadata, PlanningSettings settings,
         IReadOnlyDictionary<string, DispositionDecision> decisions, IReadOnlyDictionary<string, StackLayoutOverride> overrides,
         PlannerWizardGoal goal, IReadOnlyDictionary<string, HashSet<StorageGroup>> groups,
-        IReadOnlySet<string>? retainedRetainers = null,
-        IReadOnlySet<string>? gearsetLockedKeys = null)
+        IReadOnlySet<string>? gearsetLockedKeys = null,
+        ReduceRetainersOptions? reduceOptions = null)
     {
         var containers = state.Containers.Select(c => c.Snapshot)
             .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings)).ToList();
-        var targets = containers.Where(c => goal != PlannerWizardGoal.ReduceRetainers
-            || c.Type != ContainerType.Retainer || retainedRetainers?.Contains(c.ContainerId) == true).ToList();
-        var free = targets.ToDictionary(
+
+        var effectiveReduce = reduceOptions ?? new ReduceRetainersOptions();
+        RetainerReductionSelection? reductionSelection = null;
+        HashSet<string>? keptRetainerIds = null;
+        ContainerSnapshot? nextUnlockableRetainer = null;
+        ContainerSnapshot? premiumOffloadContainer = null;
+        var effectivePremiumMode = PremiumSaddlebagReductionMode.Excluded;
+
+        if (goal == PlannerWizardGoal.ReduceRetainers)
+        {
+            reductionSelection = SelectRetainersForReduction(containers, effectiveReduce.RetainersToKeep);
+            keptRetainerIds = reductionSelection.KeptRetainers
+                .Select(r => r.ContainerId)
+                .ToHashSet(StringComparer.Ordinal);
+            nextUnlockableRetainer = effectiveReduce.KeepExceedingInNextUnlockableRetainer
+                ? reductionSelection.NextUnlockableRetainer
+                : null;
+            effectivePremiumMode = NormalizePremiumSaddlebagMode(
+                effectiveReduce.PremiumSaddlebagMode,
+                reductionSelection.KeptRetainers.Count);
+            if (effectivePremiumMode == PremiumSaddlebagReductionMode.OffloadArchive)
+            {
+                premiumOffloadContainer = containers.FirstOrDefault(c => c.Type == ContainerType.PremiumSaddlebag);
+            }
+        }
+
+        var targets = containers.Where(c =>
+            goal != PlannerWizardGoal.ReduceRetainers
+            || (c.Type == ContainerType.Retainer
+                ? keptRetainerIds?.Contains(c.ContainerId) == true
+                : c.Type != ContainerType.PremiumSaddlebag
+                  || effectivePremiumMode == PremiumSaddlebagReductionMode.KeepActive)).ToList();
+
+        var allDestinations = new List<ContainerSnapshot>(targets);
+        if (nextUnlockableRetainer is not null && allDestinations.All(c => c.ContainerId != nextUnlockableRetainer.ContainerId))
+            allDestinations.Add(nextUnlockableRetainer);
+        if (premiumOffloadContainer is not null && allDestinations.All(c => c.ContainerId != premiumOffloadContainer.ContainerId))
+            allDestinations.Add(premiumOffloadContainer);
+
+        var free = allDestinations.ToDictionary(
             c => c.ContainerId,
             c => c.Type == ContainerType.PlayerInventory
                 ? PlayerInventoryPolicy.EffectiveRegularCapacity(c.Capacity, settings.PlayerInventoryFreeSlotReserve)
@@ -42,7 +159,7 @@ public static class PlannerWizard
             c => c.ContainerId,
             _ => SlotLinearMapper.ArmouryCategories.ToDictionary(cat => cat.SubContainerKey, cat => cat.Capacity, StringComparer.Ordinal),
             StringComparer.Ordinal);
-        var unique = targets.ToDictionary(c => c.ContainerId, _ => new HashSet<uint>(), StringComparer.Ordinal);
+        var unique = allDestinations.ToDictionary(c => c.ContainerId, _ => new HashSet<uint>(), StringComparer.Ordinal);
         var destinations = new Dictionary<string, string>(StringComparer.Ordinal);
         var trash = new List<string>();
         var unassigned = new List<string>();
@@ -82,16 +199,16 @@ public static class PlannerWizard
             t => t,
             t => CuratedArrangementRules.ResolveContainers(t, state, settings).Where(targetIds.Contains).ToList());
 
-        List<string>? ResolveCurated(ItemStack stack, string key, ItemMetadata? meta, DispositionDecision? decision)
+        (string? RuleId, List<string>? Targets) ResolveCurated(ItemStack stack, string key, ItemMetadata? meta, DispositionDecision? decision)
         {
-            if (goal == PlannerWizardGoal.ReviewTrash || meta is null) return null;
+            if (goal == PlannerWizardGoal.ReviewTrash || meta is null) return (null, null);
             var ownedGlam = itemCounts.GetValueOrDefault(stack.ItemId) > 1
                 || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
                 || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
             var expired = CuratedArrangementRules.IsInvitationExpired(
                 stack, meta, nowUtc, settings.Curated.IsExpired(state.CharacterContentId, key));
             var ruleId = CuratedArrangementRules.Match(meta, settings.Curated, levels.Food, levels.Medicine, ownedGlam, expired);
-            if (ruleId is null) return null;
+            if (ruleId is null) return (null, null);
             var resolved = new List<string>();
             foreach (var target in CuratedArrangementRules.Targets(ruleId, settings.Curated))
             {
@@ -102,7 +219,37 @@ public static class PlannerWizard
                 }
                 resolved.AddRange(curatedTargetsByTarget[target]);
             }
-            return resolved.Count > 0 ? resolved.Distinct(StringComparer.Ordinal).ToList() : null;
+            return (ruleId, resolved.Count > 0 ? resolved.Distinct(StringComparer.Ordinal).ToList() : null);
+        }
+
+        static bool IsImmediateNeedItem(DispositionDecision? decision, string? curatedRuleId, bool isImmediateSale)
+        {
+            if (isImmediateSale) return true;
+            if (curatedRuleId is not null && ActiveCuratedRuleIds.Contains(curatedRuleId)) return true;
+            if (decision is null) return false;
+            if (decision.Action is ItemDisposition.KeepAccessible or ItemDisposition.OffLimits) return true;
+            return decision.Classification.HasTag(ClassificationTags.ImmediatelyUseful)
+                || decision.Classification.HasTag(ClassificationTags.ShortTermUseful)
+                || decision.Classification.HasTag(ClassificationTags.ActiveGoal);
+        }
+
+        static int OffloadArchivePriority(
+            DispositionDecision? decision,
+            string? curatedRuleId,
+            SpaceAllocationRank importanceRank,
+            bool isImmediateSale,
+            bool locked)
+        {
+            if (locked || IsImmediateNeedItem(decision, curatedRuleId, isImmediateSale))
+                return 0;
+            if (curatedRuleId is not null && ArchiveCuratedRuleIds.Contains(curatedRuleId))
+                return 3;
+            if (decision?.Classification.HasTag(ClassificationTags.LongTermStorage) == true
+                || decision?.Action == ItemDisposition.MoveToPaidRetainer)
+                return 2;
+            if (importanceRank.IsLowImportance)
+                return 1;
+            return 0;
         }
 
         var enriched = stacks.Select(entry =>
@@ -115,11 +262,56 @@ public static class PlannerWizard
             var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true
                 || gearsetLockedKeys?.Contains(entry.Key) == true
                 || inArmouryChest;
-            var curated = locked ? null : ResolveCurated(entry.Stack, entry.Key, entry.Meta, decision);
+            var (curatedRuleId, curated) = locked ? (null, null) : ResolveCurated(entry.Stack, entry.Key, entry.Meta, decision);
             var cohesionKey = LayoutOptimizationService.GetCategoryCohesionKey(entry.Meta, group);
             var importanceRank = SpaceAllocationImportance.Evaluate(entry.Meta, settings.CurrentItemLevel, settings.StorageGroups);
-            return new { entry.Stack, entry.Key, entry.Meta, Decision = decision, Group = group, Locked = locked, Curated = curated, CohesionKey = cohesionKey, ImportanceRank = importanceRank };
+            var isImmediateSale = PlayerInventoryPolicy.IsImmediateSaleDisposition(decision);
+            var offloadPriority = OffloadArchivePriority(decision, curatedRuleId, importanceRank, isImmediateSale, locked);
+            return new
+            {
+                entry.Stack,
+                entry.Key,
+                entry.Meta,
+                Decision = decision,
+                Group = group,
+                Locked = locked,
+                CuratedRuleId = curatedRuleId,
+                Curated = curated,
+                CohesionKey = cohesionKey,
+                ImportanceRank = importanceRank,
+                IsImmediateSale = isImmediateSale,
+                OffloadPriority = offloadPriority,
+            };
         }).ToList();
+
+        // When Premium Saddlebag is configured as an offloading archive for items not needed in the near future,
+        // proactively route archive/long-term/low-importance items into it before planning active storage.
+        var preOffloadedKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (premiumOffloadContainer is not null)
+        {
+            var offloadId = premiumOffloadContainer.ContainerId;
+            var offloadCandidates = enriched
+                .Where(e => e.OffloadPriority > 0)
+                .OrderByDescending(e => e.OffloadPriority)
+                .ThenByDescending(e => string.Equals(e.Stack.ContainerId, offloadId, StringComparison.Ordinal))
+                .ThenBy(e => e.ImportanceRank, SpaceAllocationImportance.DecisionLimboComparer)
+                .ThenBy(e => e.Key, StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var entry in offloadCandidates)
+            {
+                if (free[offloadId] <= 0) break;
+                if (entry.Meta?.IsUnique == true && unique[offloadId].Contains(entry.Stack.ItemId)) continue;
+                destinations[entry.Key] = offloadId;
+                free[offloadId]--;
+                if (entry.Meta?.IsUnique == true) unique[offloadId].Add(entry.Stack.ItemId);
+                preOffloadedKeys.Add(entry.Key);
+            }
+        }
+
+        var activeEnriched = preOffloadedKeys.Count == 0
+            ? enriched
+            : enriched.Where(e => !preOffloadedKeys.Contains(e.Key)).ToList();
 
         // Pre-plan whole-category home retainers so same-category items stay together when reducing or organizing retainers.
         var categoryHomeRetainers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -127,11 +319,11 @@ public static class PlannerWizard
         if (goal != PlannerWizardGoal.ReviewTrash && targetRetainers.Count > 1)
         {
             var reservedFree = targetRetainers.ToDictionary(c => c.ContainerId, c => c.Capacity, StringComparer.Ordinal);
-            foreach (var e in enriched.Where(x => x.Locked && reservedFree.ContainsKey(x.Stack.ContainerId)))
+            foreach (var e in activeEnriched.Where(x => x.Locked && reservedFree.ContainsKey(x.Stack.ContainerId)))
             {
                 reservedFree[e.Stack.ContainerId] = Math.Max(0, reservedFree[e.Stack.ContainerId] - 1);
             }
-            foreach (var e in enriched.Where(x => !x.Locked && !x.ImportanceRank.IsLowImportance && x.Curated is not null))
+            foreach (var e in activeEnriched.Where(x => !x.Locked && !x.ImportanceRank.IsLowImportance && x.Curated is not null))
             {
                 var firstCurated = e.Curated!.FirstOrDefault(id => reservedFree.TryGetValue(id, out var rem) && rem > 0);
                 if (firstCurated is not null)
@@ -140,7 +332,7 @@ public static class PlannerWizard
                 }
             }
 
-            var categoryGroups = enriched
+            var categoryGroups = activeEnriched
                 .Where(x => !x.Locked && !x.ImportanceRank.IsLowImportance && x.Curated is null && x.CohesionKey is not null)
                 .GroupBy(x => x.CohesionKey!, StringComparer.OrdinalIgnoreCase)
                 .Select(g => new
@@ -178,8 +370,8 @@ public static class PlannerWizard
 
         // Allocate space to locked items first, then normal/important items (with curated rules prioritized),
         // and finally low-importance items from least to most insignificant so the most insignificant items
-        // are the first to overflow into Decision Limbo when space runs out.
-        var orderedEntries = enriched
+        // are the first to overflow into the next unlockable retainer or Decision Limbo when space runs out.
+        var orderedEntries = activeEnriched
             .OrderByDescending(e => e.Locked)
             .ThenBy(e => e.ImportanceRank.IsLowImportance)
             .ThenByDescending(e => e.Curated is not null)
@@ -188,13 +380,17 @@ public static class PlannerWizard
 
         var importanceByKey = enriched.ToDictionary(e => e.Key, e => e.ImportanceRank, StringComparer.Ordinal);
 
+        // Include trash review tags even for pre-offloaded items.
+        foreach (var entry in enriched)
+        {
+            if (entry.IsImmediateSale || entry.Decision?.Classification.HasTag(ClassificationTags.NpcTrashCandidate) == true)
+                trash.Add(entry.Key);
+        }
+
         foreach (var entry in orderedEntries)
         {
-            var (stack, key, meta, decision, group, locked, curated, cohesionKey) =
-                (entry.Stack, entry.Key, entry.Meta, entry.Decision, entry.Group, entry.Locked, entry.Curated, entry.CohesionKey);
-            var isImmediateSale = PlayerInventoryPolicy.IsImmediateSaleDisposition(decision);
-            if (isImmediateSale || decision?.Classification.HasTag(ClassificationTags.NpcTrashCandidate) == true)
-                trash.Add(key);
+            var (stack, key, meta, decision, group, locked, curated, cohesionKey, isImmediateSale) =
+                (entry.Stack, entry.Key, entry.Meta, entry.Decision, entry.Group, entry.Locked, entry.Curated, entry.CohesionKey, entry.IsImmediateSale);
             var armourySubKey = SlotLinearMapper.ArmourySubKeyForItem(meta);
             var candidates = targets.Where(c =>
                 (c.Type == ContainerType.ArmouryChest
@@ -241,6 +437,27 @@ public static class PlannerWizard
                     .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
                     .FirstOrDefault();
             }
+
+            // When active storage is full, overflow exceeding items into the next unlockable retainer (if enabled)
+            // and/or remaining space in the offload Premium Saddlebag (if enabled) before sending to Decision Limbo.
+            if (target is null && goal == PlannerWizardGoal.ReduceRetainers)
+            {
+                if (nextUnlockableRetainer is not null
+                    && free[nextUnlockableRetainer.ContainerId] > 0
+                    && (meta?.IsUnique != true || !unique[nextUnlockableRetainer.ContainerId].Contains(stack.ItemId))
+                    && (!locked || nextUnlockableRetainer.ContainerId == stack.ContainerId))
+                {
+                    target = nextUnlockableRetainer;
+                }
+                else if (premiumOffloadContainer is not null
+                    && free[premiumOffloadContainer.ContainerId] > 0
+                    && (meta?.IsUnique != true || !unique[premiumOffloadContainer.ContainerId].Contains(stack.ItemId))
+                    && (!locked || premiumOffloadContainer.ContainerId == stack.ContainerId))
+                {
+                    target = premiumOffloadContainer;
+                }
+            }
+
             if (target is null)
             {
                 unassigned.Add(key);
@@ -259,6 +476,11 @@ public static class PlannerWizard
             .OrderBy(k => importanceByKey.GetValueOrDefault(k), SpaceAllocationImportance.DecisionLimboComparer)
             .ThenBy(k => k, StringComparer.Ordinal)
             .ToList();
-        return new(destinations, trash, orderedUnassigned);
+        return new(
+            destinations,
+            trash,
+            orderedUnassigned,
+            NextUnlockableRetainerId: nextUnlockableRetainer?.ContainerId,
+            OffloadPremiumSaddlebagId: premiumOffloadContainer?.ContainerId);
     }
 }

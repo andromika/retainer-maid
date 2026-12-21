@@ -233,7 +233,7 @@ public sealed class ArmouryChestPolicyTests
         var reduce = PlannerWizard.Suggest(
             state, metadata, new PlanningSettings(), new Dictionary<string, DispositionDecision>(),
             new Dictionary<string, StackLayoutOverride>(), PlannerWizardGoal.ReduceRetainers, groups,
-            new HashSet<string> { "retainer:1", "retainer:2" });
+            reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2));
         Assert.Equal(armouryId, reduce.Destinations[swordKey]);
         Assert.Equal(armouryId, reduce.Destinations[glamKey]);
     }

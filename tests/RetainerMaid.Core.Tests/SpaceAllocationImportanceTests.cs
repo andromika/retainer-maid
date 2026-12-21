@@ -256,7 +256,7 @@ public sealed class SpaceAllocationImportanceTests
             new Dictionary<string, StackLayoutOverride>(),
             PlannerWizardGoal.ReduceRetainers,
             new Dictionary<string, HashSet<StorageGroup>>(),
-            retainedRetainers: new HashSet<string>(["retainer:1", "retainer:2"], StringComparer.Ordinal));
+            reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2, KeepExceedingInNextUnlockableRetainer: false));
 
         var prismKey = OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 0);
         var copperKey = OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 1);

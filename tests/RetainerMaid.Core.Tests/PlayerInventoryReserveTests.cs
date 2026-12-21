@@ -131,8 +131,8 @@ public sealed class PlayerInventoryReserveTests
 
         var state = MakeState(now, [
             MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, playerItems),
-            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, now, [], retainerId: 1),
-            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, now, retainerItems, retainerId: 2),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, now, [], retainerId: 2),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, now, retainerItems, retainerId: 1),
         ]);
 
         var metadata = new FakeMetadataService(metaDict);
@@ -144,7 +144,7 @@ public sealed class PlayerInventoryReserveTests
         var suggestion = PlannerWizard.Suggest(
             state, metadata, new PlanningSettings(), dispositions,
             new Dictionary<string, StackLayoutOverride>(), PlannerWizardGoal.ReduceRetainers, groups,
-            new HashSet<string> { "retainer:1" });
+            reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 1));
 
         var regularInPlayer = suggestion.Destinations.Count(kv =>
             kv.Value == "player:inventory"

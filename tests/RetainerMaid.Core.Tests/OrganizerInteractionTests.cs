@@ -594,10 +594,10 @@ public sealed class OrganizerInteractionTests : IDisposable
     {
         var now = DateTimeOffset.UtcNow;
         var state = MakeState(now, [
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 2, now, [], 1),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 2, now, [], 3),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 2, now, [], 2),
             MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now,
-                [MakeStack("retainer:3", "RetainerPage1", 0, 100, 1), MakeStack("retainer:3", "RetainerPage1", 1, 101, 1)], 3),
+                [MakeStack("retainer:3", "RetainerPage1", 0, 100, 1), MakeStack("retainer:3", "RetainerPage1", 1, 101, 1)], 1),
         ]);
         var decisions = new Dictionary<string, DispositionDecision>
         {
@@ -606,7 +606,7 @@ public sealed class OrganizerInteractionTests : IDisposable
         var groups = new Dictionary<string, HashSet<StorageGroup>>();
         var overrides = new Dictionary<string, StackLayoutOverride>();
         var reduced = PlannerWizard.Suggest(state, MakeMetadata(), new PlanningSettings(), decisions, overrides,
-            PlannerWizardGoal.ReduceRetainers, groups, new HashSet<string> { "retainer:1", "retainer:2" });
+            PlannerWizardGoal.ReduceRetainers, groups, reduceOptions: new ReduceRetainersOptions(RetainersToKeep: 2));
         Assert.Empty(reduced.UnassignedKeys);
         Assert.All(reduced.Destinations.Values, id => Assert.Contains(id, new[] { "retainer:1", "retainer:2" }));
         var review = PlannerWizard.Suggest(state, MakeMetadata(), new PlanningSettings(), decisions, overrides,
@@ -744,9 +744,9 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var state = MakeState(now, [
             MakeContainer(armouryId, "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, [armouryStack]),
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 4, now, [], 1),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 4, now, [], 3),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 4, now, [], 2),
-            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 4, now, [retainerStack], 3),
+            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 4, now, [retainerStack], 1),
         ]);
 
         var ownership = new OwnershipAnalysisResult
@@ -786,7 +786,7 @@ public sealed class OrganizerInteractionTests : IDisposable
         var suggestion = service.SuggestWizardPlan(
             PlannerWizardGoal.ReduceRetainers,
             new Dictionary<string, HashSet<StorageGroup>>(),
-            new HashSet<string> { "retainer:1", "retainer:2" });
+            new ReduceRetainersOptions(RetainersToKeep: 2));
         Assert.NotNull(suggestion);
         Assert.Empty(suggestion!.UnassignedKeys);
         Assert.Equal(armouryId, suggestion.Destinations[armouryKey]);
@@ -812,12 +812,12 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var state = MakeState(now, [
             MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, []),
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 1, now, [MakeStack("retainer:1", "RetainerPage1", 0, 100, 10)], 1),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 1, now, [MakeStack("retainer:1", "RetainerPage1", 0, 100, 10)], 3),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 1, now, [MakeStack("retainer:2", "RetainerPage1", 0, 101, 10)], 2),
             MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now, [
                 MakeStack("retainer:3", "RetainerPage1", 0, 102, 10),
                 MakeStack("retainer:3", "RetainerPage1", 1, 103, 10),
-            ], 3),
+            ], 1),
         ]);
 
         var service = new DesiredLayoutService();
@@ -826,7 +826,7 @@ public sealed class OrganizerInteractionTests : IDisposable
         var suggestion = service.SuggestWizardPlan(
             PlannerWizardGoal.ReduceRetainers,
             new Dictionary<string, HashSet<StorageGroup>>(),
-            new HashSet<string> { "retainer:1", "retainer:2" });
+            new ReduceRetainersOptions(RetainersToKeep: 2, KeepExceedingInNextUnlockableRetainer: false));
         Assert.NotNull(suggestion);
         // Non-equipment leftovers must NOT spill into Armoury Chest; they must go to UnassignedKeys (Decision Limbo).
         Assert.Equal(2, suggestion!.UnassignedKeys.Count);

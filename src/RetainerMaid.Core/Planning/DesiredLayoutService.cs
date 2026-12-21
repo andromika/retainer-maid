@@ -61,9 +61,9 @@ public sealed class DesiredLayoutService
         .Where(c => IsPlannerInventory(c, _planningSettings)).ToList() ?? [];
 
     public PlannerWizardSuggestion? SuggestWizardPlan(PlannerWizardGoal goal,
-        IReadOnlyDictionary<string, HashSet<StorageGroup>> groups, IReadOnlySet<string>? retainedRetainers)
+        IReadOnlyDictionary<string, HashSet<StorageGroup>> groups, ReduceRetainersOptions? reduceOptions = null)
         => _state is null || _metadataService is null ? null : PlannerWizard.Suggest(
-            _state, _metadataService, _planningSettings, _dispositions, _activeOverrides, goal, groups, retainedRetainers, _gearsetLockedKeys);
+            _state, _metadataService, _planningSettings, _dispositions, _activeOverrides, goal, groups, _gearsetLockedKeys, reduceOptions);
 
     public static bool IsPlannerInventory(ContainerSnapshot container, PlanningSettings settings)
         => container.IsAvailable && IsWritableStorageType(container.Type)
