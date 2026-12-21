@@ -62,6 +62,21 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         InventoryType.PremiumSaddleBag2,
     ];
 
+    private static readonly InventoryType[] ArmouryBags =
+    [
+        InventoryType.ArmoryMainHand,
+        InventoryType.ArmoryOffHand,
+        InventoryType.ArmoryHead,
+        InventoryType.ArmoryBody,
+        InventoryType.ArmoryHands,
+        InventoryType.ArmoryLegs,
+        InventoryType.ArmoryFeets,
+        InventoryType.ArmoryEar,
+        InventoryType.ArmoryNeck,
+        InventoryType.ArmoryWrist,
+        InventoryType.ArmoryRings,
+    ];
+
     private static readonly InventoryType[] RetainerBags =
     [
         InventoryType.RetainerPage1,
@@ -279,6 +294,13 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for InventoryManager...");
         }
 
+        if (string.Equals(containerId, DalamudInventoryAdapter.PlayerArmouryId, StringComparison.Ordinal))
+        {
+            return AreBagsLoaded(invManager, ArmouryBags)
+                ? new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Armoury Chest is loaded.")
+                : new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for Armoury Chest...");
+        }
+
         if (string.Equals(containerId, DalamudInventoryAdapter.PlayerInventoryId, StringComparison.Ordinal))
         {
             if (IsPlayerInventoryWindowOpen())
@@ -454,7 +476,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         }
 
         // 4. Otherwise find the first verified empty slot in destination
-        var emptySlot = FindFirstEmptySlot(liveDest.ContainerId);
+        var emptySlot = FindFirstEmptySlot(liveDest.ContainerId, entry.ItemId);
         if (emptySlot is null)
         {
             return null;
@@ -653,7 +675,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         return -1;
     }
 
-    private static (string SubKey, int SlotIndex)? FindFirstEmptySlot(string containerId)
+    private (string SubKey, int SlotIndex)? FindFirstEmptySlot(string containerId, uint itemId)
     {
         var invManager = InventoryManager.Instance();
         if (invManager == null)
@@ -664,6 +686,9 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         InventoryType[]? bags = containerId switch
         {
             DalamudInventoryAdapter.PlayerInventoryId => PlayerBags,
+            DalamudInventoryAdapter.PlayerArmouryId => _inventoryAdapter.TryGetArmouryInventoryType(itemId, out var armType)
+                ? [armType]
+                : null,
             DalamudInventoryAdapter.PlayerSaddlebagId => SaddlebagBags,
             DalamudInventoryAdapter.PlayerPremiumSaddlebagId => PremiumSaddlebagBags,
             _ when containerId.StartsWith("retainer:", StringComparison.Ordinal) => RetainerBags,

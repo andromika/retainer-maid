@@ -900,7 +900,8 @@ public sealed class Plugin : IDalamudPlugin
             nowUtc,
             _latestUsageProfiles,
             loadedStackOverrides,
-            loadedLayoutOrder);
+            loadedLayoutOrder,
+            _latestOwnership);
 
         _latestPlan = plan;
         _latestDispositions = dispositions;

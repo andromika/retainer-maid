@@ -3,6 +3,7 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Planning;
 using CoreItemFlags = RetainerMaid.Core.Inventory.ItemFlags;
 
 namespace RetainerMaid.Plugin.Services;
@@ -84,6 +85,19 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
     }
 
     public bool IsCharacterLoaded => _clientState.IsLoggedIn && _playerState.IsLoaded && _playerState.ContentId != 0;
+
+    /// <summary>Returns the armory InventoryType for an equippable item, if it has a section.</summary>
+    public bool TryGetArmouryInventoryType(uint itemId, out InventoryType inventoryType)
+    {
+        var subKey = SlotLinearMapper.ArmourySubKeyForItem(_metadataService.GetItemMetadata(itemId));
+        if (subKey is not null && Enum.TryParse(subKey, out inventoryType))
+        {
+            return true;
+        }
+
+        inventoryType = default;
+        return false;
+    }
 
     public ulong CurrentCharacterContentId => _playerState.IsLoaded ? _playerState.ContentId : 0;
 
