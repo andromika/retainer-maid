@@ -48,24 +48,151 @@ public static class PlannerWizard
             return new(proposed, [], stacks.Where(s => !proposed.ContainsKey(s.Key)).Select(s => s.Key).ToList());
         }
 
-        foreach (var entry in stacks)
+        var nowUtc = DateTimeOffset.UtcNow;
+        var allMeta = stacks.Where(s => s.Meta is not null).Select(s => s.Meta!).ToList();
+        var levels = CuratedArrangementRules.HighestLevels(allMeta);
+        var itemCounts = stacks.GroupBy(s => s.Stack.ItemId).ToDictionary(g => g.Key, g => g.Count());
+        var targetIds = targets.Select(t => t.ContainerId).ToHashSet(StringComparer.Ordinal);
+        var curatedTargetsByTarget = Enum.GetValues<CuratedTarget>().ToDictionary(
+            t => t,
+            t => CuratedArrangementRules.ResolveContainers(t, state, settings).Where(targetIds.Contains).ToList());
+
+        List<string>? ResolveCurated(ItemStack stack, string key, ItemMetadata? meta, DispositionDecision? decision)
         {
-            var (stack, key, meta) = (entry.Stack, entry.Key, entry.Meta);
-            var decision = decisions.GetValueOrDefault(key);
+            if (goal == PlannerWizardGoal.ReviewTrash || meta is null) return null;
+            var ownedGlam = itemCounts.GetValueOrDefault(stack.ItemId) > 1
+                || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
+                || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+            var expired = CuratedArrangementRules.IsInvitationExpired(
+                stack, meta, nowUtc, settings.Curated.IsExpired(state.CharacterContentId, key));
+            var ruleId = CuratedArrangementRules.Match(meta, settings.Curated, levels.Food, levels.Medicine, ownedGlam, expired);
+            if (ruleId is null) return null;
+            var resolved = new List<string>();
+            foreach (var target in CuratedArrangementRules.Targets(ruleId, settings.Curated))
+            {
+                if (CuratedArrangementRules.IsReview(target))
+                {
+                    if (CuratedArrangementRules.CanSuggest(target, stack, meta, state, settings)) break;
+                    continue;
+                }
+                resolved.AddRange(curatedTargetsByTarget[target]);
+            }
+            return resolved.Count > 0 ? resolved.Distinct(StringComparer.Ordinal).ToList() : null;
+        }
+
+        var enriched = stacks.Select(entry =>
+        {
+            var decision = decisions.GetValueOrDefault(entry.Key);
+            var group = StorageGroupResolver.Resolve(entry.Stack.ItemId, entry.Meta?.Name, entry.Meta?.UiCategoryName,
+                entry.Meta?.IsEquippable == true, settings.StorageGroups, entry.Meta?.SearchCategoryName);
+            var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true;
+            var curated = locked ? null : ResolveCurated(entry.Stack, entry.Key, entry.Meta, decision);
+            var cohesionKey = LayoutOptimizationService.GetCategoryCohesionKey(entry.Meta, group);
+            return new { entry.Stack, entry.Key, entry.Meta, Decision = decision, Group = group, Locked = locked, Curated = curated, CohesionKey = cohesionKey };
+        }).ToList();
+
+        // Pre-plan whole-category home retainers so same-category items stay together when reducing or organizing retainers.
+        var categoryHomeRetainers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var targetRetainers = targets.Where(c => c.Type == ContainerType.Retainer).ToList();
+        if (goal != PlannerWizardGoal.ReviewTrash && targetRetainers.Count > 1)
+        {
+            var reservedFree = targetRetainers.ToDictionary(c => c.ContainerId, c => c.Capacity, StringComparer.Ordinal);
+            foreach (var e in enriched.Where(x => x.Locked && reservedFree.ContainsKey(x.Stack.ContainerId)))
+            {
+                reservedFree[e.Stack.ContainerId] = Math.Max(0, reservedFree[e.Stack.ContainerId] - 1);
+            }
+            foreach (var e in enriched.Where(x => !x.Locked && x.Curated is not null))
+            {
+                var firstCurated = e.Curated!.FirstOrDefault(id => reservedFree.TryGetValue(id, out var rem) && rem > 0);
+                if (firstCurated is not null)
+                {
+                    reservedFree[firstCurated]--;
+                }
+            }
+
+            var categoryGroups = enriched
+                .Where(x => !x.Locked && x.Curated is null && x.CohesionKey is not null)
+                .GroupBy(x => x.CohesionKey!, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new
+                {
+                    Key = g.Key,
+                    Items = g.ToList(),
+                    Group = g.First().Group,
+                    HasExplicitGroup = targetRetainers.Any(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(g.First().Group) == true),
+                })
+                .OrderByDescending(g => g.HasExplicitGroup)
+                .ThenByDescending(g => g.Items.Count)
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var cg in categoryGroups)
+            {
+                var ranked = targetRetainers
+                    .OrderByDescending(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(cg.Group) == true)
+                    .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count)
+                    .ThenByDescending(r => cg.Items.Count(i => string.Equals(i.Stack.ContainerId, r.ContainerId, StringComparison.Ordinal)))
+                    .ThenByDescending(r => reservedFree[r.ContainerId] >= cg.Items.Count ? 0 : reservedFree[r.ContainerId])
+                    .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                    .ToList();
+                categoryHomeRetainers[cg.Key] = ranked.Select(r => r.ContainerId).ToList();
+
+                var remaining = cg.Items.Count;
+                foreach (var r in ranked)
+                {
+                    if (remaining <= 0) break;
+                    var take = Math.Min(remaining, reservedFree[r.ContainerId]);
+                    reservedFree[r.ContainerId] -= take;
+                    remaining -= take;
+                }
+            }
+        }
+
+        var orderedEntries = enriched
+            .OrderByDescending(e => e.Locked)
+            .ThenByDescending(e => e.Curated is not null)
+            .ToList();
+
+        foreach (var entry in orderedEntries)
+        {
+            var (stack, key, meta, decision, group, locked, curated, cohesionKey) =
+                (entry.Stack, entry.Key, entry.Meta, entry.Decision, entry.Group, entry.Locked, entry.Curated, entry.CohesionKey);
             if (decision?.Action == ItemDisposition.PrepareForNpcSale || decision?.Classification.HasTag(ClassificationTags.NpcTrashCandidate) == true)
                 trash.Add(key);
-            var group = StorageGroupResolver.Resolve(stack.ItemId, meta?.Name, meta?.UiCategoryName,
-                meta?.IsEquippable == true, settings.StorageGroups, meta?.SearchCategoryName);
-            var locked = overrides.GetValueOrDefault(key)?.IsProtectedOverride == true;
             var candidates = targets.Where(c => free[c.ContainerId] > 0
                 && (meta?.IsUnique != true || !unique[c.ContainerId].Contains(stack.ItemId))
-                && (!locked || c.ContainerId == stack.ContainerId));
-            var target = candidates
-                .OrderByDescending(c => goal != PlannerWizardGoal.ReviewTrash && groups.GetValueOrDefault(c.ContainerId)?.Contains(group) == true)
-                .ThenByDescending(c => c.ContainerId == stack.ContainerId)
-                .ThenBy(c => c.Type == ContainerType.Retainer ? 0 : 1)
-                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
-                .FirstOrDefault();
+                && (!locked || c.ContainerId == stack.ContainerId)).ToList();
+
+            ContainerSnapshot? target = null;
+            if (curated is not null)
+            {
+                foreach (var curatedId in curated)
+                {
+                    target = candidates.FirstOrDefault(c => string.Equals(c.ContainerId, curatedId, StringComparison.Ordinal));
+                    if (target is not null) break;
+                }
+            }
+
+            if (target is null)
+            {
+                List<string>? homeOrder = null;
+                if (cohesionKey is not null)
+                {
+                    categoryHomeRetainers.TryGetValue(cohesionKey, out homeOrder);
+                }
+
+                target = candidates
+                    .OrderByDescending(c => goal != PlannerWizardGoal.ReviewTrash && groups.GetValueOrDefault(c.ContainerId)?.Contains(group) == true)
+                    .ThenBy(c =>
+                    {
+                        if (goal == PlannerWizardGoal.ReviewTrash || homeOrder is null || c.Type != ContainerType.Retainer)
+                            return int.MaxValue;
+                        var idx = homeOrder.IndexOf(c.ContainerId);
+                        return idx >= 0 ? idx : int.MaxValue;
+                    })
+                    .ThenByDescending(c => c.ContainerId == stack.ContainerId)
+                    .ThenBy(c => c.Type == ContainerType.Retainer ? 0 : 1)
+                    .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                    .FirstOrDefault();
+            }
             if (target is null)
             {
                 unassigned.Add(key);

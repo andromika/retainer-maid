@@ -90,11 +90,16 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         var gearsetLockedKeys = gearsetLockedSlotKeys ?? new HashSet<string>(StringComparer.Ordinal);
 
+        var availableRetainerCount = containerMeta.Values.Count(c =>
+            c.Type == ContainerType.Retainer && c.Tier != StorageTier.Excluded);
+
         var placements = new Dictionary<string, PlannedItemPlacement>(allSlots.Count, StringComparer.Ordinal);
         var plannedSlotsUsed = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
         var plannedCategorySlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal);
         var plannedGroupSlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<StorageGroup, int>(), StringComparer.Ordinal);
         var plannedSecondarySlots = containerMeta.Keys.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
+        var plannedUniqueItemIds = containerMeta.Keys.ToDictionary(k => k, _ => new HashSet<uint>(), StringComparer.Ordinal);
+        var fixedCohesionSlots = containerMeta.Keys.ToDictionary(k => k, _ => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal);
         var movableSlots = new List<MovableSlot>();
 
         void RecordPlacedCategory(string containerId, ItemMetadata? metadata, int slotDelta = 1, uint itemId = 0)
@@ -118,6 +123,28 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 metadata?.SearchCategoryName);
             var groupMap = plannedGroupSlots[containerId];
             groupMap[group] = groupMap.GetValueOrDefault(group) + slotDelta;
+
+            if (metadata?.IsUnique == true && itemId != 0)
+            {
+                plannedUniqueItemIds[containerId].Add(itemId);
+            }
+        }
+
+        void RecordFixedCohesion(string containerId, ItemMetadata? metadata, uint itemId)
+        {
+            var group = StorageGroupResolver.Resolve(
+                itemId,
+                metadata?.Name,
+                metadata?.UiCategoryName,
+                metadata?.IsEquippable == true,
+                settings.StorageGroups,
+                metadata?.SearchCategoryName);
+            var cohesionKey = GetCategoryCohesionKey(metadata, group);
+            if (cohesionKey is not null)
+            {
+                var map = fixedCohesionSlots[containerId];
+                map[cohesionKey] = map.GetValueOrDefault(cohesionKey) + 1;
+            }
         }
 
         if (stackOverrides is not null)
@@ -196,6 +223,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
+                RecordFixedCohesion(cInfo.ContainerId, itemMeta, slot.Item.ItemId);
                 continue;
             }
 
@@ -272,9 +300,17 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 or ItemDisposition.AdvisoryOnly
                 or ItemDisposition.Keep;
 
-            var isHousing = itemMeta is not null && StorageGroupResolver.Resolve(slot.Item.ItemId, itemMeta.Name,
-                itemMeta.UiCategoryName, itemMeta.IsEquippable, settings.StorageGroups, itemMeta.SearchCategoryName) == StorageGroup.Housing;
-            if (isStaticDisposition && !hasValidPin && !isHousing && curated is null
+            var storageGroup = itemMeta is null
+                ? StorageGroup.Miscellaneous
+                : StorageGroupResolver.Resolve(slot.Item.ItemId, itemMeta.Name,
+                    itemMeta.UiCategoryName, itemMeta.IsEquippable, settings.StorageGroups, itemMeta.SearchCategoryName);
+            var isHousing = storageGroup == StorageGroup.Housing;
+            var cohesionKey = GetCategoryCohesionKey(itemMeta, storageGroup);
+            var canCoalesceRetainerCategory = availableRetainerCount > 1
+                && cInfo.Type == ContainerType.Retainer
+                && dispAction is ItemDisposition.Keep or ItemDisposition.Unknown
+                && cohesionKey is not null;
+            if (isStaticDisposition && !hasValidPin && !isHousing && !canCoalesceRetainerCategory && curated is null
                 && !(hasDifferentHeuristicReceiver && heuristicResult?.HardLocked != true))
             {
                 placements[slot.SlotKey] = new PlannedItemPlacement
@@ -290,6 +326,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
+                RecordFixedCohesion(cInfo.ContainerId, itemMeta, slot.Item.ItemId);
                 continue;
             }
 
@@ -307,8 +344,21 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 usageProfile,
                 heuristicCategoryId,
                 heuristicCategoryName,
-                curated));
+                curated,
+                storageGroup,
+                cohesionKey));
         }
+
+        // Plan whole-category home retainers so same-category items stay together in one retainer
+        // whenever capacity allows. Pinned items and curated rules reserve space first and keep priority.
+        var categoryHomeRetainers = PlanRetainerCategoryHomes(
+            movableSlots,
+            containerMeta,
+            settings,
+            plannedSlotsUsed,
+            plannedCategorySlots,
+            plannedSecondarySlots,
+            fixedCohesionSlots);
 
         var slotsFreedByConsolidation = 0;
         var remainingMovable = new List<MovableSlot>();
@@ -349,7 +399,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
             // Pick target container for consolidation using inertia (prefer container holding largest qty)
             var primary = members[0];
-            var candidateIds = BuildCandidateContainerIds(primary, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer);
+            var candidateIds = BuildCandidateContainerIds(primary, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer, categoryHomeRetainers);
             var targetId = ChooseConsolidationTarget(members, candidateIds, containerMeta, plannedSlotsUsed, neededSlots);
 
             if (targetId is null)
@@ -396,15 +446,15 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
-        // Step 3: Inertia Pass — keep items already in an acceptable target container (unless violating diversity cap).
+        // Step 3: Inertia Pass — keep items already in an acceptable target container (unless violating diversity cap or category cohesion).
         var needsRelocation = new List<MovableSlot>();
         foreach (var item in remainingMovable)
         {
-            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer);
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer, categoryHomeRetainers);
             var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
             var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
-            var storageGroup = StorageGroupResolver.Resolve(item.Slot.Item.ItemId, item.Metadata?.Name, item.Metadata?.UiCategoryName, item.Metadata?.IsEquippable == true, settings.StorageGroups, item.Metadata?.SearchCategoryName);
-            var inertiaOk = candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta, uiCat, storageGroup);
+            var storageGroup = item.StorageGroup;
+            var inertiaOk = candidates.Count > 0 && IsInertiaSatisfied(item, candidates, containerMeta, uiCat, storageGroup, categoryHomeRetainers);
             if (storageGroup == StorageGroup.Housing && candidates.Count > 0
                 && !string.Equals(candidates[0], item.Container.ContainerId, StringComparison.Ordinal))
                 inertiaOk = false;
@@ -448,8 +498,10 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         // Deterministic ordering so layout results are reproducible across runs.
+        // Pinned items and curated rules are placed first so they keep priority over generic category cohesion.
         needsRelocation = needsRelocation
             .OrderByDescending(m => !string.IsNullOrWhiteSpace(m.PinnedContainerId))
+            .ThenByDescending(m => m.CuratedTargets is not null)
             .ThenBy(m => m.Slot.Item.ContainerId, StringComparer.Ordinal)
             .ThenBy(m => m.Slot.Item.SubContainerKey, StringComparer.Ordinal)
             .ThenBy(m => m.Slot.Item.SlotIndex)
@@ -466,7 +518,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var sourceId = item.Container.ContainerId;
             pendingOutgoingByContainer[sourceId]--;
 
-            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer);
+            var candidates = BuildCandidateContainerIds(item, containerMeta, settings, plannedCategorySlots, plannedGroupSlots, housingByRetainer, categoryHomeRetainers);
             var isPinned = !string.IsNullOrWhiteSpace(item.PinnedContainerId);
             var uiCat = NormalizeCategory(item.Metadata?.UiCategoryName);
             string? chosenTarget = null;
@@ -482,6 +534,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 var capLimit = isPinned ? targetMeta.Capacity : targetMeta.EffectiveCapacity;
 
                 if (!isSame && (projectedInTarget >= capLimit || projectedInTarget >= targetMeta.Capacity))
+                {
+                    continue;
+                }
+
+                if (!isSame && item.Metadata?.IsUnique == true && plannedUniqueItemIds[candidateId].Contains(item.Slot.Item.ItemId))
                 {
                     continue;
                 }
@@ -511,6 +568,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                         chosenTarget = sourceId;
                         usedSoftCapFallback = true;
                         break;
+                    }
+
+                    if (item.Metadata?.IsUnique == true && plannedUniqueItemIds[candidateId].Contains(item.Slot.Item.ItemId))
+                    {
+                        continue;
                     }
 
                     var targetMeta = containerMeta[candidateId];
@@ -820,13 +882,288 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         return map;
     }
 
+    internal static string? GetCategoryCohesionKey(ItemMetadata? metadata, StorageGroup storageGroup)
+    {
+        if (storageGroup == StorageGroup.Housing)
+        {
+            return "group:Housing";
+        }
+
+        if (!string.IsNullOrWhiteSpace(metadata?.UiCategoryName))
+        {
+            return $"ui:{metadata.UiCategoryName.Trim()}";
+        }
+
+        if (storageGroup != StorageGroup.Miscellaneous)
+        {
+            return $"group:{storageGroup}";
+        }
+
+        return null;
+    }
+
+    private static Dictionary<string, List<string>> PlanRetainerCategoryHomes(
+        List<MovableSlot> movableSlots,
+        Dictionary<string, ContainerMeta> containers,
+        PlanningSettings settings,
+        Dictionary<string, int> fixedSlotsUsed,
+        Dictionary<string, Dictionary<string, int>> fixedCategorySlots,
+        Dictionary<string, int> fixedSecondarySlots,
+        Dictionary<string, Dictionary<string, int>> fixedCohesionSlots)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var retainers = containers.Values
+            .Where(c => c.Type == ContainerType.Retainer && c.Tier != StorageTier.Excluded)
+            .ToList();
+        if (retainers.Count <= 1)
+        {
+            return result;
+        }
+
+        var reservedUsed = retainers.ToDictionary(r => r.ContainerId, r => fixedSlotsUsed.GetValueOrDefault(r.ContainerId), StringComparer.Ordinal);
+        var reservedCatSlots = retainers.ToDictionary(
+            r => r.ContainerId,
+            r => new Dictionary<string, int>(fixedCategorySlots[r.ContainerId], StringComparer.OrdinalIgnoreCase),
+            StringComparer.Ordinal);
+        var reservedSecondary = retainers.ToDictionary(r => r.ContainerId, r => fixedSecondarySlots.GetValueOrDefault(r.ContainerId), StringComparer.Ordinal);
+        var anchorCohesionCounts = retainers.ToDictionary(
+            r => r.ContainerId,
+            r => new Dictionary<string, int>(fixedCohesionSlots[r.ContainerId], StringComparer.OrdinalIgnoreCase),
+            StringComparer.Ordinal);
+
+        void ReserveSingle(string containerId, MovableSlot slot, bool countsAsCategoryAnchor)
+        {
+            if (!reservedUsed.ContainsKey(containerId))
+            {
+                return;
+            }
+
+            var uiCat = NormalizeCategory(slot.Metadata?.UiCategoryName);
+            reservedUsed[containerId]++;
+            reservedCatSlots[containerId][uiCat] = reservedCatSlots[containerId].GetValueOrDefault(uiCat) + 1;
+            if (containers[containerId].Role?.SecondaryCategories.Contains(uiCat) == true)
+            {
+                reservedSecondary[containerId]++;
+            }
+
+            if (countsAsCategoryAnchor && slot.CohesionKey is not null)
+            {
+                var map = anchorCohesionCounts[containerId];
+                map[slot.CohesionKey] = map.GetValueOrDefault(slot.CohesionKey) + 1;
+            }
+        }
+
+        // Higher-priority items (pins and curated rules) reserve retainer space first.
+        // Curated items do not anchor generic category cohesion so specialized rules
+        // (e.g., OldContentRetainer / LastRetainer) do not pull unrelated items away.
+        foreach (var m in movableSlots)
+        {
+            if (!string.IsNullOrWhiteSpace(m.PinnedContainerId))
+            {
+                ReserveSingle(m.PinnedContainerId, m, countsAsCategoryAnchor: true);
+                continue;
+            }
+
+            if (m.CuratedTargets is { } curated)
+            {
+                var targetId = curated.FirstOrDefault(id =>
+                    containers.TryGetValue(id, out var cm)
+                    && cm.Tier != StorageTier.Excluded
+                    && (reservedUsed.TryGetValue(id, out var u) ? u : fixedSlotsUsed.GetValueOrDefault(id)) < cm.EffectiveCapacity);
+                if (targetId is not null)
+                {
+                    ReserveSingle(targetId, m, countsAsCategoryAnchor: false);
+                }
+            }
+        }
+
+        var groupsByKey = new Dictionary<string, List<MovableSlot>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in movableSlots)
+        {
+            if (!string.IsNullOrWhiteSpace(m.PinnedContainerId)
+                || m.CuratedTargets is not null
+                || m.CohesionKey is null)
+            {
+                continue;
+            }
+
+            var baseCandidates = BuildCandidateContainerIds(m, containers, settings);
+            if (baseCandidates.Count == 0 || containers[baseCandidates[0]].Type != ContainerType.Retainer)
+            {
+                continue;
+            }
+
+            if (!groupsByKey.TryGetValue(m.CohesionKey, out var list))
+            {
+                list = [];
+                groupsByKey[m.CohesionKey] = list;
+            }
+            list.Add(m);
+        }
+
+        if (groupsByKey.Count == 0)
+        {
+            return result;
+        }
+
+        static int EstimateSlotDemand(List<MovableSlot> members)
+        {
+            var demand = 0;
+            foreach (var grp in members.GroupBy(m =>
+                string.IsNullOrEmpty(m.Slot.Item.IdentityKey)
+                    ? $"item:{m.Slot.Item.ItemId}:{(m.Slot.Item.IsHq ? 1 : 0)}"
+                    : m.Slot.Item.IdentityKey, StringComparer.Ordinal))
+            {
+                var stackList = grp.ToList();
+                var maxStack = stackList[0].Metadata?.StackSize ?? 1;
+                var isPlainStackable = maxStack > 1
+                    && stackList[0].Slot.Item.IdentityKey.StartsWith("stack:", StringComparison.Ordinal);
+                if (isPlainStackable && stackList.Count > 1)
+                {
+                    var totalQty = stackList.Sum(x => x.Slot.Item.Quantity);
+                    demand += (totalQty + maxStack - 1) / maxStack;
+                }
+                else
+                {
+                    demand += stackList.Count;
+                }
+            }
+            return demand;
+        }
+
+        var plannedGroups = new List<(
+            string Key,
+            string UiCategory,
+            int DemandSlots,
+            StorageTier PreferredTier,
+            int MaxRoleScore,
+            Dictionary<string, int> RoleScores,
+            Dictionary<string, int> CurrentCounts)>();
+
+        foreach (var (key, members) in groupsByKey)
+        {
+            var demand = EstimateSlotDemand(members);
+            var representativeUiCat = NormalizeCategory(members[0].Metadata?.UiCategoryName);
+            var roleScores = new Dictionary<string, int>(StringComparer.Ordinal);
+            var currentCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var maxRoleScore = 0;
+
+            foreach (var r in retainers)
+            {
+                var bestRole = 0;
+                foreach (var m in members)
+                {
+                    var score = ScoreRoleMatch(
+                        r.Role,
+                        m.Decision?.Action ?? ItemDisposition.Keep,
+                        NormalizeCategory(m.Metadata?.UiCategoryName),
+                        m.StorageGroup,
+                        m.HeuristicCategoryId);
+                    if (score > bestRole)
+                    {
+                        bestRole = score;
+                    }
+                }
+                roleScores[r.ContainerId] = bestRole;
+                if (bestRole > maxRoleScore)
+                {
+                    maxRoleScore = bestRole;
+                }
+
+                var count = members.Count(m => string.Equals(m.Container.ContainerId, r.ContainerId, StringComparison.Ordinal))
+                    + anchorCohesionCounts[r.ContainerId].GetValueOrDefault(key);
+                currentCounts[r.ContainerId] = count;
+            }
+
+            var allPaid = members.All(m => (m.Decision?.Action ?? ItemDisposition.Keep) == ItemDisposition.MoveToPaidRetainer);
+            var preferredTier = allPaid ? StorageTier.Tier2_PaidRetainer : StorageTier.Tier1_FreeRetainer;
+
+            plannedGroups.Add((key, representativeUiCat, demand, preferredTier, maxRoleScore, roleScores, currentCounts));
+        }
+
+        int AvailableCapacityForGroup(ContainerMeta r, string uiCat)
+        {
+            var free = Math.Max(0, r.EffectiveCapacity - reservedUsed[r.ContainerId]);
+            var role = r.Role;
+            if (role is null || r.EffectiveCapacity <= 0)
+            {
+                return free;
+            }
+
+            var minSecShare = Math.Clamp(role.MinSecondaryShare, 0.0, 0.95);
+            if (minSecShare > 0.0 && role.SecondaryCategories.Count > 0 && !role.SecondaryCategories.Contains(uiCat))
+            {
+                var reservedSec = (int)Math.Ceiling(r.EffectiveCapacity * minSecShare);
+                var neededSec = Math.Max(0, reservedSec - reservedSecondary[r.ContainerId]);
+                free = Math.Max(0, free - neededSec);
+            }
+
+            var maxShare = Math.Clamp(role.MaxCategoryShare, 0.05, 1.0);
+            if (maxShare < 1.0)
+            {
+                var maxForCat = Math.Max(1, (int)Math.Floor(r.EffectiveCapacity * maxShare));
+                var alreadyInCat = reservedCatSlots[r.ContainerId].GetValueOrDefault(uiCat);
+                free = Math.Min(free, Math.Max(0, maxForCat - alreadyInCat));
+            }
+
+            return free;
+        }
+
+        // First-Fit Decreasing: assign explicit role-matched categories first, then largest categories
+        // first so whole categories land in a single retainer before smaller ones fill remaining gaps.
+        foreach (var g in plannedGroups
+            .OrderByDescending(x => x.MaxRoleScore)
+            .ThenByDescending(x => x.DemandSlots)
+            .ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var ranked = retainers
+                .OrderByDescending(r => g.RoleScores[r.ContainerId])
+                .ThenByDescending(r => AvailableCapacityForGroup(r, g.UiCategory) >= g.DemandSlots)
+                .ThenByDescending(r => g.CurrentCounts[r.ContainerId])
+                .ThenByDescending(r => r.Tier == g.PreferredTier)
+                .ThenBy(r => r.Tier)
+                .ThenByDescending(r => AvailableCapacityForGroup(r, g.UiCategory) >= g.DemandSlots ? 0 : AvailableCapacityForGroup(r, g.UiCategory))
+                .ThenBy(r => r.Priority)
+                .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                .ToList();
+
+            result[g.Key] = ranked.Select(r => r.ContainerId).ToList();
+
+            var remaining = g.DemandSlots;
+            foreach (var r in ranked)
+            {
+                if (remaining <= 0)
+                {
+                    break;
+                }
+
+                var take = Math.Min(remaining, AvailableCapacityForGroup(r, g.UiCategory));
+                if (take <= 0)
+                {
+                    continue;
+                }
+
+                reservedUsed[r.ContainerId] += take;
+                reservedCatSlots[r.ContainerId][g.UiCategory] = reservedCatSlots[r.ContainerId].GetValueOrDefault(g.UiCategory) + take;
+                if (r.Role?.SecondaryCategories.Contains(g.UiCategory) == true)
+                {
+                    reservedSecondary[r.ContainerId] += take;
+                }
+                remaining -= take;
+            }
+        }
+
+        return result;
+    }
+
     private static List<string> BuildCandidateContainerIds(
         MovableSlot slot,
         Dictionary<string, ContainerMeta> containers,
         PlanningSettings settings,
         Dictionary<string, Dictionary<string, int>>? plannedCategorySlots = null,
         Dictionary<string, Dictionary<StorageGroup, int>>? plannedGroupSlots = null,
-        IReadOnlyDictionary<string, int>? housingByRetainer = null)
+        IReadOnlyDictionary<string, int>? housingByRetainer = null,
+        IReadOnlyDictionary<string, List<string>>? categoryHomeRetainers = null)
     {
         if (!string.IsNullOrWhiteSpace(slot.PinnedContainerId)
             && containers.TryGetValue(slot.PinnedContainerId, out var pinned)
@@ -841,7 +1178,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         var disp = slot.Decision?.Action ?? ItemDisposition.Keep;
         var uiCat = NormalizeCategory(slot.Metadata?.UiCategoryName);
-        var storageGroup = StorageGroupResolver.Resolve(slot.Slot.Item.ItemId, slot.Metadata?.Name, slot.Metadata?.UiCategoryName, slot.Metadata?.IsEquippable == true, settings.StorageGroups, slot.Metadata?.SearchCategoryName);
+        var storageGroup = slot.StorageGroup;
         var allowsPlayerBag = PlayerInventoryPolicy.IsQuickAccessSuitable(slot.Metadata, storageGroup, settings.EssentialItemIds);
         var usageScore = slot.UsageProfile is { Confidence: >= 0.35f } u ? u.UsageScore : (double?)null;
 
@@ -900,6 +1237,45 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         var distinct = ordered.Distinct(StringComparer.Ordinal).ToList();
+        if (categoryHomeRetainers is not null
+            && slot.CohesionKey is not null
+            && categoryHomeRetainers.TryGetValue(slot.CohesionKey, out var homeOrder)
+            && homeOrder.Count > 0)
+        {
+            var homeRank = new Dictionary<string, int>(homeOrder.Count, StringComparer.Ordinal);
+            for (var i = 0; i < homeOrder.Count; i++)
+            {
+                homeRank[homeOrder[i]] = i;
+            }
+
+            var retainerSlots = new List<int>();
+            var retainerIds = new List<string>();
+            for (var i = 0; i < distinct.Count; i++)
+            {
+                if (containers[distinct[i]].Type == ContainerType.Retainer)
+                {
+                    retainerSlots.Add(i);
+                    retainerIds.Add(distinct[i]);
+                }
+            }
+
+            if (retainerIds.Count > 1)
+            {
+                retainerIds = retainerIds
+                    .Select((id, originalIdx) => (id, originalIdx))
+                    .OrderBy(x => homeRank.TryGetValue(x.id, out var rank) ? rank : int.MaxValue)
+                    .ThenBy(x => x.originalIdx)
+                    .Select(x => x.id)
+                    .ToList();
+                for (var i = 0; i < retainerSlots.Count; i++)
+                {
+                    distinct[retainerSlots[i]] = retainerIds[i];
+                }
+            }
+
+            return distinct;
+        }
+
         if (storageGroup == StorageGroup.Housing)
         {
             // Prefer an existing housing retainer, while respecting configured housing roles
@@ -1040,7 +1416,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         List<string> candidates,
         Dictionary<string, ContainerMeta> containers,
         string uiCat,
-        StorageGroup storageGroup)
+        StorageGroup storageGroup,
+        IReadOnlyDictionary<string, List<string>>? categoryHomeRetainers = null)
     {
         if (!string.IsNullOrWhiteSpace(slot.PinnedContainerId))
         {
@@ -1049,6 +1426,16 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         if (slot.CuratedTargets is not null)
             return string.Equals(slot.Container.ContainerId, candidates[0], StringComparison.Ordinal);
+
+        if (categoryHomeRetainers is not null
+            && slot.CohesionKey is not null
+            && categoryHomeRetainers.ContainsKey(slot.CohesionKey)
+            && slot.Container.Type == ContainerType.Retainer
+            && containers[candidates[0]].Type == ContainerType.Retainer
+            && !string.Equals(slot.Container.ContainerId, candidates[0], StringComparison.Ordinal))
+        {
+            return false;
+        }
 
         var currentTier = slot.Container.Tier;
         var primaryTier = containers[candidates[0]].Tier;
@@ -1148,7 +1535,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         ItemUsageProfile? UsageProfile,
         string HeuristicCategoryId,
         string HeuristicCategoryName,
-        IReadOnlyList<string>? CuratedTargets);
+        IReadOnlyList<string>? CuratedTargets,
+        StorageGroup StorageGroup,
+        string? CohesionKey);
 
     private static PlayerStorageProfile BuildHeuristicProfile(CharacterInventoryState state)
     {

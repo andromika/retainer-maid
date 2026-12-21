@@ -1403,9 +1403,9 @@ public sealed class DesiredLayoutService
                 && IsWritableStorageType(c.Snapshot.Type)
                 && (c.Snapshot.CapturedAtUtc.HasValue || c.Snapshot.Type == ContainerType.PlayerInventory)
                 && _planningSettings.RetainerRoles.GetValueOrDefault(c.Snapshot.ContainerId)?.ExcludedFromPlanning != true)
-            .SelectMany(c => c.Snapshot.Items)
-            .Count(s => !(c.Snapshot.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(s.SubContainerKey))
-                && !assigned.Contains(OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex)));
+            .SelectMany(c => c.Snapshot.Items.Select(s => (Container: c.Snapshot, Stack: s)))
+            .Count(x => !(x.Container.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(x.Stack.SubContainerKey))
+                && !assigned.Contains(OwnershipAssessment.MakeSlotKey(x.Stack.ContainerId, x.Stack.SubContainerKey, x.Stack.SlotIndex)));
         // Partial drafts cannot be validated against occupied source slots yet.
         var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout) : new MoveGraph { IsFeasible = true };
         var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions) : new PlanValidationResult();

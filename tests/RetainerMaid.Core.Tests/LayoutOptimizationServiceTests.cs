@@ -343,6 +343,304 @@ public sealed class LayoutOptimizationServiceTests
             p => Assert.False(p.PreferredTargetLinearSlot.HasValue));
     }
 
+    [Fact]
+    public void SameCategoryItems_SpreadAcrossRetainers_ConsolidateIntoSingleRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Granite", UiCategoryName = "Stone", StackSize = 999 },
+            [101] = new() { ItemId = 101, Name = "Marble", UiCategoryName = "Stone", StackSize = 999 },
+            [102] = new() { ItemId = 102, Name = "Basalt", UiCategoryName = "Stone", StackSize = 999 },
+            [103] = new() { ItemId = 103, Name = "Slate", UiCategoryName = "Stone", StackSize = 999 },
+            [104] = new() { ItemId = 104, Name = "Limestone", UiCategoryName = "Stone", StackSize = 999 },
+            [105] = new() { ItemId = 105, Name = "Obsidian", UiCategoryName = "Stone", StackSize = 999 },
+            [200] = new() { ItemId = 200, Name = "Oak Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [201] = new() { ItemId = 201, Name = "Maple Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [202] = new() { ItemId = 202, Name = "Ash Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [203] = new() { ItemId = 203, Name = "Elm Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [204] = new() { ItemId = 204, Name = "Yew Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 105, 5),
+            ]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 5),
+                MakeStack("retainer:1", "RetainerPage1", 3, 200, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 103, 5),
+                MakeStack("retainer:2", "RetainerPage1", 1, 104, 5),
+                MakeStack("retainer:2", "RetainerPage1", 2, 201, 5),
+                MakeStack("retainer:2", "RetainerPage1", 3, 202, 5),
+                MakeStack("retainer:2", "RetainerPage1", 4, 203, 5),
+                MakeStack("retainer:2", "RetainerPage1", 5, 204, 5),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(105, "stack:105:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.Unknown),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.Keep),
+            ["retainer:1|RetainerPage1|3"] = MakeDecision(200, "stack:200:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|0"] = MakeDecision(103, "stack:103:0", ItemDisposition.Unknown),
+            ["retainer:2|RetainerPage1|1"] = MakeDecision(104, "stack:104:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|2"] = MakeDecision(201, "stack:201:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|3"] = MakeDecision(202, "stack:202:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|4"] = MakeDecision(203, "stack:203:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|5"] = MakeDecision(204, "stack:204:0", ItemDisposition.Keep),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        var stoneTargets = layout.Placements.Where(p => p.OriginalStack.ItemId is >= 100 and <= 105).Select(p => p.TargetContainerId).ToList();
+        var lumberTargets = layout.Placements.Where(p => p.OriginalStack.ItemId is >= 200 and <= 204).Select(p => p.TargetContainerId).ToList();
+
+        Assert.All(stoneTargets, id => Assert.Equal("retainer:1", id));
+        Assert.All(lumberTargets, id => Assert.Equal("retainer:2", id));
+    }
+
+    [Fact]
+    public void SameCategoryItems_PreferRetainerThatFitsWholeCategory_AvoidsSplit()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Protected Relic", UiCategoryName = "Miscellany", StackSize = 1 },
+            [100] = new() { ItemId = 100, Name = "Oak Lumber", UiCategoryName = "Lumber", StackSize = 1 },
+            [200] = new() { ItemId = 200, Name = "Granite", UiCategoryName = "Stone", StackSize = 1 },
+        });
+
+        var r1Locked = Enumerable.Range(0, 7)
+            .Select(i => MakeStack("retainer:1", "RetainerPage1", i, 10, 1, identityKey: $"inst:10:{i}"))
+            .ToList();
+        var playerItems = Enumerable.Range(0, 5)
+            .Select(i => MakeStack("player:inventory", "Inventory1", i, 100, 1, identityKey: $"inst:100:{i}"))
+            .Concat(Enumerable.Range(5, 3).Select(i => MakeStack("player:inventory", "Inventory1", i, 200, 1, identityKey: $"inst:200:{i}")))
+            .ToList();
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, playerItems),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, true, now, r1Locked, retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, true, now, [], retainerId: 2),
+        ]);
+
+        var decisions = playerItems.ToDictionary(
+            s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+            s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.MoveToFreeRetainer),
+            StringComparer.Ordinal);
+        var stackOverrides = r1Locked.ToDictionary(
+            s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+            s => new StackLayoutOverride
+            {
+                OriginSlotKey = OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                IdentityKey = s.IdentityKey,
+                ItemId = s.ItemId,
+                LastKnownQuantity = 1,
+                IsProtectedOverride = true,
+            },
+            StringComparer.Ordinal);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), settings, now, stackOverrides: stackOverrides);
+
+        // 5 Lumber cannot fit in retainer:1 (only 3 free), so all 5 go together to retainer:2;
+        // 3 Stone fit whole in retainer:1. Zero categories split!
+        Assert.All(layout.Placements.Where(p => p.OriginalStack.ItemId == 100), p => Assert.Equal("retainer:2", p.TargetContainerId));
+        Assert.All(layout.Placements.Where(p => p.OriginalStack.ItemId == 200), p => Assert.Equal("retainer:1", p.TargetContainerId));
+    }
+
+    [Fact]
+    public void CuratedRules_HavePriorityOverCategoryCohesion()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Snow White Dye", UiCategoryName = "Dye", Rarity = 1, StackSize = 99 },
+            [11] = new() { ItemId = 11, Name = "Soot Black Dye", UiCategoryName = "Dye", Rarity = 1, StackSize = 99 },
+            [12] = new() { ItemId = 12, Name = "Dalamud Red Dye", UiCategoryName = "Dye", Rarity = 1, StackSize = 99 },
+            [13] = new() { ItemId = 13, Name = "Metallic Gold Dye", UiCategoryName = "Dye", Rarity = 2, StackSize = 99 },
+            [20] = new() { ItemId = 20, Name = "Hi-Elixir", UiCategoryName = "Medicine", ItemLevel = 100, StackSize = 99 },
+            [21] = new() { ItemId = 21, Name = "Cordial", UiCategoryName = "Medicine", ItemLevel = 100, StackSize = 99 },
+            [22] = new() { ItemId = 22, Name = "Spine Drops", UiCategoryName = "Medicine", ItemLevel = 100, StackSize = 99 },
+            [23] = new() { ItemId = 23, Name = "Grade 3 Gemdraught of Strength", UiCategoryName = "Medicine", ItemLevel = 740, StackSize = 99 },
+            [24] = new() { ItemId = 24, Name = "Grade 1 Tincture of Strength", UiCategoryName = "Medicine", ItemLevel = 500, VendorSellPrice = 0, StackSize = 99 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+            MakeContainer("player:saddlebag", "Saddlebag", ContainerType.Saddlebag, 70, true, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 10, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 11, 5),
+                MakeStack("retainer:1", "RetainerPage1", 2, 20, 5),
+                MakeStack("retainer:1", "RetainerPage1", 3, 21, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 12, 5),
+                MakeStack("retainer:2", "RetainerPage1", 1, 13, 5),
+                MakeStack("retainer:2", "RetainerPage1", 2, 22, 5),
+                MakeStack("retainer:2", "RetainerPage1", 3, 23, 5),
+                MakeStack("retainer:2", "RetainerPage1", 4, 24, 5),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Old Content Retainer", ContainerType.Retainer, 175, true, now, [], retainerId: 3),
+        ]);
+
+        var decisions = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .ToDictionary(
+                s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.Keep),
+                StringComparer.Ordinal);
+
+        var settings = new PlanningSettings();
+        settings.Curated.RetainerTargets[CuratedTarget.OldContentRetainer] = "retainer:3";
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        // Non-curated dyes and medicines coalesce into retainer:1.
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 10).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 11).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 12).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 20).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 21).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 22).TargetContainerId);
+
+        // Curated rules override category cohesion for specific items.
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 13).TargetContainerId);
+        Assert.Equal("player:inventory", layout.Placements.Single(p => p.OriginalStack.ItemId == 23).TargetContainerId);
+        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 24).TargetContainerId);
+    }
+
+    [Fact]
+    public void SameCategoryItems_AcrossFreeAndPaidRetainers_CoalesceIntoOneRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Alumen", UiCategoryName = "Reagent", StackSize = 999 },
+            [101] = new() { ItemId = 101, Name = "Natron", UiCategoryName = "Reagent", StackSize = 999 },
+            [102] = new() { ItemId = 102, Name = "Vitriol", UiCategoryName = "Reagent", StackSize = 999 },
+            [103] = new() { ItemId = 103, Name = "Quicksilver", UiCategoryName = "Reagent", StackSize = 999 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Free 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 10),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 10),
+                MakeStack("retainer:1", "RetainerPage1", 2, 102, 10),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Free 2", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+            MakeContainer("retainer:3", "Paid 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:3", "RetainerPage1", 0, 103, 10),
+            ], retainerId: 3),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(100, "stack:100:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|1"] = MakeDecision(101, "stack:101:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:1|RetainerPage1|2"] = MakeDecision(102, "stack:102:0", ItemDisposition.MoveToFreeRetainer),
+            ["retainer:3|RetainerPage1|0"] = MakeDecision(103, "stack:103:0", ItemDisposition.MoveToPaidRetainer),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        Assert.All(layout.Placements, p => Assert.Equal("retainer:1", p.TargetContainerId));
+    }
+
+    [Fact]
+    public void SameCategoryUniqueItems_NeverPlaceDuplicateUniqueInSameRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Ring", UiCategoryName = "Ring", StackSize = 1, IsUnique = true },
+            [801] = new() { ItemId = 801, Name = "Silver Ring", UiCategoryName = "Ring", StackSize = 1, IsUnique = false },
+            [802] = new() { ItemId = 802, Name = "Gold Ring", UiCategoryName = "Ring", StackSize = 1, IsUnique = false },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 800, 1, identityKey: "inst:800:1"),
+                MakeStack("retainer:1", "RetainerPage1", 1, 801, 1, identityKey: "inst:801:1"),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 800, 1, identityKey: "inst:800:2"),
+                MakeStack("retainer:2", "RetainerPage1", 1, 802, 1, identityKey: "inst:802:1"),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .ToDictionary(
+                s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.Keep),
+                StringComparer.Ordinal);
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        // Non-unique ring 802 joins retainer:1, while the two copies of unique ring 800 stay in distinct retainers.
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 801).TargetContainerId);
+        Assert.Equal("retainer:1", layout.Placements.Single(p => p.OriginalStack.ItemId == 802).TargetContainerId);
+        var uniqueTargets = layout.Placements.Where(p => p.OriginalStack.ItemId == 800).Select(p => p.TargetContainerId).Distinct().ToList();
+        Assert.Equal(2, uniqueTargets.Count);
+    }
+
+    [Fact]
+    public void PlannerWizard_ReduceRetainers_KeepsSameCategoryTogether_WithCuratedPriority()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Iron Ingot", UiCategoryName = "Metal", StackSize = 999 },
+            [101] = new() { ItemId = 101, Name = "Steel Ingot", UiCategoryName = "Metal", StackSize = 999 },
+            [102] = new() { ItemId = 102, Name = "Mythril Ingot", UiCategoryName = "Metal", StackSize = 999 },
+            [200] = new() { ItemId = 200, Name = "Oak Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [201] = new() { ItemId = 201, Name = "Ash Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [202] = new() { ItemId = 202, Name = "Elm Lumber", UiCategoryName = "Lumber", StackSize = 999 },
+            [300] = new() { ItemId = 300, Name = "Phoenix Down", UiCategoryName = "Medicine", StackSize = 99 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
+                MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 200, 5),
+                MakeStack("retainer:2", "RetainerPage1", 1, 201, 5),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Retainer 3", ContainerType.Retainer, 10, true, now, [
+                MakeStack("retainer:3", "RetainerPage1", 0, 102, 5),
+                MakeStack("retainer:3", "RetainerPage1", 1, 202, 5),
+                MakeStack("retainer:3", "RetainerPage1", 2, 300, 1),
+            ], retainerId: 3),
+        ]);
+
+        var suggestion = PlannerWizard.Suggest(
+            state,
+            metadata,
+            new PlanningSettings(),
+            new Dictionary<string, DispositionDecision>(),
+            new Dictionary<string, StackLayoutOverride>(),
+            PlannerWizardGoal.ReduceRetainers,
+            new Dictionary<string, HashSet<StorageGroup>>(),
+            new HashSet<string> { "retainer:1", "retainer:2" });
+
+        Assert.Empty(suggestion.UnassignedKeys);
+        Assert.Equal("retainer:1", suggestion.Destinations["retainer:3|RetainerPage1|0"]);
+        Assert.Equal("retainer:2", suggestion.Destinations["retainer:3|RetainerPage1|1"]);
+        Assert.Equal("player:inventory", suggestion.Destinations["retainer:3|RetainerPage1|2"]);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, string idKey, ItemDisposition action, bool isProtected = false) => new()
     {
         ItemId = itemId,
