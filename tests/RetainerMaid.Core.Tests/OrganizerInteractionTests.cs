@@ -615,6 +615,97 @@ public sealed class OrganizerInteractionTests : IDisposable
         Assert.All(review.Destinations.Values, id => Assert.Equal("retainer:3", id));
     }
 
+    [Fact]
+    public void ArmouryChest_GearsetAndProtectedItems_CanBeSorted_WithoutUserProtectionFlag()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [200] = new() { ItemId = 200, Name = "Zeta Sword", StackSize = 1, IsEquippable = true, UiCategoryName = "Gladiator's Arm", SortCategoryId = 10 },
+            [201] = new() { ItemId = 201, Name = "Alpha Sword", StackSize = 1, IsEquippable = true, UiCategoryName = "Gladiator's Arm", SortCategoryId = 1 },
+            [202] = new() { ItemId = 202, Name = "Beta Sword", StackSize = 1, IsEquippable = true, UiCategoryName = "Gladiator's Arm", SortCategoryId = 5 },
+        });
+
+        var armouryId = "player:armoury";
+        var stackA = MakeStack(armouryId, SlotLinearMapper.ArmouryMainHandKey, 5, 200, 1, identityKey: "gear:200:5");
+        var stackB = MakeStack(armouryId, SlotLinearMapper.ArmouryMainHandKey, 10, 201, 1, identityKey: "gear:201:10");
+        var stackC = MakeStack(armouryId, SlotLinearMapper.ArmouryMainHandKey, 2, 202, 1, identityKey: "gear:202:2");
+        var keyA = OwnershipAssessment.MakeSlotKey(armouryId, SlotLinearMapper.ArmouryMainHandKey, 5);
+        var keyB = OwnershipAssessment.MakeSlotKey(armouryId, SlotLinearMapper.ArmouryMainHandKey, 10);
+        var keyC = OwnershipAssessment.MakeSlotKey(armouryId, SlotLinearMapper.ArmouryMainHandKey, 2);
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer(armouryId, "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, [stackA, stackB, stackC]),
+        ]);
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            [keyA] = MakeDecision(200, stackA.IdentityKey, ItemDisposition.Keep),
+            [keyB] = MakeDecision(201, stackB.IdentityKey, ItemDisposition.Keep),
+            [keyC] = MakeDecision(202, stackC.IdentityKey, ItemDisposition.Keep),
+        };
+        var ownership = new OwnershipAnalysisResult
+        {
+            GearsetsLoaded = true,
+            AssessmentsBySlotKey = new Dictionary<string, OwnershipAssessment>
+            {
+                [keyA] = new()
+                {
+                    ItemId = 200,
+                    IdentityKey = stackA.IdentityKey,
+                    OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified,
+                    Flags = OwnershipFlags.Protected | OwnershipFlags.AlreadyOwned,
+                    Summary = "Protected (Equipped/Gearset)",
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Gearset, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Member of gearset(s): PLD.")],
+                },
+                [keyB] = new()
+                {
+                    ItemId = 201,
+                    IdentityKey = stackB.IdentityKey,
+                    OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified,
+                    Flags = OwnershipFlags.Protected | OwnershipFlags.AlreadyOwned,
+                    Summary = "Protected (Equipped/Gearset)",
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Gearset, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Member of gearset(s): PLD, DRK.")],
+                },
+            },
+        };
+
+        var service = new DesiredLayoutService();
+        service.SynchronizeState(state, metadata, decisions, EmptyItemOverrides(), new PlanningSettings(), now, ownership: ownership);
+        service.KeepRemainingInPlace(now.AddMilliseconds(5));
+        service.SetStacksProtected([keyC], true, now.AddMilliseconds(10));
+
+        // Gearset-locked items are not marked as user-protected (no blue highlight), yet cannot move out of Armoury Chest.
+        var placementA = service.CurrentPlan!.Layout.Placements.Single(p => p.OriginalStack.ItemId == 200);
+        var placementB = service.CurrentPlan.Layout.Placements.Single(p => p.OriginalStack.ItemId == 201);
+        Assert.False(placementA.IsProtected);
+        Assert.False(placementB.IsProtected);
+        Assert.NotEqual(PlannedChangeKind.Protected, placementA.ChangeKind);
+        Assert.NotEqual(PlannedChangeKind.Protected, placementB.ChangeKind);
+
+        var moveOut = service.TryMoveStacks([keyA], "player:inventory", null, now.AddMilliseconds(15));
+        Assert.False(moveOut.Accepted);
+        Assert.Equal(DesiredLayoutRejectionCode.ProtectedItem, moveOut.RejectionCode);
+
+        // Sorting the Armoury Chest sorts both gearset-locked and user-protected Armoury Chest items.
+        var sorted = service.SortContainerByGameOrder(armouryId, now.AddMilliseconds(20));
+        Assert.True(sorted.Accepted);
+        var sortedSlots = PlannedSlotLayout.Compute(sorted.UpdatedPlan!.Layout, state, metadata);
+        Assert.Equal(0, sortedSlots[keyB]); // SortCategoryId 1
+        Assert.Equal(1, sortedSlots[keyC]); // SortCategoryId 5
+        Assert.Equal(2, sortedSlots[keyA]); // SortCategoryId 10
+
+        // Undo restores the pre-sort positions.
+        var undone = service.Undo(now.AddMilliseconds(30));
+        Assert.True(undone.Accepted);
+        var restoredSlots = PlannedSlotLayout.Compute(undone.UpdatedPlan!.Layout, state, metadata);
+        Assert.Equal(5, restoredSlots[keyA]);
+        Assert.Equal(10, restoredSlots[keyB]);
+        Assert.Equal(2, restoredSlots[keyC]);
+    }
+
     private static StackLayoutOverride MakeSlotOverride(ItemStack stack, int slot) => new()
     {
         OriginSlotKey = $"{stack.ContainerId}|{stack.SubContainerKey}|{stack.SlotIndex}",

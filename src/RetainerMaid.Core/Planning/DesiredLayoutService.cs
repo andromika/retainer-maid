@@ -580,11 +580,13 @@ public sealed class DesiredLayoutService
             return null;
 
         var occupiedKey = occupied.Key;
-        if (IsStackProtected(occupiedKey) || occupied.Placement.IsProtected)
+        if (IsStackProtected(occupiedKey) || occupied.Placement.IsProtected || IsGearsetLocked(occupiedKey))
         {
             return DesiredLayoutEditResult.Rejected(
                 DesiredLayoutRejectionCode.ProtectedItem,
-                "Cannot drop onto a protected stack. Unlock it before swapping or combining items.");
+                IsGearsetLocked(occupiedKey)
+                    ? "Cannot drop onto a gearset item."
+                    : "Cannot drop onto a protected stack. Unlock it before swapping or combining items.");
         }
 
         var occupiedStack = occupied.Placement.OriginalStack;
@@ -947,38 +949,29 @@ public sealed class DesiredLayoutService
         CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
 
-        // Non-protected placements lose explicit slot pins so sorting can reorder them.
+        // Non-protected placements (and all Armoury Chest placements) lose explicit slot pins so sorting can reorder them.
         foreach (var p in placements)
         {
-            if (IsPlacementUserProtected(p))
+            var isArmoury = IsArmouryContainer(p.TargetContainerId);
+            if (!isArmoury && IsPlacementUserProtected(p))
             {
                 continue;
             }
 
-            var key = PlannedSlotLayout.KeyOf(p);
-            if (_activeOverrides.TryGetValue(key, out var ov))
-            {
-                if (ov.PreferredTargetLinearSlot.HasValue)
-                {
-                    _activeOverrides[key] = ov with
-                    {
-                        PreferredTargetLinearSlot = null,
-                        UpdatedAtUtc = nowUtc,
-                    };
-                }
-            }
+            ClearPreferredSlotForSort(p, p.TargetContainerId, nowUtc);
         }
 
         var newOrder = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var group in placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
         {
+            var isArmoury = IsArmouryContainer(group.Key);
             var list = group.ToList();
             var protectedKeys = list
-                .Where(p => IsPlacementUserProtected(p) || p.ConsolidateIntoSlotKey is not null)
+                .Where(p => (!isArmoury && IsPlacementUserProtected(p)) || p.ConsolidateIntoSlotKey is not null)
                 .Select(PlannedSlotLayout.KeyOf)
                 .ToList();
             var sortable = list
-                .Where(p => !IsPlacementUserProtected(p) && p.ConsolidateIntoSlotKey is null)
+                .Where(p => (isArmoury || !IsPlacementUserProtected(p)) && p.ConsolidateIntoSlotKey is null)
                 .ToList();
             sortable.Sort((a, b) => LayoutOptimizationService.CompareForGrouping(a, b, metadataById));
             newOrder[group.Key] = [.. protectedKeys, .. sortable.Select(PlannedSlotLayout.KeyOf)];
@@ -1007,21 +1000,21 @@ public sealed class DesiredLayoutService
         if (placements.Count == 0)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "This container has no planned items to sort.");
 
+        var isArmoury = IsArmouryContainer(containerId);
+
         CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
         var metadataById = _metadataService.GetItemMetadataBatch(
             placements.Select(p => p.OriginalStack.ItemId).Distinct().ToList());
-        var anchored = placements.Where(p => IsPlacementUserProtected(p) || p.ConsolidateIntoSlotKey is not null).ToList();
-        var sortable = placements.Where(p => !IsPlacementUserProtected(p) && p.ConsolidateIntoSlotKey is null).ToList();
+        var anchored = placements.Where(p => (!isArmoury && IsPlacementUserProtected(p)) || p.ConsolidateIntoSlotKey is not null).ToList();
+        var sortable = placements.Where(p => (isArmoury || !IsPlacementUserProtected(p)) && p.ConsolidateIntoSlotKey is null).ToList();
         sortable.Sort((a, b) => LayoutOptimizationService.CompareForGrouping(a, b, metadataById));
         var keys = anchored.Concat(sortable).Select(PlannedSlotLayout.KeyOf).ToList();
         _manualOrder[containerId] = keys;
 
-        foreach (var placement in placements.Where(p => !IsPlacementUserProtected(p)))
+        foreach (var placement in sortable)
         {
-            var key = PlannedSlotLayout.KeyOf(placement);
-            if (_activeOverrides.TryGetValue(key, out var ov) && ov.PreferredTargetLinearSlot.HasValue)
-                _activeOverrides[key] = ov with { PreferredTargetLinearSlot = null, UpdatedAtUtc = nowUtc };
+            ClearPreferredSlotForSort(placement, containerId, nowUtc);
         }
 
         PersistOverrides(nowUtc);
@@ -1056,6 +1049,43 @@ public sealed class DesiredLayoutService
     }
 
     private bool IsGearsetLocked(string slotKey) => _gearsetLockedKeys.Contains(slotKey);
+
+    private bool IsArmouryContainer(string containerId)
+        => _state?.Containers.Any(c =>
+            string.Equals(c.Snapshot.ContainerId, containerId, StringComparison.Ordinal)
+            && c.Snapshot.Type == ContainerType.ArmouryChest) == true;
+
+    private void ClearPreferredSlotForSort(PlannedItemPlacement placement, string containerId, DateTimeOffset nowUtc)
+    {
+        var key = PlannedSlotLayout.KeyOf(placement);
+        if (_activeOverrides.TryGetValue(key, out var ov))
+        {
+            if (ov.PreferredTargetLinearSlot.HasValue)
+            {
+                _activeOverrides[key] = ov with
+                {
+                    PreferredTargetLinearSlot = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
+        else if (IsGearsetLocked(key))
+        {
+            var stack = placement.OriginalStack;
+            var meta = _metadataService?.GetItemMetadata(stack.ItemId);
+            _activeOverrides[key] = new StackLayoutOverride
+            {
+                OriginSlotKey = key,
+                IdentityKey = ComputeCanonicalIdentity(stack, meta),
+                ItemId = stack.ItemId,
+                IsHq = stack.IsHq,
+                LastKnownQuantity = stack.Quantity,
+                TargetContainerId = containerId,
+                PreferredTargetLinearSlot = null,
+                UpdatedAtUtc = nowUtc,
+            };
+        }
+    }
 
     private static bool IsArmourySoulCrystalKey(string? subContainerKey)
         => string.Equals(subContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal);
@@ -1250,18 +1280,20 @@ public sealed class DesiredLayoutService
                 var isProtected = ov?.IsProtectedOverride == true;
                 if (IsGearsetLocked(key))
                 {
-                    var lockedSlot = SlotLinearMapper.ToLinear(container.Type, stack.SubContainerKey, stack.SlotIndex, 0, container.Capacity);
+                    var lockedSlot = ov is not null
+                        ? ov.PreferredTargetLinearSlot
+                        : SlotLinearMapper.ToLinear(container.Type, stack.SubContainerKey, stack.SlotIndex, 0, container.Capacity);
                     placements.Add(new PlannedItemPlacement
                     {
                         OriginalStack = stack,
                         SourceContainerId = container.ContainerId,
                         TargetContainerId = container.ContainerId,
                         PlannedQuantity = stack.Quantity,
-                        ChangeKind = PlannedChangeKind.Protected,
+                        ChangeKind = PlannedChangeKind.Unchanged,
                         Disposition = _dispositions.GetValueOrDefault(key)?.Action ?? Disposition.ItemDisposition.Keep,
-                        Reason = "Gearset item is locked in place.",
-                        IsProtected = true,
-                        PreferredTargetLinearSlot = lockedSlot >= 0 ? lockedSlot : null,
+                        Reason = "Assigned to a gearset.",
+                        IsProtected = false,
+                        PreferredTargetLinearSlot = lockedSlot is >= 0 ? lockedSlot : null,
                     });
                     continue;
                 }
@@ -1292,7 +1324,8 @@ public sealed class DesiredLayoutService
                 var originalSlot = SlotLinearMapper.ToLinear(container.Type, stack.SubContainerKey, stack.SlotIndex, 0, container.Capacity);
                 // Manual ordering fills free slots in list order. Untouched inventories keep
                 // their physical slots, including gaps between stacks.
-                int? slot = isProtected ? originalSlot
+                int? slot = isProtected && container.Type != ContainerType.ArmouryChest
+                    ? originalSlot
                     : ov?.PreferredTargetLinearSlot is { } preferred && !string.IsNullOrWhiteSpace(ov.TargetContainerId)
                         && (containers[target].Type != ContainerType.ArmouryChest || IsArmourySlotForStack(containers[target], stack, preferred)) ? preferred
                     : null;

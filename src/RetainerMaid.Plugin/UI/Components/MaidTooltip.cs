@@ -106,8 +106,19 @@ public static class MaidTooltip
         }
 
         // Protection & User Override notices
-        var isUserProtected = (placement?.IsProtected == true)
-            || (stackOverride?.IsProtectedOverride == true);
+        var gearsetEvidence = ownership?.Evidences
+            .FirstOrDefault(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned);
+        if (gearsetEvidence is not null)
+        {
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.Lock,
+                MaidColors.StatusLocked,
+                FormatGearsetNotice(gearsetEvidence.Detail));
+        }
+
+        var isUserProtected = gearsetEvidence is null
+            && ((placement?.IsProtected == true)
+                || (stackOverride?.IsProtectedOverride == true));
         if (isUserProtected)
         {
             MaidIcon.DrawInline(
@@ -226,5 +237,16 @@ public static class MaidTooltip
                 }
             }
         }
+    }
+
+    private static string FormatGearsetNotice(string detail)
+    {
+        const string prefix = "Member of gearset(s): ";
+        var names = detail.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? detail[prefix.Length..].TrimEnd('.')
+            : detail.TrimEnd('.');
+        return string.IsNullOrWhiteSpace(names)
+            ? "Assigned to a gearset."
+            : $"Gearset: {names}";
     }
 }

@@ -990,14 +990,15 @@ public sealed class OrganizerState
         _stackOverrides.TryGetValue(originKey, out var stackOv);
         _itemOverrides.TryGetValue(stack.ItemId, out var itemOv);
 
-        // User protection is explicit stack protection. System safety classifications do not lock movement.
-        var isProtected = (placement?.IsProtected == true)
-            || (stackOv?.IsProtectedOverride == true && !stackOv.IsAmbiguous);
+        var isGearsetLocked = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+
+        // User protection is explicit stack protection. System safety classifications and gearset locks do not use the blue user-protection highlight.
+        var isProtected = !isGearsetLocked
+            && ((placement?.IsProtected == true)
+                || (stackOv?.IsProtectedOverride == true && !stackOv.IsAmbiguous));
         var isSystemProtected = itemOv?.IsOffLimits == true
             || disposition?.Action == ItemDisposition.OffLimits
             || disposition?.Classification.HasTag(ClassificationTags.Protected) == true;
-
-        var isGearsetLocked = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
 
         var isUserPinned = (placement?.IsUserPinned == true)
             || (!string.IsNullOrWhiteSpace(stackOv?.TargetContainerId) && stackOv?.IsAmbiguous != true)

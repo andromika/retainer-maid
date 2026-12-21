@@ -214,12 +214,12 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     SourceContainerId = cInfo.ContainerId,
                     TargetContainerId = cInfo.ContainerId,
                     PlannedQuantity = slot.Item.Quantity,
-                    ChangeKind = isProtected || isGearsetLocked ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
+                    ChangeKind = isProtected && !isGearsetLocked ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged,
                     Disposition = dispAction,
                     Reason = isGearsetLocked
-                        ? "Gearset item is locked in place."
+                        ? "Assigned to a gearset."
                         : isProtected ? "User-protected item kept in its current location." : "Container is excluded/unavailable.",
-                    IsProtected = isProtected || isGearsetLocked,
+                    IsProtected = isProtected && !isGearsetLocked,
                 };
                 plannedSlotsUsed[cInfo.ContainerId]++;
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
@@ -633,7 +633,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         // the current order so manual moves, undo/redo and refreshes never re-sort.
         var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
         var orderedPlacements = sortPlacements
-            ? SortAndGroupPlacements(rawPlacements, metadataById)
+            ? SortAndGroupPlacements(rawPlacements, metadataById, containerMeta)
             : rawPlacements;
 
         var containerSummaries = state.Containers.Select(entry =>
@@ -700,18 +700,26 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
     /// </summary>
     private static List<PlannedItemPlacement> SortAndGroupPlacements(
         List<PlannedItemPlacement> placements,
-        IReadOnlyDictionary<uint, ItemMetadata> metadataById)
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById,
+        IReadOnlyDictionary<string, ContainerMeta> containerMeta)
     {
         var result = new List<PlannedItemPlacement>(placements.Count);
 
         foreach (var containerGroup in placements.GroupBy(p => p.TargetContainerId, StringComparer.Ordinal))
         {
+            var isArmoury = containerMeta.TryGetValue(containerGroup.Key, out var meta)
+                && meta.Type == ContainerType.ArmouryChest;
             var anchored = new List<PlannedItemPlacement>();
             var sortable = new List<PlannedItemPlacement>();
 
             foreach (var p in containerGroup)
             {
-                if (IsSlotAnchored(p))
+                var isAnchored = isArmoury
+                    ? p.ChangeKind == PlannedChangeKind.PlannedNpcSale
+                      || p.PreferredTargetLinearSlot.HasValue
+                      || p.ConsolidateIntoSlotKey is not null
+                    : IsSlotAnchored(p);
+                if (isAnchored)
                 {
                     anchored.Add(p);
                 }

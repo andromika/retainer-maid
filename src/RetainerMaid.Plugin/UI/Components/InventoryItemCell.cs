@@ -410,7 +410,7 @@ public static class InventoryItemCell
         }
 
         // Item protection applies to this exact item identity/stack and persists.
-        if (!container.IsReadOnlyType)
+        if (!container.IsReadOnlyType && !cell.IsLocked)
         {
             var isProtected = cell.IsProtected;
             if (ImGui.MenuItem(isProtected ? "Remove protection" : "Protect item"))

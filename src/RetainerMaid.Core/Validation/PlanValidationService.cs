@@ -70,7 +70,13 @@ public sealed class PlanValidationService : IPlanValidationService
                 var slotKey = OwnershipAssessment.MakeSlotKey(op.SourceContainerId, op.SourceSubContainerKey, op.SourceSlotIndex);
                 if (userProtectedSourceKeys.Contains(slotKey))
                 {
-                    errors.Add($"Operation {op.OperationId} attempts to move protected item #{op.ItemId} from {slotKey}.");
+                    var isIntraArmourySort = string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal)
+                        && containersById.TryGetValue(op.SourceContainerId, out var srcEntry)
+                        && srcEntry.Snapshot.Type == ContainerType.ArmouryChest;
+                    if (!isIntraArmourySort)
+                    {
+                        errors.Add($"Operation {op.OperationId} attempts to move protected item #{op.ItemId} from {slotKey}.");
+                    }
                 }
             }
 

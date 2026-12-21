@@ -82,7 +82,7 @@ public static class PlannedSlotLayout
                     continue;
                 }
 
-                if (p.IsProtected && string.Equals(p.SourceContainerId, group.Key, StringComparison.Ordinal))
+                if (!isArmoury && p.IsProtected && string.Equals(p.SourceContainerId, group.Key, StringComparison.Ordinal))
                 {
                     var originalSlot = SlotLinearMapper.ToLinear(
                         type,
