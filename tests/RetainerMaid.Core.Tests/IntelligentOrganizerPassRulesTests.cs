@@ -290,16 +290,15 @@ public sealed class IntelligentOrganizerPassRulesTests
 
         // None in market retainer
         Assert.DoesNotContain(layout.Placements, p => p.TargetContainerId == "retainer:1");
-        // All Eureka together in retainer:2
+        // All Eureka and Occult Crescent items consolidate together into the most empty non-market retainer (retainer:2)
         Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
         Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
         Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
         // All Bozja together in retainer:3
         Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
         Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 5).TargetContainerId);
-        // All Occult together in retainer:3
-        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId);
-        Assert.Equal("retainer:3", layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
 
         // Now configure retainer:3 as explicit Field Operations retainer -> ALL field ops route to retainer:3!
         settings.Curated.RetainerTargets[CuratedTarget.FieldOperationsRetainer] = "retainer:3";
@@ -527,6 +526,138 @@ public sealed class IntelligentOrganizerPassRulesTests
         var eurekaTarget = layout.Placements.Single(p => p.OriginalStack.ItemId == 6).TargetContainerId;
         Assert.Equal(eurekaTarget, layout.Placements.Single(p => p.OriginalStack.ItemId == 7).TargetContainerId);
         Assert.Equal(eurekaTarget, layout.Placements.Single(p => p.OriginalStack.ItemId == 8).TargetContainerId);
+    }
+
+    [Fact]
+    public void RefinementPass_RareDyesEnforcedWithMaxPriority_AndOverflowToMarketStagingWhenSaddleFull()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Jet Black Dye", UiCategoryName = "Dye", Rarity = 2, StackSize = 99 },
+            [2] = new() { ItemId = 2, Name = "Pure White Dye", UiCategoryName = "Dye", Rarity = 2, StackSize = 99 },
+            [3] = new() { ItemId = 3, Name = "Metallic Gold Dye", UiCategoryName = "Dye", Rarity = 2, StackSize = 99 },
+            [4] = new() { ItemId = 4, Name = "Random Trinket", UiCategoryName = "Miscellany", StackSize = 99 },
+            [5] = new() { ItemId = 5, Name = "Grade 3 Wheel of Industry", UiCategoryName = "Miscellany", StackSize = 1 },
+        });
+
+        // Saddlebag has effective capacity 2 (capacity 2 at maxUtil=1.0):
+        // - 1 slot held by a curated Grade 3 Wheel (cannot be evicted)
+        // - 1 slot held by a non-curated Random Trinket (MUST be evicted for rare dye!)
+        // Result: 1 rare dye evicts Random Trinket and enters Saddlebag; remaining 2 rare dyes overflow to Market Staging (retainer:1).
+        var state = MakeState(now, [
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 2, now, [
+                MakeStack("player:saddlebag", 0, 5),
+                MakeStack("player:saddlebag", 1, 4),
+            ]),
+            MakeContainer("retainer:1", "Market Staging", ContainerType.Retainer, 20, now, [], retainerId: 1),
+            MakeContainer("retainer:2", "General Storage", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 1),
+                MakeStack("retainer:2", 1, 2),
+                MakeStack("retainer:2", 2, 3),
+            ], retainerId: 2),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market Staging",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        var rareDyeTargets = layout.Placements
+            .Where(p => p.OriginalStack.ItemId is 1 or 2 or 3)
+            .Select(p => p.TargetContainerId)
+            .ToList();
+
+        Assert.Equal(1, rareDyeTargets.Count(t => t == "player:saddlebag"));
+        Assert.Equal(2, rareDyeTargets.Count(t => t == "retainer:1"));
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 4).TargetContainerId);
+    }
+
+    [Fact]
+    public void RefinementPass_GcNpcAndArmoireItems_MoveToMainInventoryInInventory3Onwards()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Dungeon Coat", UiCategoryName = "Body", IsEquippable = true, Rarity = 2, IsUntradable = true, EquipLevel = 90 },
+            [2] = new() { ItemId = 2, Name = "Old Vendor Junk", UiCategoryName = "Miscellany", VendorSellPrice = 100 },
+            [3] = new() { ItemId = 3, Name = "Seasonal Hat", UiCategoryName = "Head", IsEquippable = true, IsArmoireEligible = true, EquipLevel = 1 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1), // Green dungeon gear -> GC turn-in
+                MakeStack("retainer:1", 1, 2), // NPC sale
+                MakeStack("retainer:1", 2, 3), // Armoire eligible
+            ], retainerId: 1),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            [OwnershipAssessment.MakeSlotKey("retainer:1", "page0", 1)] = MakeDecision(2, ItemDisposition.PrepareForNpcSale),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+        var slots = PlannedSlotLayout.Compute(layout, state, metadata);
+
+        foreach (var itemId in new uint[] { 1, 2, 3 })
+        {
+            var placement = layout.Placements.Single(p => p.OriginalStack.ItemId == itemId);
+            Assert.Equal("player:inventory", placement.TargetContainerId);
+            Assert.True(placement.StageInInventory3Plus);
+            var linearSlot = slots[PlannedSlotLayout.KeyOf(placement)];
+            Assert.True(linearSlot >= 70, $"Expected item #{itemId} in Inventory 3 onwards (slot >= 70), got slot {linearSlot}.");
+        }
+    }
+
+    [Fact]
+    public void RefinementPass_EurekaAndOccultConsolidateIntoMostEmptyRetainer_SkippingMainInventoryAndSaddle()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Protean Crystal", UiCategoryName = "Miscellany", StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Sanguinite", UiCategoryName = "Miscellany", StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Anemos Crystal", UiCategoryName = "Miscellany", StackSize = 999 },
+            [10] = new() { ItemId = 10, Name = "Iron Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+            [11] = new() { ItemId = 11, Name = "Silver Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+            [12] = new() { ItemId = 12, Name = "Gold Ore", UiCategoryName = "Stone", IsCraftingIngredient = true, StackSize = 999 },
+        });
+
+        // retainer:1 has 3 crafting mats (less empty); retainer:2 is completely empty (most empty!).
+        // Item 3 (Anemos Crystal) is explicitly pinned in Saddlebag so it stays in Saddlebag.
+        var state = MakeState(now, [
+            MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, now, [
+                MakeStack("player:saddlebag", 0, 3),
+            ]),
+            MakeContainer("retainer:1", "Busy Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 10),
+                MakeStack("retainer:1", 1, 11),
+                MakeStack("retainer:1", 2, 12),
+                MakeStack("retainer:1", 3, 1), // Eureka
+                MakeStack("retainer:1", 4, 2), // Occult Crescent
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Empty Retainer", ContainerType.Retainer, 20, now, [], retainerId: 2),
+        ]);
+
+        var overrides = new Dictionary<uint, UserItemOverride>
+        {
+            [3] = new() { ItemId = 3, PinnedContainerId = "player:saddlebag" },
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), overrides, new PlanningSettings(), now);
+
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
     }
 
     private static DispositionDecision MakeDecision(uint itemId, ItemDisposition action) => new()
