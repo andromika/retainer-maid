@@ -12,7 +12,7 @@ namespace RetainerMaid.Core.Persistence;
 
 public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 8;
+    private const int CurrentSchemaVersion = 10;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -103,7 +103,30 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV9(conn);
             }
+
+            if (existingVersion < 10)
+            {
+                ApplyMigrationV10(conn);
+            }
         }
+    }
+
+    private static void ApplyMigrationV10(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        // Invalidate previously cached market prices fetched with `entries=0`, which
+        // caused Universalis to return 0.0 for all sale velocity fields.
+        ExecuteNonQuery(conn, "DELETE FROM market_prices;", tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 10);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
     }
 
     private static void ApplyMigrationV9(SqliteConnection conn)

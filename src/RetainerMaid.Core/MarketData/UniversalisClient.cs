@@ -7,6 +7,10 @@ namespace RetainerMaid.Core.MarketData;
 public sealed class UniversalisClient : IUniversalisClient
 {
     private const string BaseUrl = "https://universalis.app/api/v2";
+    private const string SingleItemFields =
+        "itemID,lastUploadTime,minPriceNQ,minPriceHQ,currentAveragePrice,regularSaleVelocity,nqSaleVelocity,hqSaleVelocity";
+    private const string MultiItemFields =
+        "items.itemID,items.lastUploadTime,items.minPriceNQ,items.minPriceHQ,items.currentAveragePrice,items.regularSaleVelocity,items.nqSaleVelocity,items.hqSaleVelocity";
 
     private readonly HttpClient _httpClient;
     private readonly MarketDataSettings _settings;
@@ -50,7 +54,11 @@ public sealed class UniversalisClient : IUniversalisClient
         foreach (var batch in distinctIds.Chunk(batchSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var url = $"{BaseUrl}/{Uri.EscapeDataString(worldOrDc)}/{string.Join(',', batch)}?listings=0&entries=0";
+            // Do NOT pass entries=0: Universalis computes regularSaleVelocity / nqSaleVelocity / hqSaleVelocity
+            // from the requested history entries, so entries=0 zeroes out all sale velocities.
+            // Use `fields` instead to keep responses lightweight without stripping velocity calculation.
+            var fields = batch.Length == 1 ? SingleItemFields : MultiItemFields;
+            var url = $"{BaseUrl}/{Uri.EscapeDataString(worldOrDc)}/{string.Join(',', batch)}?listings=0&fields={fields}";
 
             using var doc = await SendWithRetryAsync(url, cancellationToken).ConfigureAwait(false);
             if (doc is null)
