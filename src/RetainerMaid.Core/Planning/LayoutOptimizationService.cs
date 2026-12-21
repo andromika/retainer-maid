@@ -182,7 +182,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 {
                     if (CuratedArrangementRules.IsReview(target))
                     {
-                        if (CuratedArrangementRules.CanSuggest(target, slot.Item, itemMeta, state, settings)) break;
+                        if (CuratedArrangementRules.CanSuggest(target, slot.Item, itemMeta, state, settings, decision: decision)) break;
                         continue;
                     }
                     curated.AddRange(curatedTargets[target]);

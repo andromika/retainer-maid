@@ -1,4 +1,8 @@
+using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
 using Xunit;
@@ -110,7 +114,8 @@ public sealed class CuratedArrangementRulesTests
     public void TargetsStayInsideEachRulesListButCanBeReordered()
     {
         var settings = new CuratedArrangementSettings();
-        Assert.Equal([CuratedTarget.MainInventory, CuratedTarget.FutureMarketRetainer],
+        Assert.Equal(
+            [CuratedTarget.MarketReview, CuratedTarget.DesynthReview, CuratedTarget.FutureMarketRetainer, CuratedTarget.MainInventory],
             CuratedArrangementRules.Targets("duplicate-glam", settings));
 
         // User can reorder the listed targets.
@@ -153,5 +158,143 @@ public sealed class CuratedArrangementRulesTests
         Assert.True(CuratedArrangementRules.CanSuggest(CuratedTarget.DiscardReview, stack, Meta("Invitation"), state, settings));
         settings.Curated.TightSpaceFreeSlots = 0;
         Assert.False(CuratedArrangementRules.CanSuggest(CuratedTarget.DiscardReview, stack, Meta("Invitation"), state, settings));
+    }
+
+    [Fact]
+    public void DuplicateLv1Glam_SelectsMarketOrDesynthByMarketValueAndTradeVolume()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var settings = new PlanningSettings();
+        var rules = new RuleSettings { MinMarketPriceGil = 1000, MinSaleVelocityPerDay = 10.0, MarketTaxRate = 0.05 };
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 1, CharacterName = "Test", HomeWorld = "Test", EvaluatedAtUtc = now,
+            Containers = [new ContainerStateEntry
+            {
+                Freshness = SnapshotFreshness.Fresh,
+                Snapshot = new ContainerSnapshot
+                {
+                    ContainerId = "player", DisplayName = "Inventory", Type = ContainerType.PlayerInventory,
+                    Capacity = 140, IsAvailable = true, Access = ContainerAccess.Live,
+                    Capabilities = ContainerCapabilities.ReadLive, CapturedAtUtc = now,
+                },
+            }],
+        };
+
+        var tradableGlam = new ItemMetadata
+        {
+            ItemId = 42, Name = "Casual Jacket", IsEquippable = true, EquipLevel = 1,
+            VendorSellPrice = 10, DesynthLevel = 1, IsUntradable = false,
+        };
+        var nonDesynthGlam = new ItemMetadata
+        {
+            ItemId = 43, Name = "Event Jacket", IsEquippable = true, EquipLevel = 1,
+            VendorSellPrice = 10, DesynthLevel = 0, IsUntradable = false,
+        };
+        var untradableGlam = new ItemMetadata
+        {
+            ItemId = 44, Name = "Bound Jacket", IsEquippable = true, EquipLevel = 1,
+            VendorSellPrice = 10, DesynthLevel = 1, IsUntradable = true,
+        };
+        var stack = new ItemStack { ContainerId = "player", SubContainerKey = "Inventory1", SlotIndex = 0, ItemId = 42, Quantity = 1 };
+
+        MarketPriceEvaluation FreshPrice(uint itemId, int price, double velocity) => new()
+        {
+            ItemId = itemId,
+            Reliability = MarketDataReliability.Fresh,
+            Scope = MarketScope.HomeWorld,
+            ScopeName = "Test",
+            Record = new MarketPriceRecord
+            {
+                ItemId = itemId, Scope = MarketScope.HomeWorld, ScopeName = "Test",
+                MinPriceNq = price, RegularSaleVelocity = velocity, FetchedAtUtc = now,
+            },
+        };
+
+        // High value + high volume => Sell on Market Board
+        Assert.Equal(CuratedTarget.MarketReview,
+            CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, tradableGlam, state, settings, FreshPrice(42, 50000, 15.0), rules));
+
+        // Low value + high volume => Desynth
+        Assert.Equal(CuratedTarget.DesynthReview,
+            CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, tradableGlam, state, settings, FreshPrice(42, 200, 25.0), rules));
+
+        // High value + low volume => Desynth
+        Assert.Equal(CuratedTarget.DesynthReview,
+            CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, tradableGlam, state, settings, FreshPrice(42, 50000, 1.0), rules));
+
+        // Untradable + desynthable => Desynth
+        Assert.Equal(CuratedTarget.DesynthReview,
+            CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, untradableGlam, state, settings, null, rules));
+
+        // Missing market data on tradable glam => do not prematurely suggest market or desynth
+        var missingPrice = new MarketPriceEvaluation { ItemId = 42, Reliability = MarketDataReliability.Missing, Scope = MarketScope.None };
+        Assert.Null(CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, tradableGlam, state, settings, missingPrice, rules));
+
+        // Low value + not desynthable => falls back to storage (no review)
+        Assert.Null(CuratedArrangementRules.ReviewTarget("duplicate-glam", stack, nonDesynthGlam, state, settings, FreshPrice(43, 200, 1.0), rules));
+    }
+
+    [Fact]
+    public void AdvisoryService_MarksDuplicateLv1GlamForMarketOrDesynth()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var items = new List<ItemStack>
+        {
+            new() { ContainerId = "player", SubContainerKey = "Inventory1", SlotIndex = 0, ItemId = 100, Quantity = 1, CapturedAtUtc = now },
+            new() { ContainerId = "player", SubContainerKey = "Inventory1", SlotIndex = 1, ItemId = 100, Quantity = 1, CapturedAtUtc = now },
+            new() { ContainerId = "player", SubContainerKey = "Inventory1", SlotIndex = 2, ItemId = 101, Quantity = 1, CapturedAtUtc = now },
+            new() { ContainerId = "player", SubContainerKey = "Inventory1", SlotIndex = 3, ItemId = 101, Quantity = 1, CapturedAtUtc = now },
+        };
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 1, CharacterName = "Test", HomeWorld = "Test", EvaluatedAtUtc = now,
+            Containers = [new ContainerStateEntry
+            {
+                Freshness = SnapshotFreshness.Fresh,
+                Snapshot = new ContainerSnapshot
+                {
+                    ContainerId = "player", DisplayName = "Inventory", Type = ContainerType.PlayerInventory,
+                    Capacity = 140, IsAvailable = true, Access = ContainerAccess.Live,
+                    Capabilities = ContainerCapabilities.ReadLive, CapturedAtUtc = now, Items = items,
+                },
+            }],
+        };
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Valuable Glam Hat", IsEquippable = true, EquipLevel = 1, VendorSellPrice = 10, DesynthLevel = 1, IsUntradable = false },
+            [101] = new() { ItemId = 101, Name = "Cheap Glam Hat", IsEquippable = true, EquipLevel = 1, VendorSellPrice = 10, DesynthLevel = 1, IsUntradable = false },
+        });
+        var prices = new Dictionary<uint, MarketPriceEvaluation>
+        {
+            [100] = new()
+            {
+                ItemId = 100, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Test",
+                Record = new MarketPriceRecord { ItemId = 100, Scope = MarketScope.HomeWorld, ScopeName = "Test", MinPriceNq = 80000, RegularSaleVelocity = 20.0, FetchedAtUtc = now },
+            },
+            [101] = new()
+            {
+                ItemId = 101, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Test",
+                Record = new MarketPriceRecord { ItemId = 101, Scope = MarketScope.HomeWorld, ScopeName = "Test", MinPriceNq = 300, RegularSaleVelocity = 0.5, FetchedAtUtc = now },
+            },
+        };
+
+        var advisories = new AdvisoryService().GenerateAdvisories(
+            state,
+            metadata,
+            prices,
+            new Dictionary<string, DispositionDecision>(),
+            null,
+            new AdvisoryContext { PlanningSettings = new PlanningSettings(), Rules = new RuleSettings() });
+
+        Assert.Contains(advisories, a => a.ItemId == 100 && a.Category == AdvisoryCategory.CuratedReview && a.SuggestedAction == "Sell on Market Board");
+        Assert.Contains(advisories, a => a.ItemId == 101 && a.Category == AdvisoryCategory.CuratedReview && a.SuggestedAction == "Review desynthesis");
+    }
+
+    private sealed class FakeMetadataService(Dictionary<uint, ItemMetadata> items) : IMetadataService
+    {
+        public ItemMetadata? GetItemMetadata(uint itemId) => items.GetValueOrDefault(itemId);
+        public IReadOnlyDictionary<uint, ItemMetadata> GetItemMetadataBatch(IEnumerable<uint> itemIds)
+            => itemIds.Distinct().Where(items.ContainsKey).ToDictionary(id => id, id => items[id]);
     }
 }

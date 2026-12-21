@@ -753,7 +753,8 @@ public sealed class SettingsWindow
         CuratedTarget.FieldOperationsRetainer => "Field Operations retainer",
         CuratedTarget.FutureMarketRetainer => "Future market sale retainer",
         CuratedTarget.GrandCompanyReview => "Review GC turn-in",
-        CuratedTarget.MarketReview => "Legacy market review",
+        CuratedTarget.MarketReview => "Sell on Market Board",
+        CuratedTarget.DesynthReview => "Review desynthesis",
         CuratedTarget.NpcSaleReview => "Review NPC sale",
         _ => "Review discard",
     };

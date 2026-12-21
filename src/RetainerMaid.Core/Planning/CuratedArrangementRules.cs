@@ -1,4 +1,8 @@
+using RetainerMaid.Core.Classification;
+using RetainerMaid.Core.Configuration;
+using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 
 namespace RetainerMaid.Core.Planning;
@@ -8,9 +12,9 @@ public enum CuratedTarget
     MainInventory, Saddlebag, PremiumSaddlebag, LastPaidRetainer, LastRetainer, Retainer,
     OldContentRetainer, FieldOperationsRetainer, FutureMarketRetainer,
     GrandCompanyReview,
-    // Legacy persisted value only. Market sale is a manual action, never a review.
     MarketReview,
     NpcSaleReview, DiscardReview,
+    DesynthReview,
 }
 
 public sealed record CuratedRuleDefinition(string Id, string Label, CuratedTarget[] Targets);
@@ -57,7 +61,7 @@ public sealed class CuratedArrangementRules
         new("gc-ticket", "Grand Company Teleport Tickets", [CuratedTarget.MainInventory]),
         new("dungeon-gear", "Green dungeon gear", [CuratedTarget.GrandCompanyReview]),
         new("accessories", "Green and blue accessories", [CuratedTarget.GrandCompanyReview]),
-        new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MainInventory, CuratedTarget.FutureMarketRetainer]),
+        new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MarketReview, CuratedTarget.DesynthReview, CuratedTarget.FutureMarketRetainer, CuratedTarget.MainInventory]),
         new("phoenix", "Phoenix Down", [CuratedTarget.MainInventory]),
         new("deep-pots", "Deep Dungeon potions", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("old-medicine", "Old-content tinctures and gemdraughts", [CuratedTarget.NpcSaleReview, CuratedTarget.OldContentRetainer]),
@@ -172,12 +176,40 @@ public sealed class CuratedArrangementRules
     }
 
     public static bool IsReview(CuratedTarget target) => target is CuratedTarget.GrandCompanyReview
+        or CuratedTarget.MarketReview or CuratedTarget.DesynthReview
         or CuratedTarget.NpcSaleReview or CuratedTarget.DiscardReview;
 
+    public static bool IsMarketWorthy(
+        ItemStack stack,
+        ItemMetadata meta,
+        MarketPriceEvaluation? price,
+        RuleSettings? ruleSettings = null)
+    {
+        if (!ItemTradeability.CanSellOnMarket(stack, meta)) return false;
+        if (price is not { Reliability: MarketDataReliability.Fresh or MarketDataReliability.Cached, Record: not null })
+            return false;
+        var unitPrice = price.Record.GetPreferredUnitPrice(stack.IsHq);
+        if (!unitPrice.HasValue) return false;
+
+        var rules = ruleSettings ?? new RuleSettings();
+        var netUnitPrice = unitPrice.Value * (1.0 - rules.MarketTaxRate);
+        var velocity = price.Record.EffectiveVelocity;
+        return netUnitPrice >= rules.MinMarketPriceGil
+            && velocity >= rules.MinSaleVelocityPerDay
+            && netUnitPrice > meta.VendorSellPrice;
+    }
+
     public static bool CanSuggest(CuratedTarget target, ItemStack stack, ItemMetadata meta,
-        CharacterInventoryState state, PlanningSettings settings)
+        CharacterInventoryState state, PlanningSettings settings,
+        MarketPriceEvaluation? price = null, RuleSettings? ruleSettings = null, DispositionDecision? decision = null)
         => target switch
         {
+            CuratedTarget.MarketReview => price is not null
+                ? IsMarketWorthy(stack, meta, price, ruleSettings)
+                : decision is not null
+                    && ItemTradeability.CanSellOnMarket(stack, meta)
+                    && decision.Classification.HasTag(ClassificationTags.MarketableNow),
+            CuratedTarget.DesynthReview => CanSuggestDesynth(stack, meta, price, ruleSettings, decision),
             CuratedTarget.NpcSaleReview => meta.VendorSellPrice > 0,
             CuratedTarget.DiscardReview => state.Containers.Select(c => c.Snapshot)
                 .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings))
@@ -185,15 +217,38 @@ public sealed class CuratedArrangementRules
             _ => true,
         };
 
+    private static bool CanSuggestDesynth(
+        ItemStack stack,
+        ItemMetadata meta,
+        MarketPriceEvaluation? price,
+        RuleSettings? ruleSettings,
+        DispositionDecision? decision)
+    {
+        if (meta.DesynthLevel == 0) return false;
+        if (!ItemTradeability.CanSellOnMarket(stack, meta)) return true;
+
+        if (price is not null)
+        {
+            return price.Reliability is MarketDataReliability.Fresh or MarketDataReliability.Cached
+                && price.Record?.GetPreferredUnitPrice(stack.IsHq).HasValue == true
+                && !IsMarketWorthy(stack, meta, price, ruleSettings);
+        }
+
+        return decision is not null
+            && !decision.Classification.HasTag(ClassificationTags.MarketableNow)
+            && !decision.Classification.HasTag(ClassificationTags.Unknown);
+    }
+
     public static CuratedTarget? ReviewTarget(string rule, ItemStack stack, ItemMetadata meta,
-        CharacterInventoryState state, PlanningSettings settings)
+        CharacterInventoryState state, PlanningSettings settings,
+        MarketPriceEvaluation? price = null, RuleSettings? ruleSettings = null, DispositionDecision? decision = null)
     {
         var containers = state.Containers.Select(c => c.Snapshot).ToDictionary(c => c.ContainerId, StringComparer.Ordinal);
         foreach (var target in Targets(rule, settings.Curated))
         {
             if (IsReview(target))
             {
-                if (CanSuggest(target, stack, meta, state, settings)) return target;
+                if (CanSuggest(target, stack, meta, state, settings, price, ruleSettings, decision)) return target;
             }
             else if (ResolveContainers(target, state, settings).Any(id =>
                 id == stack.ContainerId || containers[id].Items.Count < containers[id].Capacity))

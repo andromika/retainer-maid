@@ -72,7 +72,7 @@ public static class PlannerWizard
             {
                 if (CuratedArrangementRules.IsReview(target))
                 {
-                    if (CuratedArrangementRules.CanSuggest(target, stack, meta, state, settings)) break;
+                    if (CuratedArrangementRules.CanSuggest(target, stack, meta, state, settings, decision: decision)) break;
                     continue;
                 }
                 resolved.AddRange(curatedTargetsByTarget[target]);

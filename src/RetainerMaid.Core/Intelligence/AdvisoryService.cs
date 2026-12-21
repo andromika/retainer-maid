@@ -112,29 +112,49 @@ public sealed class AdvisoryService
                         item, meta, DateTimeOffset.UtcNow, planning.Curated.IsExpired(state.CharacterContentId, slotKey));
                     var rule = CuratedArrangementRules.Match(meta, planning.Curated, levels.Food, levels.Medicine, owned,
                         expiredInvitation);
+                    prices.TryGetValue(item.ItemId, out var priceEval);
+                    if (!ItemTradeability.CanSellOnMarket(item, meta))
+                    {
+                        priceEval = null;
+                    }
                     if (rule is not null && !isProtectedOrEquipped && !meta.IsIndisposable
                         && context.StackOverrides?.GetValueOrDefault(slotKey)?.IsProtectedOverride != true
                         && decision?.Classification.HasTag(ClassificationTags.OffLimits) != true
                         && ProtectionCatalog.Evaluate(item.ItemId, meta, ruleSettings.ProtectedItems) == ProtectionKind.None
-                        && CuratedArrangementRules.ReviewTarget(rule, item, meta, state, planning) is { } review)
+                        && CuratedArrangementRules.ReviewTarget(rule, item, meta, state, planning, priceEval, ruleSettings, decision) is { } review)
                     {
                         var allowed = review != CuratedTarget.NpcSaleReview || _safetyService.Evaluate(
                             DestructiveActionKind.NpcSale, item, container, meta, own, decision, null,
                             ruleSettings, context.Reacquisition).IsAllowed;
                         if (allowed)
                         {
+                            var ruleLabel = CuratedArrangementRules.Definitions.First(r => r.Id == rule).Label;
                             var action = review switch
                             {
                                 CuratedTarget.GrandCompanyReview => "Review GC turn-in",
+                                CuratedTarget.MarketReview => "Sell on Market Board",
+                                CuratedTarget.DesynthReview => "Review desynthesis",
                                 CuratedTarget.NpcSaleReview => "Review NPC sale",
                                 _ => "Review discard",
+                            };
+                            var unitPrice = priceEval?.Record?.GetPreferredUnitPrice(item.IsHq);
+                            var velocity = priceEval?.Record?.EffectiveVelocity;
+                            var reason = review switch
+                            {
+                                CuratedTarget.MarketReview when unitPrice.HasValue && velocity.HasValue =>
+                                    $"Curated rule: {ruleLabel}. Market value ({unitPrice.Value:N0}g) and trade volume ({velocity.Value:0.0}/day) meet Market Board thresholds.",
+                                CuratedTarget.DesynthReview when !ItemTradeability.CanSellOnMarket(item, meta) =>
+                                    $"Curated rule: {ruleLabel}. Untradable or bound; eligible for desynthesis.",
+                                CuratedTarget.DesynthReview when unitPrice.HasValue && velocity.HasValue =>
+                                    $"Curated rule: {ruleLabel}. Market value ({unitPrice.Value:N0}g) or trade volume ({velocity.Value:0.0}/day) is below Market Board thresholds; eligible for desynthesis.",
+                                _ => $"Curated rule: {ruleLabel}. Verify eligibility and value before acting.",
                             };
                             recommendations.Add(new AdvisoryRecommendation
                             {
                                 Category = AdvisoryCategory.CuratedReview, SlotKey = slotKey,
                                 ItemId = item.ItemId, ItemName = itemName, Quantity = item.Quantity,
                                 ContainerId = container.ContainerId, ContainerName = container.DisplayName,
-                                SuggestedAction = action, Reason = $"Curated rule: {CuratedArrangementRules.Definitions.First(r => r.Id == rule).Label}. Verify eligibility and value before acting.",
+                                SuggestedAction = action, Reason = reason,
                                 StorageGroup = group, AffectedStacks = [stack], IsSlotImpactKnown = false,
                                 SafetyStatus = AdvisorySafetyStatus.RequiresManualReview, IsDisposalSuggestion = true,
                                 Warning = "Review manually. No sale, turn-in, or discard is performed automatically.",
