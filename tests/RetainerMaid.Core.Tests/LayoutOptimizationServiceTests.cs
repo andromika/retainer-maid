@@ -191,7 +191,7 @@ public sealed class LayoutOptimizationServiceTests
         var now = DateTimeOffset.UtcNow;
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
         {
-            [500] = new() { ItemId = 500, Name = "Rare Dye", StackSize = 999 },
+            [500] = new() { ItemId = 500, Name = "Rare Widget", StackSize = 999 },
             [501] = new() { ItemId = 501, Name = "Locked Relic", StackSize = 1, IsUnique = true },
         });
 

@@ -530,6 +530,7 @@ public sealed class AdvisorWindow
         AdvisoryCategory.CalamitySalvager => "Salvager reclaimables",
         AdvisoryCategory.GrandCompanyExpertDelivery => "GC Expert Delivery",
         AdvisoryCategory.Desynthesis => "Desynthesis",
+        AdvisoryCategory.CuratedReview => "Curated reviews",
         _ => "Manual advisories",
     };
 
@@ -544,6 +545,7 @@ public sealed class AdvisorWindow
         AdvisoryCategory.NpcSale => "Vendor value opportunity",
         AdvisoryCategory.CalamitySalvager => "Reclaimable via Calamity Salvager",
         AdvisoryCategory.Desynthesis => "Desynthesis skill/material opportunity",
+        AdvisoryCategory.CuratedReview => "Curated arrangement review",
         AdvisoryCategory.OwnershipReview => "Potential duplicate ownership — review required",
         _ => "Manual storage recommendation",
     };
@@ -618,6 +620,7 @@ public sealed class AdvisorWindow
         AdvisoryCategory.NpcSale => (AdvisorFilterTab.ValueAndTurnIns, FontAwesomeIcon.Coins, "APPRAISAL", MaidColors.SellingNpcCandidate),
         AdvisoryCategory.GrandCompanyExpertDelivery => (AdvisorFilterTab.ValueAndTurnIns, FontAwesomeIcon.Coins, "GC EXPERT DELIVERY", MaidColors.Gold),
         AdvisoryCategory.Desynthesis => (AdvisorFilterTab.ValueAndTurnIns, FontAwesomeIcon.Hammer, "DESYNTHESIS", MaidColors.Lavender),
+        AdvisoryCategory.CuratedReview => (AdvisorFilterTab.ValueAndTurnIns, FontAwesomeIcon.ExclamationTriangle, "CURATED REVIEW", MaidColors.StatusReview),
         AdvisoryCategory.CalamitySalvager => (AdvisorFilterTab.OwnershipAndDuplicates, FontAwesomeIcon.Recycle, "SALVAGER RECLAIMABLE", MaidColors.StatusCached),
         _ => (AdvisorFilterTab.OwnershipAndDuplicates, FontAwesomeIcon.QuestionCircle, "OWNERSHIP / DUPLICATE", MaidColors.StatusReview),
     };

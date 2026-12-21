@@ -91,7 +91,8 @@ public sealed class CuratedArrangementRules
                 "phoenix" => string.Equals(n, "Phoenix Down", StringComparison.OrdinalIgnoreCase),
                 "deep-pots" => Has("Sustaining Potion", "Empyrean Potion", "Orthos Potion", "Heaven-on-High Potion"),
                 "old-medicine" => oldMedicine,
-                "field-materials" => Has("Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal", "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Bozjan Cluster", "Bozjan Clusters", "Sanguinite", "Loathsome Memory", "Tortured Memory", "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Timeworn Artifact", "Luminous Crystal", "Occult Crystal", "Prismatic Ingot"),
+                "field-materials" => !m.IsEquippable && (Has("Protean Crystal", "Anemos Crystal", "Pazuzu's Feather", "Pagos Crystal", "Pyros Crystal", "Hydatos Crystal", "Eureka Fragment", "Bozjan Cluster", "Sanguinite", "Loathsome Memory", "Tortured Memory", "Sorrowful Memory", "Harrowing Memory", "Bitter Memory", "Timeworn Artifact", "Luminous Crystal", "Occult Crystal", "Prismatic Ingot")
+                    || Has("Bozja", "Eureka", "Occult Crescent") && Has("Crystal", "Cluster", "Prism", "Seal", "Sanguinite")),
                 _ => false,
             };
             if (match) return rule.Id;
@@ -113,6 +114,35 @@ public sealed class CuratedArrangementRules
 
     public static bool IsReview(CuratedTarget target) => target is CuratedTarget.GrandCompanyReview
         or CuratedTarget.MarketReview or CuratedTarget.NpcSaleReview or CuratedTarget.DiscardReview;
+
+    public static bool CanSuggest(CuratedTarget target, ItemStack stack, ItemMetadata meta,
+        CharacterInventoryState state, PlanningSettings settings)
+        => target switch
+        {
+            CuratedTarget.MarketReview => ItemTradeability.CanSellOnMarket(stack, meta),
+            CuratedTarget.NpcSaleReview => meta.VendorSellPrice > 0,
+            CuratedTarget.DiscardReview => state.Containers.Select(c => c.Snapshot)
+                .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings))
+                .Sum(c => Math.Max(0, c.Capacity - c.Items.Count)) <= settings.Curated.TightSpaceFreeSlots,
+            _ => true,
+        };
+
+    public static CuratedTarget? ReviewTarget(string rule, ItemStack stack, ItemMetadata meta,
+        CharacterInventoryState state, PlanningSettings settings)
+    {
+        var containers = state.Containers.Select(c => c.Snapshot).ToDictionary(c => c.ContainerId, StringComparer.Ordinal);
+        foreach (var target in Targets(rule, settings.Curated))
+        {
+            if (IsReview(target))
+            {
+                if (CanSuggest(target, stack, meta, state, settings)) return target;
+            }
+            else if (ResolveContainers(target, state, settings).Any(id =>
+                id == stack.ContainerId || containers[id].Items.Count < containers[id].Capacity))
+                return null;
+        }
+        return null;
+    }
 
     public static IEnumerable<string> ResolveContainers(CuratedTarget target, CharacterInventoryState state, PlanningSettings settings)
     {

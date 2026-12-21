@@ -451,8 +451,8 @@ public sealed class OrganizerState
         _containerTypes = (state?.Containers ?? []).ToDictionary(c => c.Snapshot.ContainerId,
             c => c.Snapshot.Type, StringComparer.Ordinal);
         _disposalSuggestionKeys = (advisories ?? [])
-            .Where(a => !a.IsDeferred && a.Category is AdvisoryCategory.NpcSale
-                or AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis)
+            .Where(a => !a.IsDeferred && (a.IsDisposalSuggestion || a.Category is AdvisoryCategory.NpcSale
+                or AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis))
             .SelectMany(a => a.AffectedStacks.Select(s => s.SlotKey).Append(a.SlotKey))
             .ToHashSet(StringComparer.Ordinal);
         _ownership = ownership;

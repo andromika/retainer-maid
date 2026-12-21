@@ -913,6 +913,7 @@ public sealed class Plugin : IDalamudPlugin
                 StorageGroups = _planningSettings.StorageGroups,
                 Reacquisition = _ruleSettings.Reacquisition,
                 Rules = _ruleSettings,
+                StackOverrides = _desiredLayout.Overrides,
             });
 
         // Technical evidence stays out of the Advisor UI and is available in the plugin log.

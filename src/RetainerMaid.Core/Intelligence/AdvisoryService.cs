@@ -16,6 +16,7 @@ public sealed class AdvisoryContext
     public StorageGroupSettings? StorageGroups { get; init; }
     public ReacquisitionSettings? Reacquisition { get; init; }
     public RuleSettings? Rules { get; init; }
+    public IReadOnlyDictionary<string, StackLayoutOverride>? StackOverrides { get; init; }
 }
 
 public interface IAdvisoryService
@@ -54,6 +55,9 @@ public sealed class AdvisoryService
         var plan = context?.Plan;
 
         var containerById = state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot, StringComparer.Ordinal);
+        var levels = CuratedArrangementRules.HighestLevels(metadataById.Values);
+        var counts = state.Containers.SelectMany(c => c.Snapshot.Items).GroupBy(i => i.ItemId)
+            .ToDictionary(g => g.Key, g => g.Count());
 
         // 1. Relocation and consolidation recommendations come straight from the optimizer plan
         // so the Advisor and Layout Optimization Service always agree on destinations.
@@ -96,6 +100,46 @@ public sealed class AdvisoryService
                     meta?.SearchCategoryName);
                 var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, null, null,
                     isProtectedOrEquipped ? "Protected" : "None");
+
+                if (context?.PlanningSettings is { Curated.Enabled: true } planning && meta is not null)
+                {
+                    var owned = counts.GetValueOrDefault(item.ItemId) > 1
+                        || own?.Flags.HasFlag(OwnershipFlags.AlreadyOwned) == true
+                        || own?.Evidences.Any(e => e.Status == OwnershipStatus.Owned
+                            && e.Source is OwnershipSource.Armoire or OwnershipSource.GlamourDresser) == true
+                        || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+                    var rule = CuratedArrangementRules.Match(meta, planning.Curated, levels.Food, levels.Medicine, owned);
+                    if (rule is not null && !isProtectedOrEquipped && !meta.IsIndisposable
+                        && context.StackOverrides?.GetValueOrDefault(slotKey)?.IsProtectedOverride != true
+                        && decision?.Classification.HasTag(ClassificationTags.OffLimits) != true
+                        && ProtectionCatalog.Evaluate(item.ItemId, meta, ruleSettings.ProtectedItems) == ProtectionKind.None
+                        && CuratedArrangementRules.ReviewTarget(rule, item, meta, state, planning) is { } review)
+                    {
+                        var allowed = review != CuratedTarget.NpcSaleReview || _safetyService.Evaluate(
+                            DestructiveActionKind.NpcSale, item, container, meta, own, decision, null,
+                            ruleSettings, context.Reacquisition).IsAllowed;
+                        if (allowed)
+                        {
+                            var action = review switch
+                            {
+                                CuratedTarget.GrandCompanyReview => "Review GC turn-in",
+                                CuratedTarget.MarketReview => "Review market sale",
+                                CuratedTarget.NpcSaleReview => "Review NPC sale",
+                                _ => "Review discard",
+                            };
+                            recommendations.Add(new AdvisoryRecommendation
+                            {
+                                Category = AdvisoryCategory.CuratedReview, SlotKey = slotKey,
+                                ItemId = item.ItemId, ItemName = itemName, Quantity = item.Quantity,
+                                ContainerId = container.ContainerId, ContainerName = container.DisplayName,
+                                SuggestedAction = action, Reason = $"Curated rule: {CuratedArrangementRules.Definitions.First(r => r.Id == rule).Label}. Verify eligibility and value before acting.",
+                                StorageGroup = group, AffectedStacks = [stack], IsSlotImpactKnown = false,
+                                SafetyStatus = AdvisorySafetyStatus.RequiresManualReview, IsDisposalSuggestion = true,
+                                Warning = "Review manually. No sale, turn-in, or discard is performed automatically.",
+                            });
+                        }
+                    }
+                }
 
                 // Armoire storage advisory (informational, not destructive).
                 if (meta is not null

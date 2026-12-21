@@ -58,16 +58,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         var metadataById = metadataService.GetItemMetadataBatch(distinctIds);
         var levels = CuratedArrangementRules.HighestLevels(metadataById.Values);
         var itemCounts = allSlots.GroupBy(s => s.Item.ItemId).ToDictionary(g => g.Key, g => g.Count());
-        var curatedTargets = CuratedArrangementRules.Definitions.ToDictionary(r => r.Id, r =>
-        {
-            var ids = new List<string>();
-            foreach (var target in CuratedArrangementRules.Targets(r.Id, settings.Curated))
-            {
-                if (CuratedArrangementRules.IsReview(target)) break;
-                ids.AddRange(CuratedArrangementRules.ResolveContainers(target, state, settings));
-            }
-            return ids.Distinct(StringComparer.Ordinal).ToList();
-        }, StringComparer.Ordinal);
+        var curatedTargets = Enum.GetValues<CuratedTarget>().ToDictionary(t => t,
+            t => CuratedArrangementRules.ResolveContainers(t, state, settings).ToList());
         var housingByRetainer = allSlots
             .Where(s => s.Entry.Snapshot.Type == ContainerType.Retainer
                 && metadataById.TryGetValue(s.Item.ItemId, out var m)
@@ -149,7 +141,20 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
             var curatedId = itemMeta is null ? null : CuratedArrangementRules.Match(
                 itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam);
-            var curated = curatedId is null ? null : curatedTargets[curatedId];
+            List<string>? curated = null;
+            if (curatedId is not null && itemMeta is not null)
+            {
+                curated = [];
+                foreach (var target in CuratedArrangementRules.Targets(curatedId, settings.Curated))
+                {
+                    if (CuratedArrangementRules.IsReview(target))
+                    {
+                        if (CuratedArrangementRules.CanSuggest(target, slot.Item, itemMeta, state, settings)) break;
+                        continue;
+                    }
+                    curated.AddRange(curatedTargets[target]);
+                }
+            }
 
             var dispAction = decision?.Action ?? ItemDisposition.Unknown;
             var heuristicResult = itemMeta is null

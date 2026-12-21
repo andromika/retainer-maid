@@ -14,6 +14,7 @@ public enum AdvisoryCategory
     Relocation = 7,
     Consolidation = 8,
     NpcSale = 9,
+    CuratedReview = 10,
 }
 
 public enum AdvisorySafetyStatus
@@ -76,6 +77,7 @@ public sealed class AdvisoryRecommendation
     public IReadOnlyList<AdvisoryAffectedStack> AffectedStacks { get; init; } = [];
     public AdvisorySafetyStatus SafetyStatus { get; init; } = AdvisorySafetyStatus.Informational;
     public bool IsDeferred { get; init; }
+    public bool IsDisposalSuggestion { get; init; }
 }
 
 /// <summary>
