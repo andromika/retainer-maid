@@ -12,7 +12,7 @@ namespace RetainerMaid.Core.Persistence;
 
 public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 11;
+    private const int CurrentSchemaVersion = 12;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -113,7 +113,28 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV11(conn);
             }
+
+            if (existingVersion < 12)
+            {
+                ApplyMigrationV12(conn);
+            }
         }
+    }
+
+    private static void ApplyMigrationV12(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        TryAddColumn(conn, tx, "containers", "retainer_order", "INTEGER NULL");
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 12);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
     }
 
     private static void ApplyMigrationV11(SqliteConnection conn)
@@ -216,10 +237,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 upsertContainer.CommandText = """
                     INSERT INTO containers (
                         character_content_id, container_id, display_name, container_type, capacity,
-                        is_available, access_mode, capabilities, retainer_id, is_paid_retainer, captured_at_utc
+                        is_available, access_mode, capabilities, retainer_id, retainer_order, is_paid_retainer, captured_at_utc
                     ) VALUES (
                         $charId, $containerId, $displayName, $containerType, $capacity,
-                        $isAvailable, $accessMode, $capabilities, $retainerId, $isPaidRetainer, $capturedAt
+                        $isAvailable, $accessMode, $capabilities, $retainerId, $retainerOrder, $isPaidRetainer, $capturedAt
                     )
                     ON CONFLICT(character_content_id, container_id) DO UPDATE SET
                         display_name = excluded.display_name,
@@ -229,6 +250,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                         access_mode = excluded.access_mode,
                         capabilities = excluded.capabilities,
                         retainer_id = excluded.retainer_id,
+                        retainer_order = COALESCE(excluded.retainer_order, containers.retainer_order),
                         is_paid_retainer = excluded.is_paid_retainer,
                         captured_at_utc = excluded.captured_at_utc;
                     """;
@@ -242,6 +264,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 upsertContainer.Parameters.AddWithValue("$accessMode", (int)snapshot.Access);
                 upsertContainer.Parameters.AddWithValue("$capabilities", (int)snapshot.Capabilities);
                 upsertContainer.Parameters.AddWithValue("$retainerId", snapshot.RetainerId.HasValue ? unchecked((long)snapshot.RetainerId.Value) : DBNull.Value);
+                upsertContainer.Parameters.AddWithValue("$retainerOrder", snapshot.RetainerOrder.HasValue ? snapshot.RetainerOrder.Value : DBNull.Value);
                 upsertContainer.Parameters.AddWithValue("$isPaidRetainer", snapshot.IsPaidRetainer.HasValue ? (snapshot.IsPaidRetainer.Value ? 1 : 0) : DBNull.Value);
                 upsertContainer.Parameters.AddWithValue("$capturedAt", (object?)capturedAtText ?? DBNull.Value);
                 upsertContainer.ExecuteNonQuery();
@@ -343,10 +366,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             cmd.CommandText = """
                 INSERT INTO containers (
                     character_content_id, container_id, display_name, container_type, capacity,
-                    is_available, access_mode, capabilities, retainer_id, is_paid_retainer, captured_at_utc
+                    is_available, access_mode, capabilities, retainer_id, retainer_order, is_paid_retainer, captured_at_utc
                 ) VALUES (
                     $charId, $containerId, $displayName, $containerType, $capacity,
-                    $isAvailable, $accessMode, $capabilities, $retainerId, $isPaidRetainer, NULL
+                    $isAvailable, $accessMode, $capabilities, $retainerId, $retainerOrder, $isPaidRetainer, NULL
                 )
                 ON CONFLICT(character_content_id, container_id) DO UPDATE SET
                     display_name = excluded.display_name,
@@ -356,6 +379,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     access_mode = excluded.access_mode,
                     capabilities = excluded.capabilities,
                     retainer_id = excluded.retainer_id,
+                    retainer_order = COALESCE(excluded.retainer_order, containers.retainer_order),
                     is_paid_retainer = excluded.is_paid_retainer;
                 """;
 
@@ -368,6 +392,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             cmd.Parameters.AddWithValue("$accessMode", (int)descriptor.Access);
             cmd.Parameters.AddWithValue("$capabilities", (int)descriptor.Capabilities);
             cmd.Parameters.AddWithValue("$retainerId", descriptor.RetainerId.HasValue ? unchecked((long)descriptor.RetainerId.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$retainerOrder", descriptor.RetainerOrder.HasValue ? descriptor.RetainerOrder.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("$isPaidRetainer", descriptor.IsPaidRetainer.HasValue ? (descriptor.IsPaidRetainer.Value ? 1 : 0) : DBNull.Value);
             cmd.ExecuteNonQuery();
 
@@ -432,10 +457,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 containerCmd.CommandText = """
                     SELECT container_id, display_name, container_type, capacity, is_available,
-                           access_mode, capabilities, retainer_id, is_paid_retainer, captured_at_utc
+                           access_mode, capabilities, retainer_id, retainer_order, is_paid_retainer, captured_at_utc
                     FROM containers
                     WHERE character_content_id = $charId
-                    ORDER BY container_type, display_name;
+                    ORDER BY container_type, COALESCE(retainer_order, 2147483647), COALESCE(retainer_id, 9223372036854775807), display_name;
                     """;
                 containerCmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
 
@@ -443,9 +468,9 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 while (reader.Read())
                 {
                     var containerId = reader.GetString(0);
-                    DateTimeOffset? capturedAt = reader.IsDBNull(9)
+                    DateTimeOffset? capturedAt = reader.IsDBNull(10)
                         ? null
-                        : DateTimeOffset.Parse(reader.GetString(9), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+                        : DateTimeOffset.Parse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
 
                     snapshots.Add(new ContainerSnapshot
                     {
@@ -457,7 +482,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                         Access = (ContainerAccess)reader.GetInt32(5),
                         Capabilities = (ContainerCapabilities)reader.GetInt32(6),
                         RetainerId = reader.IsDBNull(7) ? null : unchecked((ulong)reader.GetInt64(7)),
-                        IsPaidRetainer = reader.IsDBNull(8) ? null : reader.GetInt32(8) != 0,
+                        RetainerOrder = reader.IsDBNull(8) ? null : reader.GetInt32(8),
+                        IsPaidRetainer = reader.IsDBNull(9) ? null : reader.GetInt32(9) != 0,
                         CapturedAtUtc = capturedAt,
                         IsLiveCapture = false,
                         Items = itemsByContainer.TryGetValue(containerId, out var items) ? items : [],
@@ -465,7 +491,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 }
             }
 
-            return snapshots;
+            return ContainerOrdering.OrderContainers(snapshots);
         }
     }
 

@@ -34,6 +34,11 @@ public sealed class PlannerWizardWindow : Window
 
     public override void PreDraw() => _scope = _theme.PushWindowThemeScope();
     public override void PostDraw() { _scope?.Dispose(); _scope = null; }
+    public override void OnClose()
+    {
+        _panel.IsOpen = false;
+        _state.SetWizardNonMainContainers(null);
+    }
 
     public override void Draw()
     {

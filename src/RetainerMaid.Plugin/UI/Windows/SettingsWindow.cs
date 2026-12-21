@@ -395,10 +395,10 @@ public sealed class SettingsWindow
             return;
         }
 
-        var configurable = _state!.Containers
-            .Select(c => c.Snapshot)
-            .Where(sn => sn.Type is ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
-            .ToList();
+        var configurable = ContainerOrdering.OrderContainers(
+            _state!.Containers
+                .Select(c => c.Snapshot)
+                .Where(sn => sn.Type is ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag));
 
         if (configurable.Count == 0)
         {
@@ -589,8 +589,9 @@ public sealed class SettingsWindow
         if (ImGui.InputInt("Tight-space free-slot threshold", ref tight))
             settings.TightSpaceFreeSlots = Math.Max(0, tight);
 
-        var retainers = (_state?.Containers ?? []).Select(c => c.Snapshot)
-            .Where(c => c.Type == ContainerType.Retainer && c.IsAvailable).ToList();
+        var retainers = ContainerOrdering.OrderRetainersOldestFirst(
+            (_state?.Containers ?? []).Select(c => c.Snapshot)
+                .Where(c => c.Type == ContainerType.Retainer && c.IsAvailable));
         foreach (var target in new[] { CuratedTarget.OldContentRetainer, CuratedTarget.FieldOperationsRetainer, CuratedTarget.FutureMarketRetainer })
         {
             settings.RetainerTargets.TryGetValue(target, out var selected);

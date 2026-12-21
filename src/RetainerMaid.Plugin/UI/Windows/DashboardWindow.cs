@@ -344,14 +344,14 @@ public sealed class DashboardWindow
     private void DrawStorageOverviewPanel(CharacterInventoryState state, MaidTheme theme)
     {
         var p = theme.Palette;
-        var storageContainers = state.Containers
-            .Where(c => c.Snapshot.Type is ContainerType.PlayerInventory
-                or ContainerType.Saddlebag
-                or ContainerType.PremiumSaddlebag
-                or ContainerType.Retainer
-                or ContainerType.ArmouryChest)
-            .Where(c => !(c.Snapshot.Type == ContainerType.PremiumSaddlebag && !c.Snapshot.CapturedAtUtc.HasValue && c.Snapshot.Items.Count == 0))
-            .ToList();
+        var storageContainers = ContainerOrdering.OrderContainerEntries(
+            state.Containers
+                .Where(c => c.Snapshot.Type is ContainerType.PlayerInventory
+                    or ContainerType.Saddlebag
+                    or ContainerType.PremiumSaddlebag
+                    or ContainerType.Retainer
+                    or ContainerType.ArmouryChest)
+                .Where(c => !(c.Snapshot.Type == ContainerType.PremiumSaddlebag && !c.Snapshot.CapturedAtUtc.HasValue && c.Snapshot.Items.Count == 0)));
 
         using var card = MaidPanel.BeginCard("##DashStorageCard", theme, Vector2.Zero, border: true);
         MaidPanel.DrawSectionHeader("STORAGE OVERVIEW", theme, $"{storageContainers.Count} compartments");

@@ -317,6 +317,7 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
             Access = ContainerAccess.Live,
             Capabilities = descriptor.Capabilities,
             RetainerId = descriptor.RetainerId,
+            RetainerOrder = descriptor.RetainerOrder,
             IsPaidRetainer = descriptor.IsPaidRetainer,
             CapturedAtUtc = nowUtc,
             IsLiveCapture = true,
@@ -457,6 +458,7 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
         Access = ContainerAccess.Cached,
         Capabilities = descriptor.Capabilities,
         RetainerId = descriptor.RetainerId,
+        RetainerOrder = descriptor.RetainerOrder,
         IsPaidRetainer = descriptor.IsPaidRetainer,
         CapturedAtUtc = nowUtc,
         IsLiveCapture = false,
@@ -473,24 +475,31 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
 
         var activeRetainer = retainerManager->GetActiveRetainer();
         var activeRetainerId = activeRetainer != null ? activeRetainer->RetainerId : 0UL;
-        var count = retainerManager->GetRetainerCount();
+        var retainers = retainerManager->Retainers;
+        var registrationIndex = 0;
 
-        for (uint i = 0; i < count; i++)
+        // Iterate the raw RetainerManager.Retainers array rather than GetRetainerBySortedIndex:
+        // Retainers[i] preserves the server's oldest-to-newest registration order (slots 0-1 are
+        // the 2 free retainers, slots 2+ are paid extra retainers), whereas GetRetainerBySortedIndex
+        // follows the player's custom Summoning Bell DisplayOrder.
+        for (var i = 0; i < retainers.Length; i++)
         {
-            var retainer = retainerManager->GetRetainerBySortedIndex(i);
-            if (retainer == null || retainer->RetainerId == 0)
+            ref var retainer = ref retainers[i];
+            if (retainer.RetainerId == 0)
             {
                 continue;
             }
 
-            var retainerId = retainer->RetainerId;
-            var name = string.IsNullOrWhiteSpace(retainer->NameString)
-                ? $"Retainer {i + 1}"
-                : retainer->NameString;
+            var retainerOrder = registrationIndex++;
+            var retainerId = retainer.RetainerId;
+            var isPaidRetainer = retainerOrder >= 2;
+            var name = string.IsNullOrWhiteSpace(retainer.NameString)
+                ? $"Retainer {retainerOrder + 1}"
+                : retainer.NameString;
 
             var isCurrentActive = activeRetainerId == retainerId;
             var pagesLoaded = isCurrentActive && AreAllLoaded(invManager, RetainerBags);
-            var canReadInv = retainer->Available && pagesLoaded;
+            var canReadInv = retainer.Available && pagesLoaded;
 
             result.Add(new ContainerDescriptor
             {
@@ -498,20 +507,21 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
                 DisplayName = name,
                 Type = ContainerType.Retainer,
                 Capacity = pagesLoaded ? MeasureCapacity(invManager, RetainerBags, fallback: 175) : 175,
-                Access = !retainer->Available
+                Access = !retainer.Available
                     ? ContainerAccess.Inaccessible
                     : (canReadInv ? ContainerAccess.Live : ContainerAccess.BellRequired),
                 Capabilities = canReadInv
                     ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached
                     : ContainerCapabilities.ReadCached,
-                IsAvailable = retainer->Available,
+                IsAvailable = retainer.Available,
                 CanReadLive = canReadInv,
                 RetainerId = retainerId,
-                IsPaidRetainer = null,
+                RetainerOrder = retainerOrder,
+                IsPaidRetainer = isPaidRetainer,
             });
 
             var marketLoaded = isCurrentActive && IsContainerLoaded(invManager, InventoryType.RetainerMarket);
-            var canReadMarket = retainer->Available && marketLoaded;
+            var canReadMarket = retainer.Available && marketLoaded;
 
             result.Add(new ContainerDescriptor
             {
@@ -519,16 +529,17 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
                 DisplayName = $"{name} (Market Listings)",
                 Type = ContainerType.RetainerMarket,
                 Capacity = 20,
-                Access = !retainer->Available
+                Access = !retainer.Available
                     ? ContainerAccess.Inaccessible
                     : (canReadMarket ? ContainerAccess.Live : ContainerAccess.BellRequired),
                 Capabilities = canReadMarket
                     ? ContainerCapabilities.ReadLive | ContainerCapabilities.ReadCached
                     : ContainerCapabilities.ReadCached,
-                IsAvailable = retainer->Available,
+                IsAvailable = retainer.Available,
                 CanReadLive = canReadMarket,
                 RetainerId = retainerId,
-                IsPaidRetainer = null,
+                RetainerOrder = retainerOrder,
+                IsPaidRetainer = isPaidRetainer,
             });
         }
     }

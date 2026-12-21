@@ -226,10 +226,7 @@ public sealed class AssignmentsWindow
         AddSingleReceiver("saddlebag-free", "Free Saddlebag", ContainerType.Saddlebag);
         AddSingleReceiver("saddlebag-premium", "Premium Saddlebag", ContainerType.PremiumSaddlebag);
 
-        var retainers = snapshots.Where(s => s.Type == ContainerType.Retainer)
-            .OrderBy(s => s.RetainerId ?? ulong.MaxValue)
-            .ThenBy(s => s.DisplayName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var retainers = ContainerOrdering.OrderRetainersOldestFirst(snapshots);
         for (var index = 1; index <= Math.Max(10, retainers.Count); index++)
         {
             var snapshot = index <= retainers.Count ? retainers[index - 1] : null;

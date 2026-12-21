@@ -111,6 +111,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
                         Access = gameCached.Access,
                         Capabilities = gameCached.Capabilities,
                         RetainerId = gameCached.RetainerId,
+                        RetainerOrder = gameCached.RetainerOrder ?? existingCached.RetainerOrder,
                         IsPaidRetainer = gameCached.IsPaidRetainer,
                         CapturedAtUtc = nowUtc,
                         IsLiveCapture = false,
@@ -143,6 +144,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
                     Access = descriptor.Access,
                     Capabilities = descriptor.Capabilities,
                     RetainerId = descriptor.RetainerId,
+                    RetainerOrder = descriptor.RetainerOrder ?? cached.RetainerOrder,
                     IsPaidRetainer = descriptor.IsPaidRetainer,
                     CapturedAtUtc = cached.CapturedAtUtc,
                     IsLiveCapture = false,
@@ -167,6 +169,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
                     Access = descriptor.Access,
                     Capabilities = descriptor.Capabilities,
                     RetainerId = descriptor.RetainerId,
+                    RetainerOrder = descriptor.RetainerOrder,
                     IsPaidRetainer = descriptor.IsPaidRetainer,
                     CapturedAtUtc = null,
                     IsLiveCapture = false,
@@ -205,7 +208,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             HomeWorld = homeWorld,
             DataCenter = dataCenter,
             EvaluatedAtUtc = nowUtc,
-            Containers = entries,
+            Containers = ContainerOrdering.OrderContainerEntries(entries),
         };
     }
 
@@ -240,7 +243,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             HomeWorld = homeWorld,
             DataCenter = dataCenter,
             EvaluatedAtUtc = nowUtc,
-            Containers = entries,
+            Containers = ContainerOrdering.OrderContainerEntries(entries),
         };
     }
 

@@ -613,7 +613,7 @@ public sealed class LayoutOptimizationServiceTests
             MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 10, true, now, [
                 MakeStack("retainer:1", "RetainerPage1", 0, 100, 5),
                 MakeStack("retainer:1", "RetainerPage1", 1, 101, 5),
-            ], retainerId: 3),
+            ], retainerId: 1),
             MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 10, true, now, [
                 MakeStack("retainer:2", "RetainerPage1", 0, 200, 5),
                 MakeStack("retainer:2", "RetainerPage1", 1, 201, 5),
@@ -622,7 +622,7 @@ public sealed class LayoutOptimizationServiceTests
                 MakeStack("retainer:3", "RetainerPage1", 0, 102, 5),
                 MakeStack("retainer:3", "RetainerPage1", 1, 202, 5),
                 MakeStack("retainer:3", "RetainerPage1", 2, 300, 1),
-            ], retainerId: 1),
+            ], retainerId: 3),
         ]);
 
         var suggestion = PlannerWizard.Suggest(
@@ -639,6 +639,87 @@ public sealed class LayoutOptimizationServiceTests
         Assert.Equal("retainer:1", suggestion.Destinations["retainer:3|RetainerPage1|0"]);
         Assert.Equal("retainer:2", suggestion.Destinations["retainer:3|RetainerPage1|1"]);
         Assert.Equal("player:inventory", suggestion.Destinations["retainer:3|RetainerPage1|2"]);
+    }
+
+    [Fact]
+    public void BattleTotems_AcrossMultipleInventories_AlwaysCoalesceIntoSingleContainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [500] = new() { ItemId = 500, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [501] = new() { ItemId = 501, Name = "Zoraal Ja Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [502] = new() { ItemId = 502, Name = "AAC Light-heavyweight Mythos I", UiCategoryName = "Other", ExchangesForDyeableGear = true, StackSize = 99 },
+            [503] = new() { ItemId = 503, Name = "Eternal Queen Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 503, 2),
+            ]),
+            MakeContainer("player:saddlebag", "Saddlebag", ContainerType.Saddlebag, 70, true, now, [
+                MakeStack("player:saddlebag", "SaddleBag1", 0, 502, 4),
+            ]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 500, 10),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 501, 5),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(500, "stack:500:0", ItemDisposition.Keep),
+            ["retainer:2|RetainerPage1|0"] = MakeDecision(501, "stack:501:0", ItemDisposition.Keep),
+            ["player:saddlebag|SaddleBag1|0"] = MakeDecision(502, "stack:502:0", ItemDisposition.MoveToSaddlebag),
+            ["player:inventory|Inventory1|0"] = MakeDecision(503, "stack:503:0", ItemDisposition.Keep),
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        // Every single totem/book must land in the exact same container (none left separate as "Already in a suitable place").
+        var targetContainers = layout.Placements.Select(p => p.TargetContainerId).Distinct(StringComparer.Ordinal).ToList();
+        Assert.Single(targetContainers);
+        Assert.Equal("retainer:1", targetContainers[0]);
+    }
+
+    [Fact]
+    public void BattleTotems_OnlySplitAcrossContainers_WhenPrimaryContainerRunsOutOfSpace()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [500] = new() { ItemId = 500, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [501] = new() { ItemId = 501, Name = "Zoraal Ja Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [502] = new() { ItemId = 502, Name = "Eternal Queen Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+            [503] = new() { ItemId = 503, Name = "Zelenia Totem", UiCategoryName = "Miscellany", StackSize = 99 },
+        });
+
+        // Retainer 1 has effective capacity 2 (3 * 0.95 -> 2), Retainer 2 has effective capacity 2.
+        // 4 totems cannot fit in one retainer, so Retainer 1 fills to 2 and only the remaining 2 overflow to Retainer 2.
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 3, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 500, 10),
+                MakeStack("retainer:1", "RetainerPage1", 1, 501, 10),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 3, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 502, 10),
+                MakeStack("retainer:2", "RetainerPage1", 1, 503, 10),
+            ], retainerId: 2),
+        ]);
+
+        var decisions = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .ToDictionary(
+                s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                s => MakeDecision(s.ItemId, s.IdentityKey, ItemDisposition.Keep),
+                StringComparer.Ordinal);
+
+        var layout = _planner.GenerateLayout(state, metadata, decisions, new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        Assert.Equal(2, layout.Placements.Count(p => p.TargetContainerId == "retainer:1"));
+        Assert.Equal(2, layout.Placements.Count(p => p.TargetContainerId == "retainer:2"));
     }
 
     private static DispositionDecision MakeDecision(uint itemId, string idKey, ItemDisposition action, bool isProtected = false) => new()

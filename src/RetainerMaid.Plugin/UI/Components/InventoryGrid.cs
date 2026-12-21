@@ -37,6 +37,9 @@ public static class InventoryGrid
 
         var isNavigationHighlighted = organizerState.IsNavigationContainerHighlighted(container.ContainerId);
         var isNavigationDestination = organizerState.IsNavigationDestinationHighlighted(container.ContainerId);
+        using var nonMainAlpha = container.IsDimmedNonMain
+            ? ImRaii.PushStyle(ImGuiStyleVar.Alpha, ImGui.GetStyle().Alpha * 0.45f)
+            : null;
 
         var headerRes = MaidContainerHeader.Draw(
             container,

@@ -79,14 +79,16 @@ public static class HeuristicReceiverKey
 
     private static string GetRetainerKey(CharacterInventoryState state, ContainerSnapshot snapshot)
     {
-        var ordered = state.Containers
-            .Select(c => c.Snapshot)
-            .Where(c => c.Type == ContainerType.Retainer)
-            .OrderBy(c => c.RetainerId ?? ulong.MaxValue)
-            .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
-            .ToList();
-        var index = ordered.FindIndex(c => string.Equals(c.ContainerId, snapshot.ContainerId, StringComparison.Ordinal));
+        var ordered = ContainerOrdering.OrderRetainersOldestFirst(state.Containers.Select(c => c.Snapshot));
+        var index = -1;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (string.Equals(ordered[i].ContainerId, snapshot.ContainerId, StringComparison.Ordinal))
+            {
+                index = i;
+                break;
+            }
+        }
         return $"retainer:{Math.Max(1, index + 1)}";
     }
 }
@@ -188,6 +190,7 @@ public sealed class ReorganizationPlan
     public required PlanValidationResult Validation { get; init; }
     public int UnassignedStackCount { get; init; }
     public IReadOnlyList<string> DecisionLimboSlotKeys { get; init; } = [];
+    public IReadOnlySet<string> NonMainContainerIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
     public bool HasUnresolvedLimbo => DecisionLimboSlotKeys.Count > 0;
     public bool IsComplete => UnassignedStackCount == 0 && DecisionLimboSlotKeys.Count == 0;
 }

@@ -37,6 +37,7 @@ public sealed class ContainerDescriptor
     public required bool IsAvailable { get; init; }
     public required bool CanReadLive { get; init; }
     public ulong? RetainerId { get; init; }
+    public int? RetainerOrder { get; init; }
     public bool? IsPaidRetainer { get; init; }
 }
 
@@ -53,6 +54,7 @@ public sealed class ContainerSnapshot
     public required ContainerAccess Access { get; init; }
     public required ContainerCapabilities Capabilities { get; init; }
     public ulong? RetainerId { get; init; }
+    public int? RetainerOrder { get; init; }
     public bool? IsPaidRetainer { get; init; }
     public DateTimeOffset? CapturedAtUtc { get; init; }
     public bool IsLiveCapture { get; init; }

@@ -334,7 +334,7 @@ public sealed class AdvisorWindow
         var list = new List<(AdvisorFilterTab, RecommendationCardModel, Action?)>();
 
         // Retainer snapshot freshness cards.
-        foreach (var entry in state.Containers)
+        foreach (var entry in ContainerOrdering.OrderContainerEntries(state.Containers))
         {
             var snap = entry.Snapshot;
             if (snap.Type == ContainerType.Retainer && snap.IsAvailable && entry.Freshness is SnapshotFreshness.Stale or SnapshotFreshness.Unknown)

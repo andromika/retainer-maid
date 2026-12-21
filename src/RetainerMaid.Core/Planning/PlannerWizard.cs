@@ -25,14 +25,17 @@ public sealed record ReduceRetainersOptions(
 
 public sealed record RetainerReductionSelection(
     IReadOnlyList<ContainerSnapshot> KeptRetainers,
-    ContainerSnapshot? NextUnlockableRetainer);
+    ContainerSnapshot? NextUnlockableRetainer,
+    IReadOnlyList<ContainerSnapshot>? OffloadRetainers = null);
 
 public sealed record PlannerWizardSuggestion(
     IReadOnlyDictionary<string, string> Destinations,
     IReadOnlyList<string> TrashReviewKeys,
     IReadOnlyList<string> UnassignedKeys,
     string? NextUnlockableRetainerId = null,
-    string? OffloadPremiumSaddlebagId = null);
+    string? OffloadPremiumSaddlebagId = null,
+    IReadOnlyList<string>? OffloadRetainerIds = null,
+    IReadOnlySet<string>? NonMainContainerIds = null);
 
 public static class PlannerWizard
 {
@@ -58,34 +61,62 @@ public static class PlannerWizard
     };
 
     /// <summary>
-    /// Orders retainers by creation order, most recently created first.
-    /// In FFXIV, RetainerId increases monotonically on creation regardless of bell display order.
+    /// Orders retainers from oldest to newest registered using canonical registration order.
     /// </summary>
-    public static IReadOnlyList<ContainerSnapshot> OrderRetainersByMostRecentCreation(
+    public static IReadOnlyList<ContainerSnapshot> OrderRetainersByRegistrationOrder(
         IEnumerable<ContainerSnapshot> containers)
-        => containers
-            .Where(c => c.Type == ContainerType.Retainer)
-            .OrderByDescending(c => c.RetainerId ?? 0UL)
-            .ThenByDescending(c => c.ContainerId, StringComparer.Ordinal)
-            .ToList();
+        => ContainerOrdering.OrderRetainersOldestFirst(containers);
 
     /// <summary>
-    /// Mandatorily selects the most recently created retainers to keep and identifies the next unlockable retainer.
+    /// Mandatorily selects the oldest registered retainers to keep (matching FFXIV's subscription
+    /// lock rules, where newer retainers are locked first) and identifies the next unlockable retainer.
     /// </summary>
     public static RetainerReductionSelection SelectRetainersForReduction(
         IEnumerable<ContainerSnapshot> containers,
         int retainersToKeep)
     {
-        var ordered = OrderRetainersByMostRecentCreation(containers);
+        var ordered = OrderRetainersByRegistrationOrder(containers);
         if (ordered.Count == 0)
         {
-            return new([], null);
+            return new([], null, []);
         }
 
         var count = Math.Clamp(retainersToKeep, 1, ordered.Count);
         var kept = ordered.Take(count).ToList();
-        var nextUnlockable = count < ordered.Count ? ordered[count] : null;
-        return new(kept, nextUnlockable);
+        var offload = ordered.Skip(count).ToList();
+        var nextUnlockable = offload.FirstOrDefault();
+        return new(kept, nextUnlockable, offload);
+    }
+
+    /// <summary>
+    /// Computes the set of container IDs that will not be part of main availability during retainer
+    /// reduction (dropped retainers and, unless kept active, the Premium Saddlebag).
+    /// </summary>
+    public static HashSet<string> ComputeNonMainContainerIds(
+        IEnumerable<ContainerSnapshot> containers,
+        ReduceRetainersOptions? reduceOptions = null)
+    {
+        var list = containers.ToList();
+        var effective = reduceOptions ?? new ReduceRetainersOptions();
+        var selection = SelectRetainersForReduction(list, effective.RetainersToKeep);
+        var effectivePremiumMode = NormalizePremiumSaddlebagMode(
+            effective.PremiumSaddlebagMode,
+            selection.KeptRetainers.Count);
+
+        var nonMain = new HashSet<string>(StringComparer.Ordinal);
+        if (selection.OffloadRetainers is not null)
+        {
+            foreach (var r in selection.OffloadRetainers)
+                nonMain.Add(r.ContainerId);
+        }
+
+        if (effectivePremiumMode != PremiumSaddlebagReductionMode.KeepActive)
+        {
+            foreach (var c in list.Where(c => c.Type == ContainerType.PremiumSaddlebag))
+                nonMain.Add(c.ContainerId);
+        }
+
+        return nonMain;
     }
 
     public static PremiumSaddlebagReductionMode NormalizePremiumSaddlebagMode(
@@ -102,14 +133,17 @@ public static class PlannerWizard
         IReadOnlySet<string>? gearsetLockedKeys = null,
         ReduceRetainersOptions? reduceOptions = null)
     {
-        var containers = state.Containers.Select(c => c.Snapshot)
-            .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings)).ToList();
+        var containers = ContainerOrdering.OrderContainers(
+            state.Containers.Select(c => c.Snapshot)
+                .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings))).ToList();
 
         var effectiveReduce = reduceOptions ?? new ReduceRetainersOptions();
         RetainerReductionSelection? reductionSelection = null;
         HashSet<string>? keptRetainerIds = null;
+        List<ContainerSnapshot> offloadRetainers = [];
         ContainerSnapshot? nextUnlockableRetainer = null;
         ContainerSnapshot? premiumOffloadContainer = null;
+        HashSet<string>? nonMainContainerIds = null;
         var effectivePremiumMode = PremiumSaddlebagReductionMode.Excluded;
 
         if (goal == PlannerWizardGoal.ReduceRetainers)
@@ -118,9 +152,10 @@ public static class PlannerWizard
             keptRetainerIds = reductionSelection.KeptRetainers
                 .Select(r => r.ContainerId)
                 .ToHashSet(StringComparer.Ordinal);
-            nextUnlockableRetainer = effectiveReduce.KeepExceedingInNextUnlockableRetainer
-                ? reductionSelection.NextUnlockableRetainer
-                : null;
+            offloadRetainers = effectiveReduce.KeepExceedingInNextUnlockableRetainer && reductionSelection.OffloadRetainers is not null
+                ? reductionSelection.OffloadRetainers.ToList()
+                : [];
+            nextUnlockableRetainer = offloadRetainers.FirstOrDefault();
             effectivePremiumMode = NormalizePremiumSaddlebagMode(
                 effectiveReduce.PremiumSaddlebagMode,
                 reductionSelection.KeptRetainers.Count);
@@ -128,6 +163,7 @@ public static class PlannerWizard
             {
                 premiumOffloadContainer = containers.FirstOrDefault(c => c.Type == ContainerType.PremiumSaddlebag);
             }
+            nonMainContainerIds = ComputeNonMainContainerIds(containers, effectiveReduce);
         }
 
         var targets = containers.Where(c =>
@@ -138,8 +174,11 @@ public static class PlannerWizard
                   || effectivePremiumMode == PremiumSaddlebagReductionMode.KeepActive)).ToList();
 
         var allDestinations = new List<ContainerSnapshot>(targets);
-        if (nextUnlockableRetainer is not null && allDestinations.All(c => c.ContainerId != nextUnlockableRetainer.ContainerId))
-            allDestinations.Add(nextUnlockableRetainer);
+        foreach (var offloadRetainer in offloadRetainers)
+        {
+            if (allDestinations.All(c => c.ContainerId != offloadRetainer.ContainerId))
+                allDestinations.Add(offloadRetainer);
+        }
         if (premiumOffloadContainer is not null && allDestinations.All(c => c.ContainerId != premiumOffloadContainer.ContainerId))
             allDestinations.Add(premiumOffloadContainer);
 
@@ -333,16 +372,18 @@ public static class PlannerWizard
             }
 
             var categoryGroups = activeEnriched
-                .Where(x => !x.Locked && !x.ImportanceRank.IsLowImportance && x.Curated is null && x.CohesionKey is not null)
+                .Where(x => !x.Locked && x.Curated is null && x.CohesionKey is not null)
                 .GroupBy(x => x.CohesionKey!, StringComparer.OrdinalIgnoreCase)
                 .Select(g => new
                 {
                     Key = g.Key,
                     Items = g.ToList(),
                     Group = g.First().Group,
+                    AllLowImportance = g.All(i => i.ImportanceRank.IsLowImportance),
                     HasExplicitGroup = targetRetainers.Any(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(g.First().Group) == true),
                 })
-                .OrderByDescending(g => g.HasExplicitGroup)
+                .OrderBy(g => g.AllLowImportance)
+                .ThenByDescending(g => g.HasExplicitGroup)
                 .ThenByDescending(g => g.Items.Count)
                 .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
 
@@ -438,18 +479,25 @@ public static class PlannerWizard
                     .FirstOrDefault();
             }
 
-            // When active storage is full, overflow exceeding items into the next unlockable retainer (if enabled)
-            // and/or remaining space in the offload Premium Saddlebag (if enabled) before sending to Decision Limbo.
+            // When active storage is full, overflow exceeding items sequentially into available dropped
+            // retainers in oldest-to-newest registration order (starting with the next unlockable retainer
+            // and bleeding into older available retainers as needed), then remaining space in the offload
+            // Premium Saddlebag (if enabled), before sending to Decision Limbo.
             if (target is null && goal == PlannerWizardGoal.ReduceRetainers)
             {
-                if (nextUnlockableRetainer is not null
-                    && free[nextUnlockableRetainer.ContainerId] > 0
-                    && (meta?.IsUnique != true || !unique[nextUnlockableRetainer.ContainerId].Contains(stack.ItemId))
-                    && (!locked || nextUnlockableRetainer.ContainerId == stack.ContainerId))
+                foreach (var offloadRetainer in offloadRetainers)
                 {
-                    target = nextUnlockableRetainer;
+                    if (free[offloadRetainer.ContainerId] > 0
+                        && (meta?.IsUnique != true || !unique[offloadRetainer.ContainerId].Contains(stack.ItemId))
+                        && (!locked || offloadRetainer.ContainerId == stack.ContainerId))
+                    {
+                        target = offloadRetainer;
+                        break;
+                    }
                 }
-                else if (premiumOffloadContainer is not null
+
+                if (target is null
+                    && premiumOffloadContainer is not null
                     && free[premiumOffloadContainer.ContainerId] > 0
                     && (meta?.IsUnique != true || !unique[premiumOffloadContainer.ContainerId].Contains(stack.ItemId))
                     && (!locked || premiumOffloadContainer.ContainerId == stack.ContainerId))
@@ -481,6 +529,8 @@ public static class PlannerWizard
             trash,
             orderedUnassigned,
             NextUnlockableRetainerId: nextUnlockableRetainer?.ContainerId,
-            OffloadPremiumSaddlebagId: premiumOffloadContainer?.ContainerId);
+            OffloadPremiumSaddlebagId: premiumOffloadContainer?.ContainerId,
+            OffloadRetainerIds: offloadRetainers.Count > 0 ? offloadRetainers.Select(r => r.ContainerId).ToList() : null,
+            NonMainContainerIds: nonMainContainerIds);
     }
 }

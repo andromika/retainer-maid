@@ -37,11 +37,11 @@ public sealed class MaidManagedOrganizationService
             return 0;
         }
 
-        var retainers = state.Containers
-            .Select(c => c.Snapshot)
-            .Where(s => s.Type == ContainerType.Retainer && s.IsAvailable)
+        var retainers = ContainerOrdering.OrderRetainersOldestFirst(
+                state.Containers
+                    .Select(c => c.Snapshot)
+                    .Where(s => s.Type == ContainerType.Retainer && s.IsAvailable))
             .OrderBy(s => settings.RetainerRoles.TryGetValue(s.ContainerId, out var r) ? r.Priority : 100)
-            .ThenBy(s => s.ContainerId, StringComparer.Ordinal)
             .ToList();
 
         var changed = 0;

@@ -341,6 +341,7 @@ public sealed class SimulatedInventoryBackend : IInventoryExecutionBackend
         Access = isLive ? ContainerAccess.Live : c.Template.Access,
         Capabilities = c.Template.Capabilities,
         RetainerId = c.Template.RetainerId,
+        RetainerOrder = c.Template.RetainerOrder,
         IsPaidRetainer = c.Template.IsPaidRetainer,
         CapturedAtUtc = capturedAt,
         IsLiveCapture = isLive,

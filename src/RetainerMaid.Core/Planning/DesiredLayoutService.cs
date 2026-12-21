@@ -35,6 +35,7 @@ public sealed class DesiredLayoutService
     private IReadOnlyDictionary<uint, ItemUsageProfile>? _usageProfiles;
     private HashSet<string> _gearsetLockedKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _limboSlotKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _nonMainContainerIds = new(StringComparer.Ordinal);
     private ReorganizationPlan? _currentPlan;
 
     public DesiredLayoutService(
@@ -57,8 +58,10 @@ public sealed class DesiredLayoutService
     public int RedoCount => _redoStack.Count;
     public int AmbiguousOverrideCount => _activeOverrides.Values.Count(o => o.IsAmbiguous);
     public IReadOnlyDictionary<string, List<string>> ManualOrder => _manualOrder;
-    public IReadOnlyList<ContainerSnapshot> PlannerInventories => _state?.Containers.Select(c => c.Snapshot)
-        .Where(c => IsPlannerInventory(c, _planningSettings)).ToList() ?? [];
+    public IReadOnlyList<ContainerSnapshot> PlannerInventories => _state is null
+        ? []
+        : ContainerOrdering.OrderContainers(
+            _state.Containers.Select(c => c.Snapshot).Where(c => IsPlannerInventory(c, _planningSettings)));
 
     public PlannerWizardSuggestion? SuggestWizardPlan(PlannerWizardGoal goal,
         IReadOnlyDictionary<string, HashSet<StorageGroup>> groups, ReduceRetainersOptions? reduceOptions = null)
@@ -73,7 +76,8 @@ public sealed class DesiredLayoutService
     /// <summary>Replaces the draft with explicit assignments after validating the whole selection.</summary>
     public DesiredLayoutEditResult ApplyPlannerAssignments(IReadOnlyDictionary<string, string> destinations, DateTimeOffset nowUtc,
         IReadOnlyDictionary<string, int>? preferredSlots = null,
-        IReadOnlyCollection<string>? limboSlotKeys = null)
+        IReadOnlyCollection<string>? limboSlotKeys = null,
+        IReadOnlyCollection<string>? nonMainContainerIds = null)
     {
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
@@ -164,6 +168,17 @@ public sealed class DesiredLayoutService
                 }
             }
         }
+        _nonMainContainerIds.Clear();
+        if (nonMainContainerIds is not null)
+        {
+            foreach (var id in nonMainContainerIds)
+            {
+                if (containers.ContainsKey(id))
+                {
+                    _nonMainContainerIds.Add(id);
+                }
+            }
+        }
         PersistOverrides(nowUtc);
         PersistManualOrder(nowUtc);
         var updatedPlan = RecomputePlan(nowUtc, sortPlacements: false);
@@ -190,7 +205,11 @@ public sealed class DesiredLayoutService
                 if (c.Snapshot.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(stack.SubContainerKey)) continue;
                 destinations.TryAdd(OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex), stack.ContainerId);
             }
-        return ApplyPlannerAssignments(destinations, nowUtc, slots);
+        return ApplyPlannerAssignments(
+            destinations,
+            nowUtc,
+            slots,
+            nonMainContainerIds: _nonMainContainerIds.Count > 0 ? _nonMainContainerIds.ToList() : null);
     }
 
     /// <summary>
@@ -223,6 +242,7 @@ public sealed class DesiredLayoutService
             _activeOverrides.Clear();
             _manualOrder.Clear();
             _limboSlotKeys.Clear();
+            _nonMainContainerIds.Clear();
             _intelligentOrganizationEnabled = false;
         }
 
@@ -1514,6 +1534,7 @@ public sealed class DesiredLayoutService
             Validation = validation,
             UnassignedStackCount = unassigned,
             DecisionLimboSlotKeys = limboKeys,
+            NonMainContainerIds = new HashSet<string>(_nonMainContainerIds, StringComparer.Ordinal),
         };
         return _currentPlan;
     }
@@ -1630,6 +1651,7 @@ public sealed class DesiredLayoutService
     {
         _manualOrder.Clear();
         _limboSlotKeys.Clear();
+        _nonMainContainerIds.Clear();
         if (clearProtectionLocks)
         {
             _activeOverrides.Clear();
@@ -1684,7 +1706,12 @@ public sealed class DesiredLayoutService
                 };
             }
         }
-        return new(overrides, CloneOrder(_manualOrder), _intelligentOrganizationEnabled, new HashSet<string>(_limboSlotKeys, StringComparer.Ordinal));
+        return new(
+            overrides,
+            CloneOrder(_manualOrder),
+            _intelligentOrganizationEnabled,
+            new HashSet<string>(_limboSlotKeys, StringComparer.Ordinal),
+            new HashSet<string>(_nonMainContainerIds, StringComparer.Ordinal));
     }
 
     private void RecordUndoSnapshot()
@@ -1710,6 +1737,12 @@ public sealed class DesiredLayoutService
 
         _limboSlotKeys.Clear();
         _limboSlotKeys.UnionWith(snapshot.LimboSlotKeys);
+
+        _nonMainContainerIds.Clear();
+        if (snapshot.NonMainContainerIds is not null)
+        {
+            _nonMainContainerIds.UnionWith(snapshot.NonMainContainerIds);
+        }
     }
 
     private static Dictionary<string, StackLayoutOverride> CloneOverrides(IReadOnlyDictionary<string, StackLayoutOverride> source)
@@ -1752,7 +1785,8 @@ public sealed class DesiredLayoutService
         Dictionary<string, StackLayoutOverride> Overrides,
         Dictionary<string, List<string>> Order,
         bool IntelligentOrganizationEnabled,
-        HashSet<string> LimboSlotKeys);
+        HashSet<string> LimboSlotKeys,
+        HashSet<string>? NonMainContainerIds = null);
 
     private static Dictionary<string, (ContainerSnapshot Container, ItemStack Stack)> BuildSlotLookup(CharacterInventoryState state)
     {

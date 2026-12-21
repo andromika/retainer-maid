@@ -594,10 +594,10 @@ public sealed class OrganizerInteractionTests : IDisposable
     {
         var now = DateTimeOffset.UtcNow;
         var state = MakeState(now, [
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 2, now, [], 3),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 2, now, [], 1),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 2, now, [], 2),
             MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now,
-                [MakeStack("retainer:3", "RetainerPage1", 0, 100, 1), MakeStack("retainer:3", "RetainerPage1", 1, 101, 1)], 1),
+                [MakeStack("retainer:3", "RetainerPage1", 0, 100, 1), MakeStack("retainer:3", "RetainerPage1", 1, 101, 1)], 3),
         ]);
         var decisions = new Dictionary<string, DispositionDecision>
         {
@@ -744,9 +744,9 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var state = MakeState(now, [
             MakeContainer(armouryId, "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, [armouryStack]),
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 4, now, [], 3),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 4, now, [], 1),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 4, now, [], 2),
-            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 4, now, [retainerStack], 1),
+            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 4, now, [retainerStack], 3),
         ]);
 
         var ownership = new OwnershipAnalysisResult
@@ -812,12 +812,12 @@ public sealed class OrganizerInteractionTests : IDisposable
 
         var state = MakeState(now, [
             MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, []),
-            MakeContainer("retainer:1", "One", ContainerType.Retainer, 1, now, [MakeStack("retainer:1", "RetainerPage1", 0, 100, 10)], 3),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 1, now, [MakeStack("retainer:1", "RetainerPage1", 0, 100, 10)], 1),
             MakeContainer("retainer:2", "Two", ContainerType.Retainer, 1, now, [MakeStack("retainer:2", "RetainerPage1", 0, 101, 10)], 2),
             MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now, [
                 MakeStack("retainer:3", "RetainerPage1", 0, 102, 10),
                 MakeStack("retainer:3", "RetainerPage1", 1, 103, 10),
-            ], 1),
+            ], 3),
         ]);
 
         var service = new DesiredLayoutService();

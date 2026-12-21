@@ -119,6 +119,16 @@ public static class MaidContainerHeader
                 "READ-ONLY",
                 tooltip: "Read-only game compartment shown for inventory and ownership visibility.");
         }
+        else if (container.IsDimmedNonMain)
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidBadge.Draw(
+                FontAwesomeIcon.Archive,
+                "NON-MAIN",
+                p.TextMuted,
+                theme,
+                tooltip: "Not part of main availability in the current retainer reduction plan.");
+        }
         else if (hasActiveDrag && container.IsEditable)
         {
             ImGui.SameLine(0, 8f * s.Scale);

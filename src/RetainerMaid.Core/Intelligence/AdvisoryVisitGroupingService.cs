@@ -56,6 +56,13 @@ public sealed class AdvisoryVisitGroupingService
                         action.Select(e => e.Rec.Warning).Where(w => !string.IsNullOrWhiteSpace(w)).Select(w => w!).Distinct().ToList(),
                         action.Select(e => e.Rec.Reason).Distinct().ToList()))
                     .OrderBy(a => a.Step).ThenBy(a => a.Category).ToList()))
-            .OrderBy(g => g.ContainerId is null).ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
+            .OrderBy(g => g.ContainerId is null)
+            .ThenBy(g => g.ContainerId is not null && containers.TryGetValue(g.ContainerId, out var snap)
+                ? snap.RetainerOrder ?? int.MaxValue
+                : int.MaxValue)
+            .ThenBy(g => g.ContainerId is not null && containers.TryGetValue(g.ContainerId, out var snap)
+                ? snap.RetainerId ?? ulong.MaxValue
+                : ulong.MaxValue)
+            .ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
     }
 }

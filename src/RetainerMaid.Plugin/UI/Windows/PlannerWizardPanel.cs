@@ -21,7 +21,11 @@ public sealed class PlannerWizardPanel
 
     public void Draw(DesiredLayoutService planner, OrganizerState state, MaidTheme theme, Action publish)
     {
-        if (!IsOpen) return;
+        if (!IsOpen)
+        {
+            state.SetWizardNonMainContainers(null);
+            return;
+        }
         using var panel = MaidPanel.BeginSubtlePanel("##PlannerWizard", theme, Vector2.Zero, border: true);
         ImGui.TextColored(theme.Palette.TextPrimary, "Planning wizard");
         var goals = new[] { "Organize items", "Reduce retainers", "Review trash" };
@@ -33,7 +37,7 @@ public sealed class PlannerWizardPanel
             _suggestion = null;
         }
         var inventories = planner.PlannerInventories;
-        var retainers = PlannerWizard.OrderRetainersByMostRecentCreation(inventories);
+        var retainers = PlannerWizard.OrderRetainersByRegistrationOrder(inventories);
         var hasPremiumSaddlebag = inventories.Any(c => c.Type == ContainerType.PremiumSaddlebag);
         RetainerReductionSelection? reductionSelection = null;
         HashSet<string>? keptRetainerIds = null;
@@ -42,6 +46,7 @@ public sealed class PlannerWizardPanel
         {
             if (retainers.Count < 2)
             {
+                state.SetWizardNonMainContainers(null);
                 ImGui.TextWrapped("At least two available retainers are required for this goal.");
                 return;
             }
@@ -61,11 +66,14 @@ public sealed class PlannerWizardPanel
                 .ToHashSet(StringComparer.Ordinal);
 
             ImGui.TextColored(theme.Palette.TextSecondary,
-                $"Retainers to keep (most recently created): {string.Join(", ", reductionSelection.KeptRetainers.Select(c => c.DisplayName))}");
+                $"Retainers to keep (oldest registered): {string.Join(", ", reductionSelection.KeptRetainers.Select(c => c.DisplayName))}");
 
             var nextRetainer = reductionSelection.NextUnlockableRetainer;
+            var offloadRetainerCount = reductionSelection.OffloadRetainers?.Count ?? 0;
             var nextLabel = nextRetainer is not null
-                ? $"Keep exceeding items in next unlockable retainer ({nextRetainer.DisplayName})"
+                ? offloadRetainerCount > 1
+                    ? $"Keep exceeding items in dropped retainers (starting with {nextRetainer.DisplayName})"
+                    : $"Keep exceeding items in next unlockable retainer ({nextRetainer.DisplayName})"
                 : "Keep exceeding items in next unlockable retainer (all retainers kept)";
             using (ImRaii.Disabled(nextRetainer is null))
             {
@@ -76,8 +84,9 @@ public sealed class PlannerWizardPanel
             }
             if (_keepExceedingInNextUnlockableRetainer && nextRetainer is not null)
             {
+                ImGui.SetCursorPosX(ImGui.GetCursorStartPos().X);
                 ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
-                ImGui.TextWrapped("Notice: Exceeding items placed in this retainer will be unretrievable while the retainer subscription is not active, but they will never be lost.");
+                ImGui.TextWrapped("Notice: Exceeding items fill the next unlockable retainer first and may bleed into other available dropped retainers in registration order. They will be unretrievable while those retainer subscriptions are inactive, but never lost.");
                 ImGui.PopStyleColor();
             }
 
@@ -107,16 +116,30 @@ public sealed class PlannerWizardPanel
             }
             if (offloadPremium && hasPremiumSaddlebag)
             {
+                ImGui.SetCursorPosX(ImGui.GetCursorStartPos().X);
                 ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
                 ImGui.TextWrapped("Notice: Items offloaded to the Premium Saddlebag will be unretrievable while the Companion App subscription is not active, but they will never be lost.");
                 ImGui.PopStyleColor();
             }
             else if (!hasPremiumSaddlebag)
             {
+                ImGui.SetCursorPosX(ImGui.GetCursorStartPos().X);
                 ImGui.PushStyleColor(ImGuiCol.Text, theme.Palette.TextMuted);
                 ImGui.TextWrapped("Premium Saddlebag is not available in the current snapshot.");
                 ImGui.PopStyleColor();
             }
+
+            var previewNonMain = PlannerWizard.ComputeNonMainContainerIds(
+                inventories,
+                new ReduceRetainersOptions(
+                    _retainerCount,
+                    _keepExceedingInNextUnlockableRetainer,
+                    PlannerWizard.NormalizePremiumSaddlebagMode(_premiumSaddlebagMode, _retainerCount)));
+            state.SetWizardNonMainContainers(previewNonMain);
+        }
+        else
+        {
+            state.SetWizardNonMainContainers(null);
         }
         if (_goal != PlannerWizardGoal.ReviewTrash && MaidButton.Secondary(_chooseTypes ? "Hide item types" : "Choose item types per inventory", theme))
             _chooseTypes = !_chooseTypes;
@@ -173,32 +196,54 @@ public sealed class PlannerWizardPanel
             ImGui.TextWrapped("Trash suggestions require review. Nothing is sold or discarded by this wizard.");
         }
         else
-            foreach (var group in _suggestion.Destinations.Values.GroupBy(id => id))
+        {
+            var containerRank = inventories
+                .Select((c, idx) => (c.ContainerId, idx))
+                .ToDictionary(x => x.ContainerId, x => x.idx, StringComparer.Ordinal);
+            foreach (var group in _suggestion.Destinations.Values
+                         .GroupBy(id => id)
+                         .OrderBy(g => containerRank.TryGetValue(g.Key, out var idx) ? idx : int.MaxValue)
+                         .ThenBy(g => g.Key, StringComparer.Ordinal))
             {
                 var displayName = inventories.FirstOrDefault(c => c.ContainerId == group.Key)?.DisplayName ?? group.Key;
                 var suffix = string.Equals(group.Key, _suggestion.NextUnlockableRetainerId, StringComparison.Ordinal)
                     ? " (next unlockable · overflow)"
-                    : string.Equals(group.Key, _suggestion.OffloadPremiumSaddlebagId, StringComparison.Ordinal)
-                        ? " (offload archive)"
-                        : string.Empty;
+                    : _suggestion.OffloadRetainerIds?.Contains(group.Key, StringComparer.Ordinal) == true
+                        ? " (offload retainer · overflow)"
+                        : string.Equals(group.Key, _suggestion.OffloadPremiumSaddlebagId, StringComparison.Ordinal)
+                            ? " (offload archive)"
+                            : string.Empty;
                 ImGui.TextUnformatted($"{displayName}{suffix} · {group.Count()} stacks");
             }
+        }
         if (MaidButton.Primary("Apply suggestions to draft", theme))
         {
             var limboKeys = _goal != PlannerWizardGoal.ReviewTrash && _suggestion.UnassignedKeys.Count > 0
                 ? _suggestion.UnassignedKeys
                 : null;
-            var result = planner.ApplyPlannerAssignments(_suggestion.Destinations, DateTimeOffset.UtcNow, limboSlotKeys: limboKeys);
+            var nonMainIds = _goal == PlannerWizardGoal.ReduceRetainers
+                ? _suggestion.NonMainContainerIds
+                : null;
+            var result = planner.ApplyPlannerAssignments(
+                _suggestion.Destinations,
+                DateTimeOffset.UtcNow,
+                limboSlotKeys: limboKeys,
+                nonMainContainerIds: nonMainIds);
             state.SetFeedback(result.Message, !result.Accepted);
             if (result.Accepted)
             {
                 // Auto-sort all containers when finishing the planner (handled in ApplyPlannerAssignments).
+                state.SetWizardNonMainContainers(null);
                 publish();
                 IsOpen = false;
                 _suggestion = null;
             }
         }
         ImGui.SameLine();
-        if (MaidButton.Neutral("Close wizard", theme)) IsOpen = false;
+        if (MaidButton.Neutral("Close wizard", theme))
+        {
+            state.SetWizardNonMainContainers(null);
+            IsOpen = false;
+        }
     }
 }

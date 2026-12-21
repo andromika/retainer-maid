@@ -39,12 +39,10 @@ public sealed class RetainerTemplateService
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(settings);
 
-        var retainers = state.Containers
-            .Select(c => c.Snapshot)
-            .Where(s => s.Type == ContainerType.Retainer && s.IsAvailable)
-            .OrderBy(s => s.IsPaidRetainer == true ? 1 : 0)
-            .ThenBy(s => s.ContainerId, StringComparer.Ordinal)
-            .ToList();
+        var retainers = ContainerOrdering.OrderRetainersOldestFirst(
+            state.Containers
+                .Select(c => c.Snapshot)
+                .Where(s => s.Type == ContainerType.Retainer && s.IsAvailable));
 
         settings.RetainerRoles.Clear();
 

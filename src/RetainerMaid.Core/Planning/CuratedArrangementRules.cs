@@ -277,9 +277,9 @@ public sealed class CuratedArrangementRules
 
     public static IEnumerable<string> ResolveContainers(CuratedTarget target, CharacterInventoryState state, PlanningSettings settings)
     {
-        var available = state.Containers.Select(c => c.Snapshot).Where(c => DesiredLayoutService.IsPlannerInventory(c, settings)).ToList();
-        var retainers = available.Where(c => c.Type == ContainerType.Retainer)
-            .OrderBy(c => c.RetainerId ?? ulong.MaxValue).ThenBy(c => c.ContainerId, StringComparer.Ordinal).ToList();
+        var available = ContainerOrdering.OrderContainers(
+            state.Containers.Select(c => c.Snapshot).Where(c => DesiredLayoutService.IsPlannerInventory(c, settings))).ToList();
+        var retainers = ContainerOrdering.OrderRetainersOldestFirst(available);
         return target switch
         {
             CuratedTarget.MainInventory => available.Where(c => c.Type == ContainerType.PlayerInventory).Select(c => c.ContainerId),

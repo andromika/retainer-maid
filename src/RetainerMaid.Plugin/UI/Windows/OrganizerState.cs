@@ -172,6 +172,7 @@ public sealed class ContainerGridViewModel
     public required bool IsAvailable { get; init; }
     public required bool IsEditable { get; init; }
     public required bool IsReadOnlyType { get; init; }
+    public bool IsDimmedNonMain { get; init; }
     public required int Capacity { get; init; }
     public required int EffectiveCapacity { get; init; }
     public required int OriginalOccupiedSlots { get; init; }
@@ -215,6 +216,35 @@ public sealed class OrganizerState
     private bool _limboDirty = true;
     private Dictionary<string, ContainerGridViewModel> _cachedById = new(StringComparer.Ordinal);
     private Dictionary<string, string> _containerDisplayNames = new(StringComparer.Ordinal);
+    private HashSet<string>? _wizardNonMainContainerIds;
+
+    public void SetWizardNonMainContainers(IReadOnlyCollection<string>? containerIds)
+    {
+        if (containerIds is null || containerIds.Count == 0)
+        {
+            if (_wizardNonMainContainerIds is not null)
+            {
+                _wizardNonMainContainerIds = null;
+                MarkDirty();
+            }
+            return;
+        }
+
+        if (_wizardNonMainContainerIds is not null
+            && _wizardNonMainContainerIds.Count == containerIds.Count
+            && _wizardNonMainContainerIds.SetEquals(containerIds))
+        {
+            return;
+        }
+
+        _wizardNonMainContainerIds = new HashSet<string>(containerIds, StringComparer.Ordinal);
+        MarkDirty();
+    }
+
+    public bool IsNonMainAvailabilityContainer(string containerId)
+        => _wizardNonMainContainerIds is not null
+            ? _wizardNonMainContainerIds.Contains(containerId)
+            : _plan?.NonMainContainerIds.Contains(containerId) == true;
 
     public OrganizerViewMode ViewMode
     {
@@ -609,7 +639,8 @@ public sealed class OrganizerState
         _sourceContainers = [];
         if (_state is null || _metadataService is null) return _sourceContainers;
         var assigned = _plan?.Layout.Placements.Select(PlannedSlotLayout.KeyOf).ToHashSet(StringComparer.Ordinal) ?? [];
-        foreach (var entry in _state.Containers.Where(c => DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings)))
+        foreach (var entry in ContainerOrdering.OrderContainerEntries(
+            _state.Containers.Where(c => DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings))))
         {
             var snap = entry.Snapshot;
             var (blocks, capacity, perRow) = ComputeContainerGeometry(snap);
@@ -757,7 +788,7 @@ public sealed class OrganizerState
             return [];
         }
 
-        foreach (var c in _state.Containers)
+        foreach (var c in ContainerOrdering.OrderContainerEntries(_state.Containers))
         {
             _containerDisplayNames[c.Snapshot.ContainerId] = c.Snapshot.DisplayName;
         }
@@ -775,12 +806,10 @@ public sealed class OrganizerState
             }
         }
 
-        var supportedEntries = _state.Containers
-            .Where(c => IsSupportedCabinetContainer(c.Snapshot))
-            .Where(c => _viewMode == OrganizerViewMode.Original || DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings))
-            .OrderBy(c => GetContainerSortOrder(c.Snapshot))
-            .ThenBy(c => c.Snapshot.DisplayName, StringComparer.Ordinal)
-            .ToList();
+        var supportedEntries = ContainerOrdering.OrderContainerEntries(
+            _state.Containers
+                .Where(c => IsSupportedCabinetContainer(c.Snapshot))
+                .Where(c => _viewMode == OrganizerViewMode.Original || DesiredLayoutService.IsPlannerInventory(c.Snapshot, _planningSettings)));
 
         var result = new List<ContainerGridViewModel>(supportedEntries.Count);
         foreach (var entry in supportedEntries)
@@ -852,6 +881,7 @@ public sealed class OrganizerState
                 IsAvailable = snap.IsAvailable,
                 IsEditable = isEditable,
                 IsReadOnlyType = isReadOnlyType,
+                IsDimmedNonMain = IsNonMainAvailabilityContainer(snap.ContainerId),
                 Capacity = snap.Type == ContainerType.ArmouryChest ? totalSlots : snap.Capacity,
                 EffectiveCapacity = snap.Type == ContainerType.ArmouryChest ? totalSlots : (summary?.EffectiveCapacity ?? snap.Capacity),
                 OriginalOccupiedSlots = summary?.OriginalOccupiedSlots ?? snap.Items.Count,
@@ -1454,19 +1484,6 @@ public sealed class OrganizerState
             or ContainerType.Equipped
             or ContainerType.RetainerMarket;
     }
-
-    private static int GetContainerSortOrder(ContainerSnapshot snap) => snap.Type switch
-    {
-        ContainerType.PlayerInventory => 0,
-        ContainerType.Saddlebag => 1,
-        ContainerType.PremiumSaddlebag => 2,
-        ContainerType.Retainer when snap.IsAvailable => 3,
-        ContainerType.Retainer => 4,
-        ContainerType.ArmouryChest => 5,
-        ContainerType.Equipped => 6,
-        ContainerType.RetainerMarket => 7,
-        _ => 10,
-    };
 
     private static int ParseTrailingPageNumber(string subKey, int fallback)
     {
