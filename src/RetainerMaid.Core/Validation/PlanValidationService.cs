@@ -123,6 +123,7 @@ public sealed class PlanValidationService : IPlanValidationService
                 if (op.Kind == MoveOperationKind.ConsolidateMerge
                     && string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal))
                 {
+                    occupied[op.SourceContainerId] = Math.Max(0, occupied.GetValueOrDefault(op.SourceContainerId) - 1);
                     continue;
                 }
 

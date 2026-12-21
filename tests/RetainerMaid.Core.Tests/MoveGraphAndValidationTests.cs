@@ -356,7 +356,7 @@ public sealed class MoveGraphAndValidationTests
     }
 
     [Fact]
-    public void CapacityDeadlock_DoesNotUseFirstTwoPlayerBagsAsBuffer()
+    public void CapacityDeadlock_BreaksIntoWavesUsingAvailablePlayerSlots_WhenBufferBagsAreFull()
     {
         var now = DateTimeOffset.UtcNow;
         var playerItems = Enumerable.Range(0, 35)
@@ -387,6 +387,14 @@ public sealed class MoveGraphAndValidationTests
             ],
             Placements =
             [
+                .. playerItems.Select(s => new PlannedItemPlacement
+                {
+                    OriginalStack = s,
+                    SourceContainerId = "player:inventory",
+                    TargetContainerId = "player:inventory",
+                    PlannedQuantity = s.Quantity,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                }),
                 new PlannedItemPlacement
                 {
                     OriginalStack = MakeStack("retainer:1", "RetainerPage1", 0, 10, 1, identityKey: "inst:10:0"),
@@ -407,9 +415,98 @@ public sealed class MoveGraphAndValidationTests
         };
 
         var graph = _moveGraphService.BuildMoveGraph(state, layout);
+        var validation = _validator.Validate(state, layout, graph, new Dictionary<string, DispositionDecision>());
 
-        Assert.False(graph.IsFeasible);
-        Assert.Contains("Capacity deadlock", graph.InfeasibilityReason);
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        Assert.True(graph.Operations.Select(o => o.WaveIndex).Distinct().Count() >= 2);
+    }
+
+    [Fact]
+    public void ThreeWayRetainerCycle_BreaksCleanlyIntoWaves_AndPassesValidation()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 1, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 10, 1, identityKey: "inst:10:0"),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 1, true, now, [
+                MakeStack("retainer:2", "RetainerPage1", 0, 20, 1, identityKey: "inst:20:0"),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Retainer 3", ContainerType.Retainer, 1, true, now, [
+                MakeStack("retainer:3", "RetainerPage1", 0, 30, 1, identityKey: "inst:30:0"),
+            ], retainerId: 3),
+        ]);
+
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 1,
+            GeneratedAtUtc = now,
+            Containers =
+            [
+                Summary("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, 0, 0),
+                Summary("retainer:1", "Retainer 1", ContainerType.Retainer, 1, 1, 1),
+                Summary("retainer:2", "Retainer 2", ContainerType.Retainer, 1, 1, 1),
+                Summary("retainer:3", "Retainer 3", ContainerType.Retainer, 1, 1, 1),
+            ],
+            Placements =
+            [
+                new PlannedItemPlacement { OriginalStack = MakeStack("retainer:1", "RetainerPage1", 0, 10, 1, "inst:10:0"), SourceContainerId = "retainer:1", TargetContainerId = "retainer:2", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = MakeStack("retainer:2", "RetainerPage1", 0, 20, 1, "inst:20:0"), SourceContainerId = "retainer:2", TargetContainerId = "retainer:3", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = MakeStack("retainer:3", "RetainerPage1", 0, 30, 1, "inst:30:0"), SourceContainerId = "retainer:3", TargetContainerId = "retainer:1", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Moved },
+            ],
+        };
+
+        var graph = _moveGraphService.BuildMoveGraph(state, layout);
+        var validation = _validator.Validate(state, layout, graph, new Dictionary<string, DispositionDecision>());
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        Assert.Equal(3, graph.Operations.Count(o => o.Kind == MoveOperationKind.StageToPlayer));
+        Assert.Equal(3, graph.Operations.Count(o => o.Kind == MoveOperationKind.DepositFromPlayer));
+    }
+
+    [Fact]
+    public void FullPlayerAndFullRetainerSwap_ParksTemporarilyInSpareContainer_BreaksIntoWaves()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var playerKeep = MakeStack("player:inventory", "Inventory1", 0, 11, 1, "inst:11:0");
+        var playerOut = MakeStack("player:inventory", "Inventory1", 1, 10, 1, "inst:10:0");
+        var r1Stack = MakeStack("retainer:1", "RetainerPage1", 0, 20, 1, "inst:20:0");
+
+        // Player (2/2 full: item 11 kept, item 10 -> R1) and R1 (1/1 full: item 20 -> R2) are deadlocked.
+        // R2 has 2 free slots -> Wave 0 parks item 10 in R2, freeing a player staging slot so R1 -> R2 and R2 -> R1 complete in waves!
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 2, true, now, [playerKeep, playerOut]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 1, true, now, [r1Stack], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 2, true, now, [], retainerId: 2),
+        ]);
+
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 1,
+            GeneratedAtUtc = now,
+            Containers =
+            [
+                Summary("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 2, 2, 1),
+                Summary("retainer:1", "Retainer 1", ContainerType.Retainer, 1, 1, 1),
+                Summary("retainer:2", "Retainer 2", ContainerType.Retainer, 2, 0, 1),
+            ],
+            Placements =
+            [
+                new PlannedItemPlacement { OriginalStack = playerKeep, SourceContainerId = "player:inventory", TargetContainerId = "player:inventory", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Unchanged },
+                new PlannedItemPlacement { OriginalStack = playerOut, SourceContainerId = "player:inventory", TargetContainerId = "retainer:1", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = r1Stack, SourceContainerId = "retainer:1", TargetContainerId = "retainer:2", PlannedQuantity = 1, ChangeKind = PlannedChangeKind.Moved },
+            ],
+        };
+
+        var graph = _moveGraphService.BuildMoveGraph(state, layout);
+        var validation = _validator.Validate(state, layout, graph, new Dictionary<string, DispositionDecision>());
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        Assert.True(graph.Operations.Select(o => o.WaveIndex).Distinct().Count() >= 3);
     }
 
     [Fact]

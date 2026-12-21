@@ -166,7 +166,7 @@ public sealed class MoveGraphService : IMoveGraphService
 
         var waveIndex = 0;
 
-        // Wave 0: Same-container stack consolidations (no staging needed)
+        // Wave 0: Same-container stack consolidations (no staging needed; each merge frees 1 slot in its container)
         foreach (var merge in sameContainerMerges)
         {
             var reqRetainer = GetRetainerId(merge.SourceContainerId);
@@ -187,6 +187,16 @@ public sealed class MoveGraphService : IMoveGraphService
                 WaveIndex = waveIndex,
                 Reason = merge.Reason,
             });
+            freeSlots[merge.SourceContainerId] = freeSlots.GetValueOrDefault(merge.SourceContainerId) + 1;
+            if (string.Equals(merge.SourceContainerId, playerId, StringComparison.Ordinal)
+                && IsPlayerBufferSlot(merge.OriginalStack, playerContainer))
+            {
+                playerBufferFreeSlots++;
+            }
+        }
+        if (sameContainerMerges.Count > 0)
+        {
+            waveIndex++;
         }
 
         var stagedMoves = new List<StagedMove>();
@@ -296,25 +306,119 @@ public sealed class MoveGraphService : IMoveGraphService
                 }
             }
 
-            if (!progressed && crossMoves.Count > 0)
+            if (!progressed && (crossMoves.Count > 0 || directMoves.Count > 0))
             {
-                // Break a capacity deadlock by staging one item whose source space another move needs.
+                // Break a capacity deadlock into waves by staging items whose source space another move needs.
                 var awaitedDestinations = crossMoves.Select(m => m.TargetContainerId)
                     .Concat(directMoves.Select(m => m.TargetContainerId))
+                    .Concat(stagedMoves.Where(s => !s.DestinationReserved).Select(s => s.Move.TargetContainerId))
                     .ToHashSet(StringComparer.Ordinal);
-                var candidate = crossMoves.FirstOrDefault(m => awaitedDestinations.Contains(m.SourceContainerId));
-                if (candidate is not null && TryTakePlayerSlot(bufferOnly: true, out var usedBufferSlot))
+
+                // Prefer last two player bags as buffer first; fall back to any available player inventory slot
+                // so plan conflicts break into waves instead of blocking execution.
+                var breakCandidates = crossMoves
+                    .Where(m => awaitedDestinations.Contains(m.SourceContainerId))
+                    .ToList();
+                if (breakCandidates.Count == 0 && crossMoves.Count > 0)
                 {
-                    crossMoves.Remove(candidate);
-                    freeSlots[candidate.SourceContainerId] = freeSlots.GetValueOrDefault(candidate.SourceContainerId) + 1;
-                    var stageOp = AddStageOperation(
-                        candidate,
-                        waveIndex,
-                        $"Stage to player inventory buffer (last two bags) to break capacity deadlock for transfer to {candidate.TargetContainerId}.");
-                    stagedMoves.Add(new StagedMove(candidate, stageOp, DestinationReserved: false, usedBufferSlot));
-                    stagingInUse++;
-                    peakStagingUsed = Math.Max(peakStagingUsed, stagingInUse);
-                    progressed = true;
+                    breakCandidates = [crossMoves[0]];
+                }
+
+                if (breakCandidates.Count > 0 && freeSlots.GetValueOrDefault(playerId) > 0)
+                {
+                    var maxWaveBreak = Math.Max(1, Math.Min(breakCandidates.Count, Math.Max(1, freeSlots.GetValueOrDefault(playerId) / 2)));
+                    var stagedInDeadlockWave = 0;
+                    foreach (var candidate in breakCandidates)
+                    {
+                        if (stagedInDeadlockWave >= maxWaveBreak) break;
+                        var gotSlot = TryTakePlayerSlot(bufferOnly: true, out var usedBufferSlot);
+                        if (!gotSlot)
+                        {
+                            gotSlot = TryTakePlayerSlot(bufferOnly: false, out usedBufferSlot);
+                            if (gotSlot)
+                            {
+                                warnings.Add("Broke capacity conflict into waves using available player inventory staging slots.");
+                            }
+                        }
+
+                        if (!gotSlot) break;
+
+                        crossMoves.Remove(candidate);
+                        freeSlots[candidate.SourceContainerId] = freeSlots.GetValueOrDefault(candidate.SourceContainerId) + 1;
+                        var stageOp = AddStageOperation(
+                            candidate,
+                            waveIndex,
+                            $"Wave {waveIndex + 1}: stage to player inventory to break capacity conflict for transfer to {candidate.TargetContainerId}.");
+                        stagedMoves.Add(new StagedMove(candidate, stageOp, DestinationReserved: false, usedBufferSlot));
+                        stagingInUse++;
+                        peakStagingUsed = Math.Max(peakStagingUsed, stagingInUse);
+                        stagedInDeadlockWave++;
+                        progressed = true;
+                    }
+                }
+
+                // If player inventory itself is full (0 free slots) and a direct move out of player inventory is
+                // blocked on a full destination, temporarily park one player move into any spare container with space
+                // to break the deadlock into waves.
+                if (!progressed && freeSlots.GetValueOrDefault(playerId) <= 0)
+                {
+                    var blockedPlayerOut = directMoves.FirstOrDefault(m => string.Equals(m.SourceContainerId, playerId, StringComparison.Ordinal));
+                    var spareContainer = state.Containers
+                        .Select(c => c.Snapshot)
+                        .Where(c => c.IsAvailable
+                            && c.Type is ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag
+                            && !string.Equals(c.ContainerId, playerId, StringComparison.Ordinal)
+                            && !string.Equals(c.ContainerId, blockedPlayerOut?.TargetContainerId, StringComparison.Ordinal)
+                            && freeSlots.GetValueOrDefault(c.ContainerId) > 0)
+                        .OrderByDescending(c => freeSlots.GetValueOrDefault(c.ContainerId))
+                        .FirstOrDefault();
+
+                    if (blockedPlayerOut is not null && spareContainer is not null)
+                    {
+                        directMoves.Remove(blockedPlayerOut);
+                        freeSlots[spareContainer.ContainerId] = freeSlots.GetValueOrDefault(spareContainer.ContainerId) - 1;
+                        ReleasePlayerSlot(IsPlayerBufferSlot(blockedPlayerOut.OriginalStack, playerContainer));
+                        var reqRetainer = GetRetainerId(spareContainer.ContainerId);
+                        RecordRetainer(reqRetainer);
+
+                        operations.Add(new MoveOperation
+                        {
+                            OperationId = NextOpId(),
+                            Kind = MoveOperationKind.DirectMove,
+                            ItemId = blockedPlayerOut.OriginalStack.ItemId,
+                            IdentityKey = blockedPlayerOut.OriginalStack.IdentityKey,
+                            Quantity = blockedPlayerOut.OriginalStack.Quantity,
+                            SourceContainerId = playerId,
+                            SourceSubContainerKey = blockedPlayerOut.OriginalStack.SubContainerKey,
+                            SourceSlotIndex = blockedPlayerOut.OriginalStack.SlotIndex,
+                            DestinationContainerId = spareContainer.ContainerId,
+                            RequiredRetainerId = reqRetainer,
+                            WaveIndex = waveIndex,
+                            Reason = $"Wave {waveIndex + 1}: temporarily park in {spareContainer.DisplayName} to break capacity conflict.",
+                        });
+
+                        // Re-queue from the temporary container to the real destination in a later wave.
+                        crossMoves.Add(new PlannedItemPlacement
+                        {
+                            OriginalStack = new ItemStack
+                            {
+                                ContainerId = spareContainer.ContainerId,
+                                SubContainerKey = "Staging",
+                                SlotIndex = -1,
+                                ItemId = blockedPlayerOut.OriginalStack.ItemId,
+                                Quantity = blockedPlayerOut.OriginalStack.Quantity,
+                                IsHq = blockedPlayerOut.OriginalStack.IsHq,
+                                IdentityKey = blockedPlayerOut.OriginalStack.IdentityKey,
+                            },
+                            SourceContainerId = spareContainer.ContainerId,
+                            TargetContainerId = blockedPlayerOut.TargetContainerId,
+                            PlannedQuantity = blockedPlayerOut.PlannedQuantity,
+                            ChangeKind = PlannedChangeKind.Moved,
+                            Disposition = blockedPlayerOut.Disposition,
+                            Reason = blockedPlayerOut.Reason,
+                        });
+                        progressed = true;
+                    }
                 }
             }
 
