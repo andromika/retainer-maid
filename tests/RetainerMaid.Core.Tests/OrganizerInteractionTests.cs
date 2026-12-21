@@ -701,8 +701,8 @@ public sealed class OrganizerInteractionTests : IDisposable
         var undone = service.Undo(now.AddMilliseconds(30));
         Assert.True(undone.Accepted);
         var restoredSlots = PlannedSlotLayout.Compute(undone.UpdatedPlan!.Layout, state, metadata);
-        Assert.Equal(5, restoredSlots[keyA]);
-        Assert.Equal(10, restoredSlots[keyB]);
+        Assert.Equal(1, restoredSlots[keyA]);
+        Assert.Equal(0, restoredSlots[keyB]);
         Assert.Equal(2, restoredSlots[keyC]);
     }
 

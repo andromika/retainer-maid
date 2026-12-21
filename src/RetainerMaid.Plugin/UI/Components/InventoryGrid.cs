@@ -133,14 +133,31 @@ public static class InventoryGrid
         var quadGap = s.InventoryQuadrantGap;
 
         var availWidth = MathF.Max(cellSize * 5f, MaidPanel.GetContentWidth(theme));
-        var sampleCols = container.Blocks.Count > 0 ? container.Blocks[0].Columns : 5;
+        // Decision Limbo may use the entire width available to draw its item grid.
+        IReadOnlyList<ContainerSubBlockGeometry> blocks = container.Blocks;
+        if (container.ContainerId == OrganizerState.DecisionLimboContainerId)
+        {
+            var cols = Math.Max(10, (int)MathF.Floor((availWidth + gap) / (cellSize + gap)));
+            cols = Math.Clamp(cols, 10, Math.Max(10, container.Cells.Count));
+            var rows = container.Cells.Count == 0 ? 1 : (container.Cells.Count + cols - 1) / cols;
+            var label = container.Blocks.Count > 0 ? container.Blocks[0].BlockLabel : $"Awaiting decision ({container.Cells.Count})";
+            blocks = [new ContainerSubBlockGeometry
+            {
+                BlockLabel = label,
+                Columns = cols,
+                Rows = rows,
+                StartLinearSlot = 0,
+                SlotCount = container.Cells.Count,
+            }];
+        }
+        var sampleCols = blocks.Count > 0 ? blocks[0].Columns : 5;
         var singleBlockWidth = (sampleCols * cellSize) + (Math.Max(0, sampleCols - 1) * gap);
         var maxFitBlocksPerRow = Math.Max(1, (int)MathF.Floor((availWidth + quadGap) / (singleBlockWidth + quadGap)));
         // Keep saddlebag pockets together even when the window is narrow.
         var preferredBlocksPerRow = container.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag
-            ? container.Blocks.Count
+            ? blocks.Count
             : Math.Min(container.PreferredBlocksPerRow, maxFitBlocksPerRow);
-        var blocksPerRow = Math.Clamp(preferredBlocksPerRow, 1, Math.Max(1, container.Blocks.Count));
+        var blocksPerRow = Math.Clamp(preferredBlocksPerRow, 1, Math.Max(1, blocks.Count));
 
         // Safe viewport clipping — pointer-based drag state lives in OrganizerState so clipping never aborts drags!
         var winMinY = ImGui.GetWindowPos().Y - 80f;
@@ -160,9 +177,9 @@ public static class InventoryGrid
         var lastRowIndex = -1;
         var colInBlockRow = 0;
 
-        for (var bIdx = 0; bIdx < container.Blocks.Count; bIdx++)
+        for (var bIdx = 0; bIdx < blocks.Count; bIdx++)
         {
-            var block = container.Blocks[bIdx];
+            var block = blocks[bIdx];
             if (useBlockRows)
             {
                 if (block.RowIndex != lastRowIndex)

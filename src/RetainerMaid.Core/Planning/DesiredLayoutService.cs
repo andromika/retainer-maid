@@ -167,10 +167,12 @@ public sealed class DesiredLayoutService
         PersistOverrides(nowUtc);
         PersistManualOrder(nowUtc);
         var updatedPlan = RecomputePlan(nowUtc, sortPlacements: false);
-        var message = updatedPlan.HasUnresolvedLimbo
-            ? $"Updated the planner draft. {updatedPlan.DecisionLimboSlotKeys.Count} leftover stack(s) placed in the Decision Limbo Area to resolve."
+        // Auto-sort all containers when finishing the planner draft.
+        var sortedPlan = ReSort(nowUtc).UpdatedPlan ?? updatedPlan;
+        var message = sortedPlan.HasUnresolvedLimbo
+            ? $"Updated the planner draft. {sortedPlan.DecisionLimboSlotKeys.Count} leftover stack(s) placed in the Decision Limbo Area to resolve."
             : "Updated the planner draft.";
-        return DesiredLayoutEditResult.Ok(message, updatedPlan);
+        return DesiredLayoutEditResult.Ok(message, sortedPlan);
     }
 
     public DesiredLayoutEditResult KeepRemainingInPlace(DateTimeOffset nowUtc)

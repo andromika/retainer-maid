@@ -112,7 +112,13 @@ public sealed class PlannerWizardPanel
                 : null;
             var result = planner.ApplyPlannerAssignments(_suggestion.Destinations, DateTimeOffset.UtcNow, limboSlotKeys: limboKeys);
             state.SetFeedback(result.Message, !result.Accepted);
-            if (result.Accepted) { publish(); IsOpen = false; _suggestion = null; }
+            if (result.Accepted)
+            {
+                // Auto-sort all containers when finishing the planner (handled in ApplyPlannerAssignments).
+                publish();
+                IsOpen = false;
+                _suggestion = null;
+            }
         }
         ImGui.SameLine();
         if (MaidButton.Neutral("Close wizard", theme)) IsOpen = false;

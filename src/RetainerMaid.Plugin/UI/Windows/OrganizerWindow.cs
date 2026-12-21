@@ -130,7 +130,10 @@ public sealed class OrganizerWindow
         {
             var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
             _organizerState.SetFeedback(result.Message, !result.Accepted);
-            if (result.Accepted) _publishDraft();
+            if (result.Accepted)
+            {
+                _publishDraft();
+            }
         }
         // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
         DrawTopViewAndSearchStrip(plan, theme);
@@ -687,7 +690,10 @@ public sealed class OrganizerWindow
             {
                 var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
                 _organizerState.SetFeedback(result.Message, !result.Accepted);
-                if (result.Accepted) _publishDraft();
+                if (result.Accepted)
+                {
+                    _publishDraft();
+                }
             }
 
             ImGui.TextColored(p.TextSecondary,
