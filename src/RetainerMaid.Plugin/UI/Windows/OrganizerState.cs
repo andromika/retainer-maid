@@ -407,6 +407,8 @@ public sealed class OrganizerState
     public bool LastFeedbackIsError { get; private set; }
 
     public CharacterInventoryState? InventoryState => _state;
+    public bool IsInvitationConfirmedExpired(string slotKey)
+        => _state is not null && _planningSettings.Curated.IsExpired(_state.CharacterContentId, slotKey);
     public ReorganizationPlan? Plan => _plan;
     public string GetItemName(uint itemId) => _metadataService?.GetItemMetadata(itemId)?.Name ?? $"Item #{itemId}";
     public IReadOnlyDictionary<string, string> ContainerDisplayNames

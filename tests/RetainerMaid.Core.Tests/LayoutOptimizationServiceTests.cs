@@ -186,6 +186,36 @@ public sealed class LayoutOptimizationServiceTests
     }
 
     [Fact]
+    public void CuratedRulesRouteItemsUnlessDisabledOrExplicitlyPinned()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [42] = new() { ItemId = 42, Name = "Phoenix Down", StackSize = 99 },
+        });
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player", ContainerType.PlayerInventory, 140, true, now, []),
+            MakeContainer("retainer:1", "Retainer", ContainerType.Retainer, 175, true, now,
+                [MakeStack("retainer:1", "RetainerPage1", 0, 42, 1)], retainerId: 1),
+        ]);
+        var decisions = new Dictionary<string, DispositionDecision>
+        {
+            ["retainer:1|RetainerPage1|0"] = MakeDecision(42, "stack:42:0", ItemDisposition.Keep),
+        };
+        var settings = new PlanningSettings();
+        var overrides = new Dictionary<uint, UserItemOverride>();
+        var plan = _planner.GenerateLayout(state, metadata, decisions, overrides, settings, now);
+        Assert.Equal("player:inventory", Assert.Single(plan.Placements).TargetContainerId);
+        overrides[42] = new() { ItemId = 42, PinnedContainerId = "retainer:1" };
+        plan = _planner.GenerateLayout(state, metadata, decisions, overrides, settings, now);
+        Assert.Equal("retainer:1", Assert.Single(plan.Placements).TargetContainerId);
+        overrides.Clear();
+        settings.Curated.Enabled = false;
+        plan = _planner.GenerateLayout(state, metadata, decisions, overrides, settings, now);
+        Assert.Equal("retainer:1", Assert.Single(plan.Placements).TargetContainerId);
+    }
+
+    [Fact]
     public void PinnedContainerOverride_RedirectsItemAndUpdatesCapacities_AndClearingRestoresDefault()
     {
         var now = DateTimeOffset.UtcNow;

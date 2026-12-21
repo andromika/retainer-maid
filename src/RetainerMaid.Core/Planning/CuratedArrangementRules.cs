@@ -27,6 +27,11 @@ public sealed class CuratedArrangementSettings
     public int TightSpaceFreeSlots { get; set; } = 5;
     public Dictionary<string, CuratedRulePreference> Rules { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<CuratedTarget, string> RetainerTargets { get; set; } = [];
+    [System.Text.Json.Serialization.JsonIgnore]
+    public HashSet<string> ConfirmedExpiredInvitations { get; } = new(StringComparer.Ordinal);
+
+    public static string InvitationKey(ulong characterId, string slotKey) => $"{characterId}|{slotKey}";
+    public bool IsExpired(ulong characterId, string slotKey) => ConfirmedExpiredInvitations.Contains(InvitationKey(characterId, slotKey));
 
     public CuratedRulePreference Preference(string id)
     {
@@ -57,13 +62,15 @@ public sealed class CuratedArrangementRules
         new("tokens", "Tokens and tickets", [CuratedTarget.PremiumSaddlebag, CuratedTarget.Saddlebag, CuratedTarget.LastRetainer]),
     ];
 
-    public static string? Match(ItemMetadata m, CuratedArrangementSettings settings, uint highestFood, uint highestMedicine, bool ownedOrRegistered)
+    public static string? Match(ItemMetadata m, CuratedArrangementSettings settings, uint highestFood, uint highestMedicine,
+        bool ownedOrRegistered, bool confirmedExpired = false)
     {
         if (!settings.Enabled) return null;
         var n = m.Name;
         bool Has(params string[] words) => words.Any(w => n.Contains(w, StringComparison.OrdinalIgnoreCase));
         bool Category(string value) => string.Equals(m.UiCategoryName, value, StringComparison.OrdinalIgnoreCase);
-        var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony");
+        var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony")
+            || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
         var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
         var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
         var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
@@ -82,11 +89,11 @@ public sealed class CuratedArrangementRules
                 "dyes-glam" => dye || Has("Terebinth", "Glamour Prism", "Glamour Dispeller", "Standard Spectrum", "Wide Spectrum"),
                 "top-food" => Category("Meal") && highestFood > 0 && m.ItemLevel == highestFood,
                 "top-medicine" => Category("Medicine") && !oldMedicine && highestMedicine > 0 && m.ItemLevel == highestMedicine,
-                "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox", "Sack of Bronze", "Sack of Silver", "Sack of Gold", "Sack of Platinum", "Sack of Copper", "Sack of Iron"),
+                "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox", "Sack of Bronze", "Sack of Silver", "Sack of Gold", "Sack of Platinum", "Sack of Copper", "Sack of Iron", "Bronze-haloed Sack", "Silver-haloed Sack", "Gold-haloed Sack", "Platinum-haloed Sack", "Iron-haloed Sack", "Copper-haloed Sack"),
                 "tokens" => (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
-                "gc-ticket" => Has("Grand Company Teleport Ticket"),
+                "gc-ticket" => Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket"),
                 "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
-                "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3 && m.EquipLevel > 1,
+                "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,
                 "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
                 "phoenix" => string.Equals(n, "Phoenix Down", StringComparison.OrdinalIgnoreCase),
                 "deep-pots" => Has("Sustaining Potion", "Empyrean Potion", "Orthos Potion", "Heaven-on-High Potion"),

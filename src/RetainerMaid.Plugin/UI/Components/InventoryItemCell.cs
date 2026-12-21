@@ -17,6 +17,7 @@ public sealed class InventoryGridCallbacks
     public required Action<string> OnSortContainer { get; init; }
     public required Action<string, string?> OnResolveAmbiguousOverride { get; init; }
     public required Action<uint, bool> OnSearchItem { get; init; }
+    public Action<string, bool>? OnConfirmInvitationExpiry { get; init; }
 }
 
 /// <summary>
@@ -404,6 +405,13 @@ public static class InventoryItemCell
         if (ImGui.MenuItem("Search item"))
         {
             callbacks.OnSearchItem(cell.Stack.ItemId, cell.Stack.IsHq);
+        }
+
+        if (string.Equals(cell.Metadata?.Name, "Ceremony Invitation", StringComparison.OrdinalIgnoreCase))
+        {
+            var expired = organizerState.IsInvitationConfirmedExpired(cell.OriginSlotKey);
+            if (ImGui.MenuItem(expired ? "Remove expired confirmation" : "Confirm invitation has expired"))
+                callbacks.OnConfirmInvitationExpiry?.Invoke(cell.OriginSlotKey, !expired);
         }
 
         if (cell.StackOverride?.IsAmbiguous == true)

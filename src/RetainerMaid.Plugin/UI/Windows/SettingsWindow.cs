@@ -557,6 +557,8 @@ public sealed class SettingsWindow
         if (ImGui.Checkbox("Enable curated rules", ref enabled)) settings.Enabled = enabled;
         if (!enabled) return;
         ImGui.TextWrapped("Rules run during intelligent organization. Targets are tried in order. Review actions never discard or sell automatically.");
+        ImGui.TextWrapped("Confirm expired Ceremony Invitations from their item context menu. Confirmations clear when inventories are refreshed.");
+        ImGui.TextWrapped("Green untradable gear is a possible dungeon candidate. Check the suggested GC turn-in in game.");
         var oldLevel = settings.OldContentMaxItemLevel;
         if (ImGui.InputInt("Old-content maximum item level", ref oldLevel))
             settings.OldContentMaxItemLevel = Math.Max(0, oldLevel);

@@ -140,7 +140,8 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
                 || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
             var curatedId = itemMeta is null ? null : CuratedArrangementRules.Match(
-                itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam);
+                itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam,
+                settings.Curated.IsExpired(state.CharacterContentId, slot.SlotKey));
             List<string>? curated = null;
             if (curatedId is not null && itemMeta is not null)
             {

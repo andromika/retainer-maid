@@ -108,7 +108,8 @@ public sealed class AdvisoryService
                         || own?.Evidences.Any(e => e.Status == OwnershipStatus.Owned
                             && e.Source is OwnershipSource.Armoire or OwnershipSource.GlamourDresser) == true
                         || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
-                    var rule = CuratedArrangementRules.Match(meta, planning.Curated, levels.Food, levels.Medicine, owned);
+                    var rule = CuratedArrangementRules.Match(meta, planning.Curated, levels.Food, levels.Medicine, owned,
+                        planning.Curated.IsExpired(state.CharacterContentId, slotKey));
                     if (rule is not null && !isProtectedOrEquipped && !meta.IsIndisposable
                         && context.StackOverrides?.GetValueOrDefault(slotKey)?.IsProtectedOverride != true
                         && decision?.Classification.HasTag(ClassificationTags.OffLimits) != true

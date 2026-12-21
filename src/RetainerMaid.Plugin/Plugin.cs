@@ -199,6 +199,7 @@ public sealed class Plugin : IDalamudPlugin
             OnSortContainer = HandleOrganizerSortContainer,
             OnResolveAmbiguousOverride = HandleResolveAmbiguousOverride,
             OnSearchItem = HandleSearchItem,
+            OnConfirmInvitationExpiry = HandleInvitationExpiry,
         };
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
@@ -793,6 +794,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void PublishStateAndIntelligence(CharacterInventoryState state, DateTimeOffset nowUtc)
     {
+        _planningSettings.Curated.ConfirmedExpiredInvitations.Clear();
         var previousState = _latestState;
         _latestState = state;
         IReadOnlyDictionary<string, StackLayoutOverride>? initialStackOverrides = null;
@@ -1002,6 +1004,19 @@ public sealed class Plugin : IDalamudPlugin
     {
         _organizerState.SearchItem(itemId, isHq);
         NavigateToSection(MaidNavSection.Organizer);
+    }
+
+    private void HandleInvitationExpiry(string slotKey, bool expired)
+    {
+        if (_latestState is null) return;
+        var stack = _latestState.Containers.SelectMany(c => c.Snapshot.Items)
+            .FirstOrDefault(s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex) == slotKey);
+        if (stack is null || !string.Equals(_metadataService.GetItemMetadata(stack.ItemId)?.Name,
+                "Ceremony Invitation", StringComparison.OrdinalIgnoreCase)) return;
+        var key = CuratedArrangementSettings.InvitationKey(_latestState.CharacterContentId, slotKey);
+        if (expired) _planningSettings.Curated.ConfirmedExpiredInvitations.Add(key);
+        else _planningSettings.Curated.ConfirmedExpiredInvitations.Remove(key);
+        RecomputeDispositionsAndPlan(DateTimeOffset.UtcNow);
     }
 
     private void HandleSetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected)
