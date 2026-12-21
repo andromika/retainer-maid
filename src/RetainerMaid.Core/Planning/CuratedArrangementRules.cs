@@ -5,9 +5,12 @@ namespace RetainerMaid.Core.Planning;
 
 public enum CuratedTarget
 {
-    MainInventory, Saddlebag, PremiumSaddlebag, LastPaidRetainer, LastRetainer,
+    MainInventory, Saddlebag, PremiumSaddlebag, LastPaidRetainer, LastRetainer, Retainer,
     OldContentRetainer, FieldOperationsRetainer, FutureMarketRetainer,
-    GrandCompanyReview, MarketReview, NpcSaleReview, DiscardReview,
+    GrandCompanyReview,
+    // Legacy persisted value only. Market sale is a manual action, never a review.
+    MarketReview,
+    NpcSaleReview, DiscardReview,
 }
 
 public sealed record CuratedRuleDefinition(string Id, string Label, CuratedTarget[] Targets);
@@ -42,17 +45,19 @@ public sealed class CuratedArrangementSettings
 
 public sealed class CuratedArrangementRules
 {
+    // Targets on each definition are the only categories allowed for that rule.
+    // Users may reorder or drop them, but cannot add targets from other rules.
     public static IReadOnlyList<CuratedRuleDefinition> Definitions { get; } =
     [
         new("expired-invitations", "Expired Ceremony Invitations", [CuratedTarget.PremiumSaddlebag, CuratedTarget.LastPaidRetainer, CuratedTarget.DiscardReview]),
-        new("invitations", "Ceremony Invitations", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
+        new("invitations", "Non-expired Ceremony Invitations", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
         new("rare-dyes", "Rare dyes", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("dyes-glam", "Dyes and glamour supplies", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
-        new("rng", "RNG redeemables", [CuratedTarget.Saddlebag, CuratedTarget.LastRetainer, CuratedTarget.PremiumSaddlebag]),
+        new("rng", "RNG redeemables", [CuratedTarget.Saddlebag, CuratedTarget.Retainer, CuratedTarget.PremiumSaddlebag]),
         new("gc-ticket", "Grand Company Teleport Tickets", [CuratedTarget.MainInventory]),
         new("dungeon-gear", "Green dungeon gear", [CuratedTarget.GrandCompanyReview]),
         new("accessories", "Green and blue accessories", [CuratedTarget.GrandCompanyReview]),
-        new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MarketReview, CuratedTarget.FutureMarketRetainer]),
+        new("duplicate-glam", "Owned or registered level 1 glamour", [CuratedTarget.MainInventory, CuratedTarget.FutureMarketRetainer]),
         new("phoenix", "Phoenix Down", [CuratedTarget.MainInventory]),
         new("deep-pots", "Deep Dungeon potions", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
         new("old-medicine", "Old-content tinctures and gemdraughts", [CuratedTarget.NpcSaleReview, CuratedTarget.OldContentRetainer]),
@@ -73,6 +78,7 @@ public sealed class CuratedArrangementRules
             || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
         var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
         var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
+        var gcTicket = Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket");
         var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
         var oldMedicine = Has("Tincture", "Gemdraught") && m.ItemLevel > 0 && m.ItemLevel <= settings.OldContentMaxItemLevel;
         foreach (var rule in Definitions)
@@ -86,12 +92,12 @@ public sealed class CuratedArrangementRules
                 "expired-invitations" => expired,
                 "invitations" => invitation && !expired,
                 "rare-dyes" => dye && m.Rarity > 1,
-                "dyes-glam" => dye || Has("Terebinth", "Glamour Prism", "Glamour Dispeller", "Standard Spectrum", "Wide Spectrum"),
+                "dyes-glam" => Has("Terebinth", "Glamour Prism", "Glamour Dispeller", "Standard Spectrum", "Wide Spectrum"),
                 "top-food" => Category("Meal") && highestFood > 0 && m.ItemLevel == highestFood,
                 "top-medicine" => Category("Medicine") && !oldMedicine && highestMedicine > 0 && m.ItemLevel == highestMedicine,
-                "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox", "Sack of Bronze", "Sack of Silver", "Sack of Gold", "Sack of Platinum", "Sack of Copper", "Sack of Iron", "Bronze-haloed Sack", "Silver-haloed Sack", "Gold-haloed Sack", "Platinum-haloed Sack", "Iron-haloed Sack", "Copper-haloed Sack"),
-                "tokens" => (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
-                "gc-ticket" => Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket"),
+                "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox"),
+                "tokens" => !gcTicket && (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
+                "gc-ticket" => gcTicket,
                 "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
                 "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,
                 "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
@@ -108,8 +114,13 @@ public sealed class CuratedArrangementRules
     }
 
     public static IReadOnlyList<CuratedTarget> Targets(string id, CuratedArrangementSettings settings)
-        => (IReadOnlyList<CuratedTarget>?)settings.Rules.GetValueOrDefault(id)?.Targets
-           ?? Definitions.First(r => r.Id == id).Targets;
+    {
+        var allowed = Definitions.First(r => r.Id == id).Targets;
+        var preferred = settings.Rules.GetValueOrDefault(id)?.Targets;
+        if (preferred is null) return allowed;
+        var filtered = preferred.Where(allowed.Contains).Distinct().ToList();
+        return filtered.Count == 0 ? allowed : filtered;
+    }
 
     public static (uint Food, uint Medicine) HighestLevels(IEnumerable<ItemMetadata> items)
     {
@@ -120,13 +131,12 @@ public sealed class CuratedArrangementRules
     }
 
     public static bool IsReview(CuratedTarget target) => target is CuratedTarget.GrandCompanyReview
-        or CuratedTarget.MarketReview or CuratedTarget.NpcSaleReview or CuratedTarget.DiscardReview;
+        or CuratedTarget.NpcSaleReview or CuratedTarget.DiscardReview;
 
     public static bool CanSuggest(CuratedTarget target, ItemStack stack, ItemMetadata meta,
         CharacterInventoryState state, PlanningSettings settings)
         => target switch
         {
-            CuratedTarget.MarketReview => ItemTradeability.CanSellOnMarket(stack, meta),
             CuratedTarget.NpcSaleReview => meta.VendorSellPrice > 0,
             CuratedTarget.DiscardReview => state.Containers.Select(c => c.Snapshot)
                 .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings))
@@ -161,6 +171,7 @@ public sealed class CuratedArrangementRules
             CuratedTarget.MainInventory => available.Where(c => c.Type == ContainerType.PlayerInventory).Select(c => c.ContainerId),
             CuratedTarget.Saddlebag => available.Where(c => c.Type == ContainerType.Saddlebag).Select(c => c.ContainerId),
             CuratedTarget.PremiumSaddlebag => available.Where(c => c.Type == ContainerType.PremiumSaddlebag).Select(c => c.ContainerId),
+            CuratedTarget.Retainer => retainers.Select(c => c.ContainerId),
             CuratedTarget.LastRetainer => retainers.TakeLast(1).Select(c => c.ContainerId),
             CuratedTarget.LastPaidRetainer => retainers.Where((c, i) => c.IsPaidRetainer ?? i >= 2).TakeLast(1).Select(c => c.ContainerId),
             CuratedTarget.OldContentRetainer or CuratedTarget.FieldOperationsRetainer or CuratedTarget.FutureMarketRetainer

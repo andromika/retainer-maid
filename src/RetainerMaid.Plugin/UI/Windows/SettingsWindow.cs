@@ -556,7 +556,8 @@ public sealed class SettingsWindow
         var enabled = settings.Enabled;
         if (ImGui.Checkbox("Enable curated rules", ref enabled)) settings.Enabled = enabled;
         if (!enabled) return;
-        ImGui.TextWrapped("Rules run during intelligent organization. Targets are tried in order. Review actions never discard or sell automatically.");
+        ImGui.TextWrapped("Rules run during intelligent organization. Targets are tried in order. You can reorder each rule's listed targets, but cannot add targets from other rules. Review actions never discard or sell automatically.");
+        ImGui.TextWrapped("Market sale is a manual action. Market sale items are staged in main inventory.");
         ImGui.TextWrapped("Confirm expired Ceremony Invitations from their item context menu. Confirmations clear when inventories are refreshed.");
         ImGui.TextWrapped("Green untradable gear is a possible dungeon candidate. Check the suggested GC turn-in in game.");
         var oldLevel = settings.OldContentMaxItemLevel;
@@ -589,21 +590,43 @@ public sealed class SettingsWindow
             ImGui.SameLine();
             if (!ImGui.TreeNode(rule.Label)) continue;
             var targets = CuratedArrangementRules.Targets(rule.Id, settings).ToList();
+            var iconPadding = new Vector2(2f * theme.Style.Scale, (2f * theme.Style.Scale) + 2f);
             for (var i = 0; i < targets.Count; i++)
             {
                 using var rowId = ImRaii.PushId(i);
-                ImGui.SetNextItemWidth(210f * theme.Style.Scale);
-                using (var combo = ImRaii.Combo("##target", CuratedTargetLabel(targets[i])))
-                    if (combo)
-                        foreach (var choice in Enum.GetValues<CuratedTarget>())
-                            if (ImGui.Selectable(CuratedTargetLabel(choice), targets[i] == choice)) targets[i] = choice;
-                ImGui.SameLine();
                 using (ImRaii.Disabled(i == 0))
-                    if (ImGui.SmallButton("Up")) (targets[i - 1], targets[i]) = (targets[i], targets[i - 1]);
+                {
+                    if (MaidButton.Icon(FontAwesomeIcon.ArrowUp, theme, "up", "Move up", framePadding: iconPadding))
+                        (targets[i - 1], targets[i]) = (targets[i], targets[i - 1]);
+                }
                 ImGui.SameLine();
-                if (ImGui.SmallButton("Remove")) { targets.RemoveAt(i); i--; }
+                using (ImRaii.Disabled(i == targets.Count - 1))
+                {
+                    if (MaidButton.Icon(FontAwesomeIcon.ArrowDown, theme, "down", "Move down", framePadding: iconPadding))
+                        (targets[i + 1], targets[i]) = (targets[i], targets[i + 1]);
+                }
+                ImGui.SameLine();
+                var removed = false;
+                using (ImRaii.Disabled(targets.Count <= 1))
+                {
+                    if (MaidButton.Icon(FontAwesomeIcon.Times, theme, "remove", "Remove target", framePadding: iconPadding))
+                    {
+                        targets.RemoveAt(i);
+                        removed = true;
+                    }
+                }
+                if (removed) { i--; continue; }
+                ImGui.SameLine();
+                ImGui.TextUnformatted(CuratedTargetLabel(targets[i]));
             }
-            if (ImGui.SmallButton("Add target")) targets.Add(CuratedTarget.MainInventory);
+            var missing = rule.Targets.Where(t => !targets.Contains(t)).ToList();
+            if (missing.Count > 0)
+            {
+                using var addCombo = ImRaii.Combo("##add_target", "Add target");
+                if (addCombo)
+                    foreach (var choice in missing)
+                        if (ImGui.Selectable(CuratedTargetLabel(choice))) targets.Add(choice);
+            }
             if (ImGui.SmallButton("Default targets")) targets = rule.Targets.ToList();
             pref.Targets = targets;
             if (!_curatedIdInputs.TryGetValue(rule.Id, out var ids))
@@ -625,11 +648,12 @@ public sealed class SettingsWindow
         CuratedTarget.PremiumSaddlebag => "Premium Saddlebag",
         CuratedTarget.LastPaidRetainer => "Last paid retainer",
         CuratedTarget.LastRetainer => "Last retainer",
+        CuratedTarget.Retainer => "Retainer",
         CuratedTarget.OldContentRetainer => "Old content retainer",
         CuratedTarget.FieldOperationsRetainer => "Field Operations retainer",
         CuratedTarget.FutureMarketRetainer => "Future market sale retainer",
         CuratedTarget.GrandCompanyReview => "Review GC turn-in",
-        CuratedTarget.MarketReview => "Review market sale",
+        CuratedTarget.MarketReview => "Legacy market review",
         CuratedTarget.NpcSaleReview => "Review NPC sale",
         _ => "Review discard",
     };
