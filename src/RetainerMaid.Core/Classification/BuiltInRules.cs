@@ -98,7 +98,10 @@ public sealed class ProtectedRuleEvaluator : IRuleEvaluator
 
     internal static bool IsModifiedEquipment(ItemStack stack, ItemMetadata? meta)
     {
-        var isEquipment = (meta?.EquipLevel > 0) || (meta?.StackSize == 1);
+        var isEquipment = meta is not null
+            && !meta.IsCollectable
+            && !stack.Flags.HasFlag(ItemFlags.Collectable)
+            && (meta.IsEquippable || meta.EquipLevel > 0);
         if (!isEquipment)
         {
             return false;

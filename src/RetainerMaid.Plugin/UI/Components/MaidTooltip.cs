@@ -161,6 +161,10 @@ public static class MaidTooltip
         {
             ImGui.TextColored(p.TextMuted, "Market: Untradable");
         }
+        else if (ItemTradeability.IsBound(item, meta))
+        {
+            ImGui.TextColored(p.TextMuted, "Market: Untradable (Bound)");
+        }
         else if (priceEval?.Record is { } rec && rec.GetPreferredUnitPrice(item.IsHq) is { } unitMarket)
         {
             var scopeLabel = priceEval.Scope == MarketScope.HomeWorld ? "Home World" : "Data Center";

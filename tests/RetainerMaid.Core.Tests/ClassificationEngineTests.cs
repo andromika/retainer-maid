@@ -179,6 +179,104 @@ public sealed class ClassificationEngineTests
         Assert.False(result.HasTag(ClassificationTags.NpcTrashCandidate));
     }
 
+    [Fact]
+    public void Classify_BoundOrDyedFurniture_IsNotModifiedEquipment_AndCannotSellOnMarket()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var stack = new ItemStack
+        {
+            ContainerId = "player:inventory",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = 28123,
+            Quantity = 1,
+            SpiritbondOrCollectability = 10000,
+            StainIds = [5],
+            CapturedAtUtc = now,
+            IdentityKey = "inst:28123:0:sb10000",
+        };
+        var metadata = new ItemMetadata
+        {
+            ItemId = 28123,
+            Name = "Glade Bookshelf",
+            UiCategoryName = "Furnishing",
+            StackSize = 1,
+            EquipLevel = 0,
+            IsEquippable = false,
+            VendorSellPrice = 150,
+            Rarity = 1,
+            IsUntradable = false,
+        };
+        var context = new ItemEvaluationContext
+        {
+            ItemStack = stack,
+            Container = MakeContainer("player:inventory", ContainerType.PlayerInventory),
+            Metadata = metadata,
+            MarketPrice = new MarketPriceEvaluation
+            {
+                ItemId = 28123,
+                Reliability = MarketDataReliability.Fresh,
+                Scope = MarketScope.HomeWorld,
+                ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 28123,
+                    Scope = MarketScope.HomeWorld,
+                    ScopeName = "Gilgamesh",
+                    MinPriceNq = 50000,
+                    RegularSaleVelocity = 10.0,
+                    FetchedAtUtc = now,
+                },
+            },
+            Settings = new RuleSettings(),
+        };
+
+        Assert.True(ItemTradeability.IsBound(stack, metadata));
+        Assert.False(ItemTradeability.CanSellOnMarket(stack, metadata));
+
+        var result = _service.Classify(context);
+
+        Assert.False(result.HasTag(ClassificationTags.ModifiedEquipment));
+        Assert.False(result.HasTag(ClassificationTags.Protected));
+        Assert.False(result.HasTag(ClassificationTags.MarketableNow));
+    }
+
+    [Fact]
+    public void Classify_SpiritbondedEquipment_RemainsProtectedAsModifiedEquipment()
+    {
+        var context = new ItemEvaluationContext
+        {
+            ItemStack = new ItemStack
+            {
+                ContainerId = "player:inventory",
+                SubContainerKey = "Inventory1",
+                SlotIndex = 0,
+                ItemId = 35001,
+                Quantity = 1,
+                SpiritbondOrCollectability = 500,
+                CapturedAtUtc = DateTimeOffset.UtcNow,
+                IdentityKey = "inst:35001:0:sb500",
+            },
+            Container = MakeContainer("player:inventory", ContainerType.PlayerInventory),
+            Metadata = new ItemMetadata
+            {
+                ItemId = 35001,
+                Name = "Crafted Jacket",
+                UiCategoryName = "Body",
+                StackSize = 1,
+                EquipLevel = 100,
+                IsEquippable = true,
+                IsUntradable = false,
+            },
+            Settings = new RuleSettings(),
+        };
+
+        var result = _service.Classify(context);
+
+        Assert.True(result.HasTag(ClassificationTags.Protected));
+        Assert.True(result.HasTag(ClassificationTags.ModifiedEquipment));
+    }
+
     private static ContainerSnapshot MakeContainer(string id, ContainerType type) => new()
     {
         ContainerId = id,
