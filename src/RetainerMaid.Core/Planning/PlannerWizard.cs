@@ -710,6 +710,59 @@ public static class PlannerWizard
                     }
                 }
             }
+
+            // Consolidate all Cracked Clusters onto the emptiest between Market Staging retainer(s) and Materia retainer(s).
+            var crackedSlots = activeEnriched
+                .Where(e => !e.Locked && e.Curated is null && StorageGroupResolver.IsCrackedCluster(e.Meta)
+                    && destinations.ContainsKey(e.Key))
+                .ToList();
+            if (crackedSlots.Count > 0)
+            {
+                var materiaRetIds = activeEnriched
+                    .Where(e => StorageGroupResolver.IsMateriaItem(e.Meta) && destinations.TryGetValue(e.Key, out var did) && targetRetainerIds.Contains(did))
+                    .Select(e => destinations[e.Key])
+                    .ToHashSet(StringComparer.Ordinal);
+                var marketRetIds = targetRetainers
+                    .Where(r => groups.GetValueOrDefault(r.ContainerId)?.Contains(StorageGroup.MarketStaging) == true
+                        || (settings.RetainerRoles.TryGetValue(r.ContainerId, out var role)
+                            && (role.PreferredStorageGroups.Contains(StorageGroup.MarketStaging)
+                                || role.SecondaryStorageGroups.Contains(StorageGroup.MarketStaging)
+                                || role.PreferredDispositions.Contains(ItemDisposition.PrepareForMarketBoard)))
+                        || string.Equals(settings.Curated.RetainerTargets.GetValueOrDefault(CuratedTarget.FutureMarketRetainer), r.ContainerId, StringComparison.Ordinal))
+                    .Select(r => r.ContainerId)
+                    .ToHashSet(StringComparer.Ordinal);
+
+                var candidates = targetRetainers
+                    .Where(r => marketRetIds.Contains(r.ContainerId) || materiaRetIds.Contains(r.ContainerId))
+                    .ToList();
+                if (candidates.Count == 0) candidates = targetRetainers;
+
+                var crackedByRet = crackedSlots
+                    .GroupBy(e => destinations[e.Key], StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+                var elected = candidates
+                    .OrderByDescending(r => (free[r.ContainerId] + crackedByRet.GetValueOrDefault(r.ContainerId)) >= crackedSlots.Count)
+                    .ThenByDescending(r => free[r.ContainerId] + crackedByRet.GetValueOrDefault(r.ContainerId))
+                    .ThenBy(r => r.ContainerId, StringComparer.Ordinal)
+                    .FirstOrDefault();
+
+                if (elected is not null)
+                {
+                    var homeId = elected.ContainerId;
+                    foreach (var c in crackedSlots)
+                    {
+                        var oldId = destinations[c.Key];
+                        if (string.Equals(oldId, homeId, StringComparison.Ordinal)) continue;
+                        if (free[homeId] <= 0) break;
+                        if (c.Meta?.IsUnique == true && unique[homeId].Contains(c.Stack.ItemId)) continue;
+                        free[oldId]++;
+                        if (c.Meta?.IsUnique == true) unique[oldId].Remove(c.Stack.ItemId);
+                        destinations[c.Key] = homeId;
+                        free[homeId]--;
+                        if (c.Meta?.IsUnique == true) unique[homeId].Add(c.Stack.ItemId);
+                    }
+                }
+            }
         }
 
         var orderedUnassigned = unassigned

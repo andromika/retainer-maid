@@ -394,6 +394,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var canCoalesceRetainerCategory = cohesionKey is not null
                 && ((storageGroup is StorageGroup.Materia or StorageGroup.FieldOperations or StorageGroup.BattleTotems && availableRetainerCount > 0)
                     || isRelic
+                    || StorageGroupResolver.IsCrackedCluster(itemMeta)
                     || (cInfo.Type == ContainerType.Retainer && (StorageGroupResolver.IsBlueNonGlamGear(itemMeta) || StorageGroupResolver.IsUntradableGlam(itemMeta)))
                     || isMarketPriorityCurrency
                     || isMagickedPrism
@@ -1086,6 +1087,11 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
     internal static string? GetCategoryCohesionKey(ItemMetadata? metadata, StorageGroup storageGroup)
     {
+        if (StorageGroupResolver.IsCrackedCluster(metadata))
+        {
+            return "group:CrackedClusters";
+        }
+
         if (StorageGroupResolver.IsMarketPriorityCurrencyItem(metadata))
         {
             return "group:MarketPriorityCurrency";
@@ -1213,6 +1219,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
     private static bool IsProhibitedFromMarketStaging(ItemStack stack, ItemMetadata? metadata, StorageGroup storageGroup)
         => !StorageGroupResolver.IsMarketPriorityCurrencyItem(metadata)
+            && !StorageGroupResolver.IsCrackedCluster(metadata)
             && (storageGroup == StorageGroup.FieldOperations
                 || !ItemTradeability.CanSellOnMarket(stack, metadata));
 
@@ -2030,6 +2037,63 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     if (HasRegularSpace(totemHomeId, meta, slot.Item.ItemId))
                     {
                         MovePlacement(slot, meta, totemHomeId, $"Consolidated totems together in {electedTotemRetainer.DisplayName}.");
+                    }
+                }
+            }
+        }
+
+        // 7j. All Cracked Clusters must be together on the emptiest between:
+        // Market Staging retainer(s) and retainer(s) containing Materia.
+        var crackedClusterSlots = allSlots.Where(slot =>
+        {
+            if (IsLockedSlot(slot)) return false;
+            if (PlayerInventoryPolicy.IsImmediateSalePlacement(placements[slot.SlotKey])) return false;
+            if (curatedBySlotKey.TryGetValue(slot.SlotKey, out var cur) && cur.Targets.Count > 0) return false;
+            metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+            return StorageGroupResolver.IsCrackedCluster(meta);
+        }).ToList();
+
+        if (crackedClusterSlots.Count > 0)
+        {
+            var materiaRetainerIds = allSlots
+                .Where(s => metadataById.TryGetValue(s.Item.ItemId, out var m) && StorageGroupResolver.IsMateriaItem(m))
+                .Select(s => placements[s.SlotKey].TargetContainerId)
+                .Where(id => containerMeta.TryGetValue(id, out var cm) && cm.Type == ContainerType.Retainer && cm.Tier != StorageTier.Excluded)
+                .ToHashSet(StringComparer.Ordinal);
+
+            var crackedCountByRetainer = crackedClusterSlots
+                .GroupBy(s => placements[s.SlotKey].TargetContainerId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+            var candidateRetainers = containerMeta.Values
+                .Where(c => c.Tier != StorageTier.Excluded
+                    && c.Type == ContainerType.Retainer
+                    && (IsMarketStagingRetainer(c, settings) || materiaRetainerIds.Contains(c.ContainerId)))
+                .ToList();
+            if (candidateRetainers.Count == 0)
+            {
+                candidateRetainers = containerMeta.Values
+                    .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer)
+                    .ToList();
+            }
+
+            var electedCrackedTarget = candidateRetainers
+                .OrderByDescending(c => (c.EffectiveCapacity - Math.Max(0, plannedSlotsUsed[c.ContainerId] - crackedCountByRetainer.GetValueOrDefault(c.ContainerId))) >= crackedClusterSlots.Count)
+                .ThenByDescending(c => c.EffectiveCapacity - Math.Max(0, plannedSlotsUsed[c.ContainerId] - crackedCountByRetainer.GetValueOrDefault(c.ContainerId)))
+                .ThenBy(c => c.Priority)
+                .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                .FirstOrDefault();
+
+            if (electedCrackedTarget is not null)
+            {
+                foreach (var slot in crackedClusterSlots)
+                {
+                    var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                    if (string.Equals(currentTarget, electedCrackedTarget.ContainerId, StringComparison.Ordinal)) continue;
+                    metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                    if (HasRegularSpace(electedCrackedTarget.ContainerId, meta, slot.Item.ItemId))
+                    {
+                        MovePlacement(slot, meta, electedCrackedTarget.ContainerId, $"Consolidated Cracked Clusters into {electedCrackedTarget.DisplayName}.");
                     }
                 }
             }

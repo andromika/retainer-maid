@@ -1127,6 +1127,65 @@ public sealed class IntelligentOrganizerPassRulesTests
         Assert.DoesNotContain(ClassificationTags.Protected, decision.Classification.Tags);
     }
 
+    [Fact]
+    public void CrackedClusters_ConsolidateTogetherOnEmptiestBetweenMarketStagingAndMateriaRetainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Cracked Novacluster", UiCategoryName = "Miscellany", IsUntradable = true, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Cracked Prismaticluster", UiCategoryName = "Miscellany", IsUntradable = true, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Cracked Dendrocluster", UiCategoryName = "Miscellany", IsUntradable = true, StackSize = 999 },
+            [10] = new() { ItemId = 10, Name = "Savage Aim Materia XII", UiCategoryName = "Materia", StackSize = 999 },
+            [20] = new() { ItemId = 20, Name = "Tradable Coat 1", UiCategoryName = "Body", IsEquippable = true, EquipLevel = 1 },
+            [21] = new() { ItemId = 21, Name = "Tradable Coat 2", UiCategoryName = "Body", IsEquippable = true, EquipLevel = 1 },
+            [22] = new() { ItemId = 22, Name = "Tradable Coat 3", UiCategoryName = "Body", IsEquippable = true, EquipLevel = 1 },
+        });
+
+        // retainer:1 is Market Staging with 3 coats (17 free); retainer:2 holds Materia with 1 stack (19 free -> emptier!).
+        // All 3 cracked clusters must land together on retainer:2 (the emptiest between Market Staging and Materia retainer).
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Market Staging", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 20),
+                MakeStack("retainer:1", 1, 21),
+                MakeStack("retainer:1", 2, 22),
+                MakeStack("retainer:1", 3, 1),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Materia Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 10),
+                MakeStack("retainer:2", 1, 2),
+            ], retainerId: 2),
+            MakeContainer("retainer:3", "Empty Other Retainer", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:3", 0, 3),
+            ], retainerId: 3),
+        ]);
+
+        var settings = new PlanningSettings { DefaultMaxUtilization = 1.0 };
+        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:1",
+            RoleName = "Market Staging",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            MaxUtilization = 1.0,
+            PreferredStorageGroups = [StorageGroup.MarketStaging],
+            PreferredDispositions = [ItemDisposition.PrepareForMarketBoard],
+        };
+        settings.RetainerRoles["retainer:2"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:2",
+            RoleName = "Materia",
+            Tier = StorageTier.Tier1_FreeRetainer,
+            MaxUtilization = 1.0,
+            PreferredStorageGroups = [StorageGroup.Materia],
+        };
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 1).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 2).TargetContainerId);
+        Assert.Equal("retainer:2", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, ItemDisposition action) => new()
     {
         ItemId = itemId,

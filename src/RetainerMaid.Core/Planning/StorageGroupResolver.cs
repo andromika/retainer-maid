@@ -205,6 +205,12 @@ public static class StorageGroupResolver
                 || ContainsAny(metadata.SearchCategoryName ?? string.Empty, "Materia")
                 || ContainsAny(metadata.Name ?? string.Empty, "Materia"));
 
+    public static bool IsCrackedCluster(ItemMetadata? metadata)
+        => metadata is not null
+            && metadata.Name.Contains("Cracked ", StringComparison.OrdinalIgnoreCase)
+            && (metadata.Name.Contains("Cluster", StringComparison.OrdinalIgnoreCase)
+                || metadata.Name.Contains("Crystal", StringComparison.OrdinalIgnoreCase));
+
     public static bool IsMagickedPrism(ItemMetadata? metadata)
         => metadata is not null
             && metadata.Name.Contains("Magicked Prism", StringComparison.OrdinalIgnoreCase);
