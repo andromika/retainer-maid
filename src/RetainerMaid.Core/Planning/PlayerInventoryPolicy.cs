@@ -45,7 +45,8 @@ public static class PlayerInventoryPolicy
 
     public static bool IsImmediateSalePlacement(PlannedItemPlacement placement)
         => placement.ChangeKind == PlannedChangeKind.PlannedNpcSale
-           || placement.Disposition == ItemDisposition.PrepareForNpcSale;
+           || placement.Disposition == ItemDisposition.PrepareForNpcSale
+           || placement.StageInInventory3Plus;
 
     public static bool IsImmediateSaleDisposition(DispositionDecision? decision)
         => decision?.Action == ItemDisposition.PrepareForNpcSale;

@@ -72,7 +72,7 @@ public sealed class CuratedArrangementRules
     [
         new("expired-invitations", "Expired Ceremony Invitations", [CuratedTarget.LastRetainer, CuratedTarget.PremiumSaddlebag, CuratedTarget.OldContentRetainer, CuratedTarget.LastPaidRetainer, CuratedTarget.DiscardReview]),
         new("invitations", "Non-expired Ceremony Invitations", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
-        new("rare-dyes", "Rare dyes", [CuratedTarget.Saddlebag, CuratedTarget.MainInventory]),
+        new("rare-dyes", "Rare dyes", [CuratedTarget.Saddlebag, CuratedTarget.FutureMarketRetainer, CuratedTarget.MainInventory]),
         new("dyes-glam", "Dyes and glamour supplies", [CuratedTarget.MainInventory, CuratedTarget.Saddlebag]),
         new("rng", "RNG redeemables", [CuratedTarget.Saddlebag, CuratedTarget.Retainer, CuratedTarget.PremiumSaddlebag]),
         new("gc-ticket", "Grand Company Teleport Tickets", [CuratedTarget.MainInventory]),
@@ -139,7 +139,9 @@ public sealed class CuratedArrangementRules
         var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony")
             || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
         var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
-        var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
+        var dye = Category("Dye")
+            || string.Equals(m.SearchCategoryName, "Dyes", StringComparison.OrdinalIgnoreCase)
+            || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
         var isTravelTicket = Has("Aetheryte Ticket", "Aetherite Ticket", "Teleport Ticket", "Teleportation Ticket");
         var isGcName = Has("Grand Company", "Twin Adder", "Immortal Flames", "Maelstrom");
         var gcTicket = isTravelTicket && isGcName;
@@ -294,8 +296,17 @@ public sealed class CuratedArrangementRules
             CuratedTarget.Retainer => retainers.Select(c => c.ContainerId),
             CuratedTarget.LastRetainer => retainers.TakeLast(1).Select(c => c.ContainerId),
             CuratedTarget.LastPaidRetainer => retainers.Where((c, i) => c.IsPaidRetainer ?? i >= 2).TakeLast(1).Select(c => c.ContainerId),
-            CuratedTarget.OldContentRetainer or CuratedTarget.FieldOperationsRetainer or CuratedTarget.FutureMarketRetainer
+            CuratedTarget.OldContentRetainer or CuratedTarget.FieldOperationsRetainer
                 => settings.Curated.RetainerTargets.TryGetValue(target, out var id) && retainers.Any(c => c.ContainerId == id) ? [id] : [],
+            CuratedTarget.FutureMarketRetainer
+                => settings.Curated.RetainerTargets.TryGetValue(target, out var marketId) && retainers.Any(c => c.ContainerId == marketId)
+                    ? [marketId]
+                    : retainers
+                        .Where(c => settings.RetainerRoles.TryGetValue(c.ContainerId, out var role)
+                            && (role.PreferredStorageGroups.Contains(StorageGroup.MarketStaging)
+                                || role.SecondaryStorageGroups.Contains(StorageGroup.MarketStaging)
+                                || role.PreferredDispositions.Contains(ItemDisposition.PrepareForMarketBoard)))
+                        .Select(c => c.ContainerId),
             _ => [],
         };
     }
