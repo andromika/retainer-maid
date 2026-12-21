@@ -10,6 +10,7 @@ using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Components;
@@ -66,8 +67,11 @@ public sealed class SettingsWindow
     private IReadOnlyDictionary<uint, UserItemOverride> _itemOverrides = new Dictionary<uint, UserItemOverride>();
     private IReadOnlyDictionary<string, StackLayoutOverride> _stackOverrides = new Dictionary<string, StackLayoutOverride>();
     private IReadOnlyDictionary<uint, ItemUsageProfile> _usageProfiles = new Dictionary<uint, ItemUsageProfile>();
+    private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
 
     private string? _selectedRoleContainerId;
+    private string? _curatedInfoRuleId;
+    private List<CuratedAffectedItem> _curatedInfoItems = [];
     private string _categorySearch = string.Empty;
     private int _newOffLimitsItemId;
     private string _customRuleName = string.Empty;
@@ -128,13 +132,15 @@ public sealed class SettingsWindow
         ReorganizationPlan? plan,
         IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
         IReadOnlyDictionary<string, StackLayoutOverride> stackOverrides,
-        IReadOnlyDictionary<uint, ItemUsageProfile> usageProfiles)
+        IReadOnlyDictionary<uint, ItemUsageProfile> usageProfiles,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions)
     {
         _state = state;
         _plan = plan;
         _itemOverrides = itemOverrides;
         _stackOverrides = stackOverrides;
         _usageProfiles = usageProfiles;
+        _dispositions = dispositions;
     }
 
     public void Draw()
@@ -558,7 +564,7 @@ public sealed class SettingsWindow
         if (!enabled) return;
         ImGui.TextWrapped("Rules run during intelligent organization. Targets are tried in order. You can reorder each rule's listed targets, but cannot add targets from other rules. Review actions never discard or sell automatically.");
         ImGui.TextWrapped("Market sale is a manual action. Market sale items are staged in main inventory.");
-        ImGui.TextWrapped("Confirm expired Ceremony Invitations from their item context menu. Confirmations clear when inventories are refreshed.");
+        ImGui.TextWrapped("Expired Ceremony Invitations are detected from the ceremony date on the item. If the date cannot be read, confirm the invitation from its item context menu. Confirmations clear when inventories are refreshed.");
         ImGui.TextWrapped("Green untradable gear is a possible dungeon candidate. Check the suggested GC turn-in in game.");
         var oldLevel = settings.OldContentMaxItemLevel;
         if (ImGui.InputInt("Old-content maximum item level", ref oldLevel))
@@ -581,6 +587,7 @@ public sealed class SettingsWindow
                     settings.RetainerTargets[target] = retainer.ContainerId;
         }
 
+        var iconPadding = new Vector2(2f * theme.Style.Scale, (2f * theme.Style.Scale) + 2f);
         foreach (var rule in CuratedArrangementRules.Definitions)
         {
             using var id = ImRaii.PushId(rule.Id);
@@ -588,9 +595,18 @@ public sealed class SettingsWindow
             var active = pref.Enabled;
             if (ImGui.Checkbox("##enabled", ref active)) pref.Enabled = active;
             ImGui.SameLine();
-            if (!ImGui.TreeNode(rule.Label)) continue;
+            var open = ImGui.TreeNode(rule.Label);
+            ImGui.SameLine();
+            if (MaidButton.Icon(FontAwesomeIcon.InfoCircle, theme, "info", "Show items affected by this rule", framePadding: iconPadding))
+            {
+                _curatedInfoRuleId = rule.Id;
+                _curatedInfoItems = CollectCuratedRuleItems(rule.Id);
+                ImGui.OpenPopup("##curatedRuleItems");
+            }
+            if (_curatedInfoRuleId == rule.Id)
+                DrawCuratedRulePopup(rule, theme);
+            if (!open) continue;
             var targets = CuratedArrangementRules.Targets(rule.Id, settings).ToList();
-            var iconPadding = new Vector2(2f * theme.Style.Scale, (2f * theme.Style.Scale) + 2f);
             for (var i = 0; i < targets.Count; i++)
             {
                 using var rowId = ImRaii.PushId(i);
@@ -640,6 +656,90 @@ public sealed class SettingsWindow
             ImGui.TreePop();
         }
     }
+
+    private List<CuratedAffectedItem> CollectCuratedRuleItems(string ruleId)
+    {
+        var result = new List<CuratedAffectedItem>();
+        var state = _state;
+        if (state is null) return result;
+        var stacks = state.Containers
+            .SelectMany(c => c.Snapshot.Items.Select(item => (Container: c.Snapshot, Item: item)))
+            .ToList();
+        if (stacks.Count == 0) return result;
+        var metadataById = _metadataService.GetItemMetadataBatch(stacks.Select(s => s.Item.ItemId).Distinct().ToList());
+        var levels = CuratedArrangementRules.HighestLevels(metadataById.Values);
+        var counts = stacks.GroupBy(s => s.Item.ItemId).ToDictionary(g => g.Key, g => g.Count());
+        foreach (var (container, item) in stacks)
+        {
+            if (!metadataById.TryGetValue(item.ItemId, out var meta)) continue;
+            var slotKey = OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex);
+            _dispositions.TryGetValue(slotKey, out var decision);
+            var ownedGlam = counts.GetValueOrDefault(item.ItemId) > 1
+                || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
+                || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+            var expiredInvitation = CuratedArrangementRules.IsInvitationExpired(
+                item,
+                meta,
+                DateTimeOffset.UtcNow,
+                _planningSettings.Curated.IsExpired(state.CharacterContentId, slotKey));
+            var match = CuratedArrangementRules.Match(
+                meta,
+                _planningSettings.Curated,
+                levels.Food,
+                levels.Medicine,
+                ownedGlam,
+                expiredInvitation);
+            if (match != ruleId) continue;
+            string? parsedDate = null;
+            if (meta.ItemId == CuratedArrangementRules.CeremonyInvitationItemId
+                && CuratedArrangementRules.TryGetCeremonyDate(item, out var ceremonyDate))
+                parsedDate = ceremonyDate.ToString("yyyy-MM-dd");
+            result.Add(new CuratedAffectedItem(meta.Name, item.Quantity, container.DisplayName, parsedDate));
+        }
+        return result.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Container, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private void DrawCuratedRulePopup(CuratedRuleDefinition rule, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var scale = theme.Style.Scale;
+        ImGui.SetNextWindowSize(new Vector2(380f * scale, 300f * scale), ImGuiCond.Appearing);
+        if (!ImGui.BeginPopup("##curatedRuleItems"))
+        {
+            _curatedInfoRuleId = null;
+            return;
+        }
+
+        try
+        {
+            _curatedInfoItems = CollectCuratedRuleItems(rule.Id);
+            ImGui.TextColored(p.TextPrimary, rule.Label);
+            ImGui.Separator();
+            if (_curatedInfoItems.Count == 0)
+            {
+                ImGui.TextColored(p.TextMuted, "No items in the current inventory match this rule.");
+                return;
+            }
+
+            ImGui.TextColored(p.TextMuted, $"{_curatedInfoItems.Count} stacks · {_curatedInfoItems.Sum(i => i.Quantity):N0} items");
+            using var list = ImRaii.Child("##curatedRuleItemList", new Vector2(0, 0), true);
+            if (!list) return;
+            foreach (var item in _curatedInfoItems)
+            {
+                ImGui.TextUnformatted($"{item.Name}  ×{item.Quantity}");
+                var details = item.CeremonyDate is null
+                    ? item.Container
+                    : $"  {item.Container}  ·  Ceremony date: {item.CeremonyDate}";
+                ImGui.TextColored(p.TextMuted, details);
+            }
+        }
+        finally
+        {
+            ImGui.EndPopup();
+        }
+    }
+
+    private sealed record CuratedAffectedItem(string Name, int Quantity, string Container, string? CeremonyDate = null);
 
     private static string CuratedTargetLabel(CuratedTarget target) => target switch
     {

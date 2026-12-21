@@ -67,6 +67,45 @@ public sealed class CuratedArrangementRules
         new("tokens", "Tokens and tickets", [CuratedTarget.PremiumSaddlebag, CuratedTarget.Saddlebag, CuratedTarget.LastRetainer]),
     ];
 
+    public const uint CeremonyInvitationItemId = 8699;
+
+    public static bool IsCeremonyInvitation(ItemMetadata metadata)
+    {
+        if (metadata.ItemId == CeremonyInvitationItemId) return true;
+        var n = metadata.Name;
+        return n.Contains("Ceremony Invitation", StringComparison.OrdinalIgnoreCase)
+            || n.Contains("Invitation to Ceremony", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Ceremony Invitation stores its ceremony date in the first materia slot:
+    // bits 0-4 = day, bits 5-8 = month, bits 9-15 = year offset from 2023.
+    // Fixture data from the local RetainerMaid inventory database confirms this
+    // packed layout for item 8699. Do not use generic timestamp guesses.
+    public const int CeremonyDateYearBase = 2023;
+
+    public static bool TryGetCeremonyDate(ItemStack stack, out DateTimeOffset date)
+    {
+        date = default;
+        if (stack.ItemId != CeremonyInvitationItemId || stack.MateriaIds.Length == 0) return false;
+
+        var packed = stack.MateriaIds[0];
+        var day = packed & 0x1F;
+        var month = (packed >> 5) & 0xF;
+        var year = (packed >> 9) + CeremonyDateYearBase;
+        if (month is < 1 or > 12 || day < 1) return false;
+        if (day > DateTime.DaysInMonth(year, month)) return false;
+
+        date = new DateTimeOffset(year, month, day, 0, 0, 0, TimeSpan.Zero);
+        return true;
+    }
+
+    public static bool IsInvitationExpired(ItemStack stack, ItemMetadata metadata, DateTimeOffset nowUtc, bool confirmedExpired = false)
+    {
+        if (!IsCeremonyInvitation(metadata)) return false;
+        if (TryGetCeremonyDate(stack, out var ceremonyDate)) return ceremonyDate.Date < nowUtc.UtcDateTime.Date;
+        return confirmedExpired;
+    }
+
     public static string? Match(ItemMetadata m, CuratedArrangementSettings settings, uint highestFood, uint highestMedicine,
         bool ownedOrRegistered, bool confirmedExpired = false)
     {

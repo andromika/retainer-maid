@@ -139,9 +139,10 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var ownedGlam = itemCounts.GetValueOrDefault(slot.Item.ItemId) > 1
                 || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
                 || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+            var expiredInvitation = itemMeta is not null && CuratedArrangementRules.IsInvitationExpired(
+                slot.Item, itemMeta, nowUtc, settings.Curated.IsExpired(state.CharacterContentId, slot.SlotKey));
             var curatedId = itemMeta is null ? null : CuratedArrangementRules.Match(
-                itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam,
-                settings.Curated.IsExpired(state.CharacterContentId, slot.SlotKey));
+                itemMeta, settings.Curated, levels.Food, levels.Medicine, ownedGlam, expiredInvitation);
             List<string>? curated = null;
             if (curatedId is not null && itemMeta is not null)
             {
