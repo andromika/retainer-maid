@@ -18,6 +18,7 @@ public sealed class InventoryGridCallbacks
     public required Action<string, string?> OnResolveAmbiguousOverride { get; init; }
     public required Action<uint, bool> OnSearchItem { get; init; }
     public Action<string, bool>? OnConfirmInvitationExpiry { get; init; }
+    public Func<ulong, string?>? ResolveCharacterName { get; init; }
 }
 
 /// <summary>
@@ -265,6 +266,9 @@ public static class InventoryItemCell
                         : names.GetValueOrDefault(cell.Placement.TargetContainerId, cell.Placement.TargetContainerId);
                 }
 
+                var signerName = cell.Stack.CrafterContentId != 0
+                    ? callbacks.ResolveCharacterName?.Invoke(cell.Stack.CrafterContentId)
+                    : null;
                 MaidTooltip.DrawItemTooltip(
                     theme,
                     assets,
@@ -278,7 +282,8 @@ public static class InventoryItemCell
                     cell.PriceEvaluation,
                     cell.Ownership,
                     cell.Disposition,
-                    cell.DisplayQuantity);
+                    cell.DisplayQuantity,
+                    signerName);
             }
 
             if (!organizerState.IsDragActive)

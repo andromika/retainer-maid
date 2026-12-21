@@ -32,7 +32,8 @@ public static class MaidTooltip
         MarketPriceEvaluation? priceEval = null,
         OwnershipAssessment? ownership = null,
         DispositionDecision? disposition = null,
-        int? consolidatedDisplayQuantity = null)
+        int? consolidatedDisplayQuantity = null,
+        string? signerName = null)
     {
         using var tip = ImRaii.Tooltip();
         if (!tip.Alive)
@@ -68,6 +69,25 @@ public static class MaidTooltip
         }
 
         MaidPanel.DrawLaceSeparator(theme);
+
+        if (meta?.ItemId == CuratedArrangementRules.CeremonyInvitationItemId)
+        {
+            if (CuratedArrangementRules.TryGetCeremonyDate(item, out var ceremonyDate))
+            {
+                var expired = ceremonyDate.Date < DateTimeOffset.UtcNow.UtcDateTime.Date;
+                ImGui.TextColored(expired ? MaidColors.StatusReview : MaidColors.StatusFresh,
+                    $"Ceremony date: {ceremonyDate:yyyy-MM-dd} ({(expired ? "expired" : "upcoming")})");
+            }
+            else
+            {
+                ImGui.TextColored(p.TextMuted, "Ceremony date: not found in item data");
+            }
+
+            if (!string.IsNullOrWhiteSpace(signerName))
+                ImGui.TextColored(p.TextSecondary, $"Signed by: {signerName}");
+            else if (item.CrafterContentId != 0)
+                ImGui.TextColored(p.TextMuted, $"Signed by: Unknown (Content ID {item.CrafterContentId})");
+        }
 
         // Location & Planned Destination
         ImGui.TextColored(p.TextSecondary, $"Current: {currentContainerName} ({item.SubContainerKey}:{item.SlotIndex})");

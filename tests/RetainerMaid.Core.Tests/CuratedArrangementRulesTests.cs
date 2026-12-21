@@ -37,6 +37,67 @@ public sealed class CuratedArrangementRulesTests
     }
 
     [Fact]
+    public void CeremonyInvitationDateComesFromFirstMateriaSlotFixture()
+    {
+        static ItemStack Stack(ushort[] materiaIds, uint itemId = 8699) => new()
+        {
+            ContainerId = "player",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = itemId,
+            Quantity = 1,
+            MateriaIds = materiaIds,
+        };
+
+        // Real Ceremony Invitation rows captured from the local RetainerMaid database.
+        Assert.True(CuratedArrangementRules.TryGetCeremonyDate(Stack([1706, 1275, 0, 0, 890]), out var a));
+        Assert.Equal(new DateTimeOffset(2026, 5, 10, 0, 0, 0, TimeSpan.Zero), a);
+        Assert.True(CuratedArrangementRules.TryGetCeremonyDate(Stack([1642, 91, 0, 0, 723]), out var d));
+        Assert.Equal(new DateTimeOffset(2026, 3, 10, 0, 0, 0, TimeSpan.Zero), d);
+        Assert.True(CuratedArrangementRules.TryGetCeremonyDate(Stack([1683, 3431, 0, 0, 0]), out var ring));
+        Assert.Equal(new DateTimeOffset(2026, 4, 19, 0, 0, 0, TimeSpan.Zero), ring);
+        Assert.True(CuratedArrangementRules.TryGetCeremonyDate(Stack([1698, 807, 0, 0, 872]), out var f));
+        Assert.Equal(new DateTimeOffset(2026, 5, 2, 0, 0, 0, TimeSpan.Zero), f);
+
+        // A non-invitation item is not decoded by this Ceremony Invitation decoder.
+        Assert.False(CuratedArrangementRules.TryGetCeremonyDate(Stack([1706, 1275, 0, 0, 890], 42), out _));
+
+        // Malformed packed date is rejected instead of falling back to another layout.
+        Assert.False(CuratedArrangementRules.TryGetCeremonyDate(Stack([0]), out _));
+        Assert.False(CuratedArrangementRules.TryGetCeremonyDate(Stack([(31 << 5) | 1]), out _));
+    }
+
+    [Fact]
+    public void CeremonyInvitationExpiryUsesPackedDateOnItem()
+    {
+        var settings = new CuratedArrangementSettings();
+        var meta = Meta("Ceremony Invitation");
+        var now = new DateTimeOffset(2026, 12, 21, 12, 0, 0, TimeSpan.Zero);
+        static ItemStack Stack(ushort packed, bool withDate = true) => new()
+        {
+            ContainerId = "player",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = 8699,
+            Quantity = 1,
+            MateriaIds = withDate ? [packed] : [],
+        };
+
+        var past = Stack((3 << 9) | (5 << 5) | 10);
+        var future = Stack((3 << 9) | (12 << 5) | 25);
+        Assert.True(CuratedArrangementRules.IsInvitationExpired(past, meta, now));
+        Assert.False(CuratedArrangementRules.IsInvitationExpired(future, meta, now));
+        Assert.Equal("expired-invitations", CuratedArrangementRules.Match(meta, settings, 600, 620, false,
+            CuratedArrangementRules.IsInvitationExpired(past, meta, now)));
+        Assert.Equal("invitations", CuratedArrangementRules.Match(meta, settings, 600, 620, false,
+            CuratedArrangementRules.IsInvitationExpired(future, meta, now)));
+
+        var noDate = Stack(0, withDate: false);
+        Assert.False(CuratedArrangementRules.IsInvitationExpired(noDate, meta, now));
+        Assert.True(CuratedArrangementRules.IsInvitationExpired(noDate, meta, now, confirmedExpired: true));
+    }
+
+    [Fact]
     public void TargetsStayInsideEachRulesListButCanBeReordered()
     {
         var settings = new CuratedArrangementSettings();

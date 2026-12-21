@@ -51,6 +51,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IPlayerState _playerState;
     private readonly ICondition _condition;
     private readonly IGameInventory _gameInventory;
+    private readonly IObjectTable _objectTable;
     private readonly IFramework _framework;
     private readonly IPluginLog _pluginLog;
 
@@ -138,6 +139,7 @@ public sealed class Plugin : IDalamudPlugin
         _playerState = playerState;
         _condition = condition;
         _gameInventory = gameInventory;
+        _objectTable = objectTable;
         _framework = framework;
         _pluginLog = pluginLog;
 
@@ -200,6 +202,7 @@ public sealed class Plugin : IDalamudPlugin
             OnResolveAmbiguousOverride = HandleResolveAmbiguousOverride,
             OnSearchItem = HandleSearchItem,
             OnConfirmInvitationExpiry = HandleInvitationExpiry,
+            ResolveCharacterName = ResolveCharacterName,
         };
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
@@ -973,7 +976,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _executionView.UpdatePlanContext(_latestState, _latestPlan);
         _sellingView.UpdateMarketContext(_latestState, _latestPlan, _latestPrices, _latestDispositions);
-        _settingsView.UpdateContext(_latestState, _latestPlan, _latestOverrides, _desiredLayout.Overrides, _latestUsageProfiles);
+        _settingsView.UpdateContext(_latestState, _latestPlan, _latestOverrides, _desiredLayout.Overrides, _latestUsageProfiles, _latestDispositions);
         RefreshAutomatedWindowView();
 
         if (!_npcSaleStateMachine.IsActive)
@@ -1004,6 +1007,21 @@ public sealed class Plugin : IDalamudPlugin
     {
         _organizerState.SearchItem(itemId, isHq);
         NavigateToSection(MaidNavSection.Organizer);
+    }
+
+    private unsafe string? ResolveCharacterName(ulong contentId)
+    {
+        if (contentId == 0) return null;
+        if (_playerState.IsLoaded && _playerState.ContentId == contentId)
+            return _playerState.CharacterName;
+
+        foreach (var obj in _objectTable.PlayerObjects)
+        {
+            var character = (FFXIVClientStructs.FFXIV.Client.Game.Character.Character*)obj.Address;
+            if (character != null && character->ContentId == contentId)
+                return obj.Name.ToString();
+        }
+        return null;
     }
 
     private void HandleInvitationExpiry(string slotKey, bool expired)
