@@ -59,7 +59,7 @@ public sealed class RetainerTemplateService
                     settings.RetainerRoles[r.ContainerId] = new RetainerRoleConfig
                     {
                         ContainerId = r.ContainerId,
-                        RoleName = i == 0 ? "Active & Market Staging" : (isPaid ? "Long-Term Archive" : "General Materials"),
+                        RoleName = i == 0 ? "Active & Market Staging" : (isPaid ? "Long-Term Archive" : string.Empty),
                         Tier = isPaid ? StorageTier.Tier2_PaidRetainer : StorageTier.Tier1_FreeRetainer,
                         Priority = (i + 1) * 10,
                         MaxUtilization = settings.DefaultMaxUtilization,

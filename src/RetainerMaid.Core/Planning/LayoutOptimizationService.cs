@@ -817,6 +817,15 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var outgoing = orderedPlacements.Count(p =>
                 string.Equals(p.SourceContainerId, meta.ContainerId, StringComparison.Ordinal)
                 && !string.Equals(p.TargetContainerId, meta.ContainerId, StringComparison.Ordinal));
+            var descriptor = meta.Type == ContainerType.Retainer
+                ? RetainerDescriptorService.ComputeDescriptor(
+                    meta.ContainerId,
+                    orderedPlacements
+                        .Where(p => string.Equals(p.TargetContainerId, meta.ContainerId, StringComparison.Ordinal))
+                        .Select(p => metadataById.GetValueOrDefault(p.OriginalStack.ItemId)),
+                    meta.Role,
+                    settings)
+                : null;
 
             return new PlannedContainerSummary
             {
@@ -832,6 +841,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 IncomingCount = incoming,
                 OutgoingCount = outgoing,
                 Freshness = entry.Freshness,
+                SuggestedDescriptor = descriptor,
             };
         }).ToList();
 
@@ -1511,6 +1521,84 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                         ? "Staged in Main Inventory (Inventory 3+) to store in Armoire."
                         : "Staged in Main Inventory (Inventory 3+) for NPC sale.";
                 MovePlacement(slot, meta, playerContainer.ContainerId, stageReason, stageInInventory3Plus: true);
+            }
+        }
+
+        // 7d. Consolidate other crafting material kinds into the retainer holding the most crafting materials
+        // whenever that primary materials retainer has enough space to fit the whole kind.
+        var craftingSlotsByContainer = new Dictionary<string, List<(SlotEntry Slot, ItemMetadata Meta, string KindKey)>>(StringComparer.Ordinal);
+        foreach (var slot in allSlots)
+        {
+            if (!metadataById.TryGetValue(slot.Item.ItemId, out var meta)) continue;
+            var group = StorageGroupResolver.Resolve(
+                slot.Item.ItemId,
+                meta.Name,
+                meta.UiCategoryName,
+                meta.IsEquippable,
+                settings.StorageGroups,
+                meta.SearchCategoryName,
+                meta.ExchangesForDyeableGear,
+                meta.IsNormalRaidNonDyeableExchange);
+            if (!IsCraftingMaterialItem(meta, group)) continue;
+
+            var targetId = placements[slot.SlotKey].TargetContainerId;
+            if (!containerMeta.TryGetValue(targetId, out var targetMeta) || targetMeta.Tier == StorageTier.Excluded) continue;
+
+            var kindKey = GetCategoryCohesionKey(meta, group) ?? NormalizeCategory(meta.UiCategoryName);
+            if (!craftingSlotsByContainer.TryGetValue(targetId, out var list))
+            {
+                list = [];
+                craftingSlotsByContainer[targetId] = list;
+            }
+            list.Add((slot, meta, kindKey));
+        }
+
+        var primaryMaterialsRetainer = containerMeta.Values
+            .Where(c => c.Tier != StorageTier.Excluded
+                && c.Type == ContainerType.Retainer
+                && !IsMarketStagingRetainer(c, settings)
+                && craftingSlotsByContainer.GetValueOrDefault(c.ContainerId)?.Count > 0)
+            .OrderByDescending(c => craftingSlotsByContainer[c.ContainerId].Count)
+            .ThenByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+            .ThenBy(c => c.Priority)
+            .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+            .FirstOrDefault();
+
+        if (primaryMaterialsRetainer is not null)
+        {
+            var primaryId = primaryMaterialsRetainer.ContainerId;
+            var outsideByKind = craftingSlotsByContainer
+                .Where(kv => !string.Equals(kv.Key, primaryId, StringComparison.Ordinal))
+                .SelectMany(kv => kv.Value)
+                .Where(x => !IsLockedSlot(x.Slot)
+                    && !PlayerInventoryPolicy.IsImmediateSalePlacement(placements[x.Slot.SlotKey])
+                    && (!curatedBySlotKey.TryGetValue(x.Slot.SlotKey, out var cur) || cur.Targets.Count == 0))
+                .GroupBy(x => x.KindKey, StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var kindGroup in outsideByKind)
+            {
+                var members = kindGroup.ToList();
+                var freeInPrimary = Math.Min(
+                    primaryMaterialsRetainer.EffectiveCapacity - plannedSlotsUsed[primaryId],
+                    primaryMaterialsRetainer.Capacity - plannedSlotsUsed[primaryId]);
+                if (freeInPrimary < members.Count)
+                {
+                    continue;
+                }
+
+                var hasUniqueConflict = members.Any(m => m.Meta.IsUnique && plannedUniqueItemIds[primaryId].Contains(m.Slot.Item.ItemId));
+                if (hasUniqueConflict)
+                {
+                    continue;
+                }
+
+                foreach (var member in members)
+                {
+                    MovePlacement(member.Slot, member.Meta, primaryId, $"Consolidated crafting materials into {primaryMaterialsRetainer.DisplayName}.");
+                }
             }
         }
 

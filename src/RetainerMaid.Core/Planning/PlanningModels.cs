@@ -132,6 +132,7 @@ public sealed class PlannedContainerSummary
     public required int IncomingCount { get; init; }
     public required int OutgoingCount { get; init; }
     public required SnapshotFreshness Freshness { get; init; }
+    public string? SuggestedDescriptor { get; init; }
 }
 
 public enum OrganizationPassStatus

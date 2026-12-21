@@ -1455,12 +1455,22 @@ public sealed class DesiredLayoutService
             var incoming = placements.Count(p => p.TargetContainerId == c.ContainerId && p.SourceContainerId != c.ContainerId);
             var outgoing = placements.Count(p => p.SourceContainerId == c.ContainerId && p.TargetContainerId != c.ContainerId);
             var absorbed = placements.Count(p => p.TargetContainerId == c.ContainerId && p.ConsolidateIntoSlotKey is not null);
+            var descriptor = c.Type == ContainerType.Retainer
+                ? RetainerDescriptorService.ComputeDescriptor(
+                    c.ContainerId,
+                    placements
+                        .Where(p => string.Equals(p.TargetContainerId, c.ContainerId, StringComparison.Ordinal))
+                        .Select(p => _metadataService?.GetItemMetadata(p.OriginalStack.ItemId)),
+                    _planningSettings.RetainerRoles.GetValueOrDefault(c.ContainerId),
+                    _planningSettings)
+                : null;
             return new PlannedContainerSummary
             {
                 ContainerId = c.ContainerId, DisplayName = c.DisplayName, Type = c.Type, Tier = tier,
                 IsAvailable = c.IsAvailable, Capacity = c.Capacity, EffectiveCapacity = effectiveCapacity,
                 OriginalOccupiedSlots = c.Items.Count, PlannedOccupiedSlots = placements.Count(p => p.TargetContainerId == c.ContainerId) - absorbed,
                 IncomingCount = incoming, OutgoingCount = outgoing, Freshness = entry.Freshness,
+                SuggestedDescriptor = descriptor,
             };
         }).ToList();
         var moved = placements.Where(p => p.SourceContainerId != p.TargetContainerId).ToList();

@@ -660,6 +660,80 @@ public sealed class IntelligentOrganizerPassRulesTests
         Assert.Equal("player:saddlebag", layout.Placements.Single(p => p.OriginalStack.ItemId == 3).TargetContainerId);
     }
 
+    [Fact]
+    public void RefinementPass_ConsolidatesOtherCraftingMaterialKindsIntoPrimaryMaterialsRetainerWhenSpaceAllows()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [1] = new() { ItemId = 1, Name = "Iron Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [2] = new() { ItemId = 2, Name = "Steel Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [3] = new() { ItemId = 3, Name = "Mythril Ingot", UiCategoryName = "Metal", IsCraftingIngredient = true, StackSize = 999 },
+            [4] = new() { ItemId = 4, Name = "Oak Lumber", UiCategoryName = "Lumber", IsCraftingIngredient = true, StackSize = 999 },
+            [5] = new() { ItemId = 5, Name = "Ash Lumber", UiCategoryName = "Lumber", IsCraftingIngredient = true, StackSize = 999 },
+        });
+
+        // retainer:1 holds 3 metals (most crafting materials) with plenty of space;
+        // retainer:2 holds 2 lumber -> Pass 7d consolidates lumber into retainer:1.
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:1", 0, 1),
+                MakeStack("retainer:1", 1, 2),
+                MakeStack("retainer:1", 2, 3),
+            ], retainerId: 1),
+            MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, now, [
+                MakeStack("retainer:2", 0, 4),
+                MakeStack("retainer:2", 1, 5),
+            ], retainerId: 2),
+        ]);
+
+        var layout = _planner.GenerateLayout(state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), new PlanningSettings(), now);
+
+        Assert.All(layout.Placements, p => Assert.Equal("retainer:1", p.TargetContainerId));
+        Assert.Equal("Crafting Materials", layout.Containers.Single(c => c.ContainerId == "retainer:1").SuggestedDescriptor);
+        Assert.Equal("Available Storage", layout.Containers.Single(c => c.ContainerId == "retainer:2").SuggestedDescriptor);
+    }
+
+    [Fact]
+    public void RetainerDescriptorService_ReplacesGeneralMaterialsWithContentsAndDesignations()
+    {
+        Assert.True(RetainerDescriptorService.IsGenericPlaceholderRoleName("General Materials", "Retainer 2"));
+        Assert.True(RetainerDescriptorService.IsGenericPlaceholderRoleName("", "Retainer 2"));
+        Assert.True(RetainerDescriptorService.IsGenericPlaceholderRoleName("Retainer 2", "Retainer 2"));
+        Assert.False(RetainerDescriptorService.IsGenericPlaceholderRoleName("Raid Vault", "Retainer 2"));
+
+        var settings = new PlanningSettings();
+        settings.Curated.RetainerTargets[CuratedTarget.FieldOperationsRetainer] = "retainer:3";
+
+        var totemDesc = RetainerDescriptorService.ComputeDescriptor(
+            "retainer:1",
+            [new ItemMetadata { ItemId = 1, Name = "Valigarmanda Totem", UiCategoryName = "Miscellany" }],
+            null,
+            settings);
+        Assert.Equal("Totems, Books & Coffers", totemDesc);
+
+        var fixtureDesc = RetainerDescriptorService.ComputeDescriptor(
+            "retainer:2",
+            [new ItemMetadata { ItemId = 2, Name = "Marble Flooring", UiCategoryName = "Flooring" }],
+            null,
+            settings);
+        Assert.Equal("Housing Fixtures", fixtureDesc);
+
+        var fieldOpsDesc = RetainerDescriptorService.ComputeDescriptor(
+            "retainer:3",
+            [new ItemMetadata { ItemId = 3, Name = "Protean Crystal", UiCategoryName = "Miscellany" }],
+            null,
+            settings);
+        Assert.Equal("Field Operations", fieldOpsDesc);
+
+        var marketMateriaDesc = RetainerDescriptorService.ComputeDescriptor(
+            "retainer:4",
+            [new ItemMetadata { ItemId = 4, Name = "Savage Aim Materia XII", UiCategoryName = "Materia" }],
+            new RetainerRoleConfig { ContainerId = "retainer:4", RoleName = "General Materials", PreferredStorageGroups = [StorageGroup.MarketStaging] },
+            settings);
+        Assert.Equal("Market Staging & Materia", marketMateriaDesc);
+    }
+
     private static DispositionDecision MakeDecision(uint itemId, ItemDisposition action) => new()
     {
         ItemId = itemId,

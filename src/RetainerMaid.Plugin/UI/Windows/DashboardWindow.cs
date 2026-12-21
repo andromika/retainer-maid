@@ -361,8 +361,14 @@ public sealed class DashboardWindow
         {
             var snap = entry.Snapshot;
             _planningSettings.RetainerRoles.TryGetValue(snap.ContainerId, out var role);
-            var label = role is not null && !string.IsNullOrWhiteSpace(role.RoleName) && !string.Equals(role.RoleName, snap.DisplayName, StringComparison.OrdinalIgnoreCase)
-                ? $"{snap.DisplayName} — {role.RoleName}"
+            var planSummary = _plan?.Layout.Containers.FirstOrDefault(c => string.Equals(c.ContainerId, snap.ContainerId, StringComparison.Ordinal));
+            var descriptor = role is not null && !RetainerDescriptorService.IsGenericPlaceholderRoleName(role.RoleName, snap.DisplayName)
+                ? role.RoleName
+                : snap.Type == ContainerType.Retainer
+                    ? planSummary?.SuggestedDescriptor
+                    : null;
+            var label = !string.IsNullOrWhiteSpace(descriptor)
+                ? $"{snap.DisplayName} — {descriptor}"
                 : snap.DisplayName;
 
             ImGui.TextColored(snap.IsAvailable ? p.TextPrimary : MaidColors.StatusUnavailable, label);

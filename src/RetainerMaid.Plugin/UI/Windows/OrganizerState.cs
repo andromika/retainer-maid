@@ -938,10 +938,18 @@ public sealed class OrganizerState
             var displayedOccupied = cells.Count(c => c.VisualKind == InventoryCellVisualKind.Occupied);
 
             string? displayRole = null;
-            if (role is not null && !string.IsNullOrWhiteSpace(role.RoleName)
-                && !string.Equals(role.RoleName, snap.DisplayName, StringComparison.OrdinalIgnoreCase))
+            if (role is not null && !RetainerDescriptorService.IsGenericPlaceholderRoleName(role.RoleName, snap.DisplayName))
             {
                 displayRole = role.RoleName;
+            }
+            else if (snap.Type == ContainerType.Retainer)
+            {
+                displayRole = summary?.SuggestedDescriptor
+                    ?? RetainerDescriptorService.ComputeDescriptor(
+                        snap.ContainerId,
+                        snap.Items.Select(i => _metadataService?.GetItemMetadata(i.ItemId)),
+                        role,
+                        _planningSettings);
             }
 
             result.Add(new ContainerGridViewModel
