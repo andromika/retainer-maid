@@ -16,8 +16,9 @@ namespace RetainerMaid.Plugin.UI.Components;
 public static class InventoryGrid
 {
     public static void DrawSourceGrid(ContainerGridViewModel container, OrganizerState state, MaidTheme theme,
-        MaidAssetProvider assets, InventoryGridCallbacks callbacks)
-        => DrawSubBlocks(container, state, [], theme, assets, callbacks);
+        MaidAssetProvider assets, InventoryGridCallbacks callbacks,
+        IReadOnlyList<ContainerGridViewModel>? editableTargets = null)
+        => DrawSubBlocks(container, state, editableTargets ?? [], theme, assets, callbacks);
 
     public static void DrawContainerCompartment(
         ContainerGridViewModel container,

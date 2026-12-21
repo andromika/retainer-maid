@@ -89,6 +89,11 @@ public sealed class PlannerWizardPanel
                 _suggestion = planner.SuggestWizardPlan(_goal, _groups, _retained);
         if (_suggestion is null) return;
         ImGui.TextWrapped($"{_suggestion.Destinations.Count} assigned stacks · {_suggestion.UnassignedKeys.Count} unassigned · {_suggestion.TrashReviewKeys.Count} potential trash stacks");
+        if (_goal != PlannerWizardGoal.ReviewTrash && _suggestion.UnassignedKeys.Count > 0)
+        {
+            ImGui.TextColored(MaidColors.StatusReview,
+                $"{_suggestion.UnassignedKeys.Count} leftover stack(s) could not fit and will be placed in the Planner's Decision Limbo Area to resolve.");
+        }
         if (_goal == PlannerWizardGoal.ReviewTrash)
         {
             var keys = _suggestion.TrashReviewKeys.ToHashSet(StringComparer.Ordinal);
@@ -102,7 +107,10 @@ public sealed class PlannerWizardPanel
                 ImGui.TextUnformatted($"{inventories.FirstOrDefault(c => c.ContainerId == group.Key)?.DisplayName ?? group.Key} · {group.Count()} stacks");
         if (MaidButton.Primary("Apply suggestions to draft", theme))
         {
-            var result = planner.ApplyPlannerAssignments(_suggestion.Destinations, DateTimeOffset.UtcNow);
+            var limboKeys = _goal != PlannerWizardGoal.ReviewTrash && _suggestion.UnassignedKeys.Count > 0
+                ? _suggestion.UnassignedKeys
+                : null;
+            var result = planner.ApplyPlannerAssignments(_suggestion.Destinations, DateTimeOffset.UtcNow, limboSlotKeys: limboKeys);
             state.SetFeedback(result.Message, !result.Accepted);
             if (result.Accepted) { publish(); IsOpen = false; _suggestion = null; }
         }

@@ -146,7 +146,7 @@ public sealed class OrganizerWindow
         }
 
         // 2. Status / Rejection / Ambiguity / Validation Banners
-        if (plan.IsComplete) DrawValidationAndFeedbackBanners(plan, theme);
+        DrawValidationAndFeedbackBanners(plan, theme);
         DrawPlanningProcessSummary(plan, theme);
 
         MaidPanel.DrawLaceSeparator(theme);
@@ -210,6 +210,8 @@ public sealed class OrganizerWindow
                 var editableTargets = _organizerState.GetContainers(includeReadOnlyContainers: false)
                     .Where(c => c.IsEditable)
                     .ToList();
+
+                DrawDecisionLimboArea(editableTargets, theme);
 
                 if (containers.Count == 0)
                 {
@@ -596,6 +598,11 @@ public sealed class OrganizerWindow
             }
         }
 
+        if (!plan.IsComplete)
+        {
+            return;
+        }
+
         // Surface snapshot-refresh identity ambiguities explicitly (Section 15)
         var ambiguousList = _desiredLayout.Overrides.Values.Where(o => o.IsAmbiguous).ToList();
         foreach (var amb in ambiguousList)
@@ -651,9 +658,59 @@ public sealed class OrganizerWindow
         ImGui.Spacing();
     }
 
+    private void DrawDecisionLimboArea(IReadOnlyList<ContainerGridViewModel> editableTargets, MaidTheme theme)
+    {
+        var limbo = _organizerState.GetDecisionLimboContainer();
+        if (limbo is null)
+        {
+            return;
+        }
+
+        var p = theme.Palette;
+        var s = theme.Style;
+        using (var borderCol = ImRaii.PushColor(ImGuiCol.Border, MaidColors.StatusReview))
+        using (var panel = MaidPanel.BeginSubtlePanel("##DecisionLimboArea", theme, Vector2.Zero, border: true))
+        {
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ExclamationTriangle,
+                MaidColors.StatusReview,
+                "Decision Limbo Area — Resolution Required");
+            ImGui.SameLine(0, 8f * s.Scale);
+            MaidBadge.Draw(
+                FontAwesomeIcon.HourglassHalf,
+                $"{limbo.DisplayedOccupiedSlots} stack(s) awaiting decision",
+                MaidColors.StatusReview,
+                theme,
+                "All leftover stacks must be resolved before the plan can be executed.");
+            ImGui.SameLine(0, 8f * s.Scale);
+            if (MaidButton.Small("Keep all in original inventories##limboKeepAll", theme))
+            {
+                var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
+                _organizerState.SetFeedback(result.Message, !result.Accepted);
+                if (result.Accepted) _publishDraft();
+            }
+
+            ImGui.TextColored(p.TextSecondary,
+                "These leftover items could not be allocated to the kept retainers. Drag them into a compartment below, or right-click to move or keep them in their original inventory.");
+            ImGui.Spacing();
+            InventoryGrid.DrawSourceGrid(limbo, _organizerState, theme, _assets, _gridCallbacks, editableTargets);
+        }
+
+        ImGui.Dummy(new Vector2(0, 6f * s.Scale));
+    }
+
     private static void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
     {
         var p = theme.Palette;
+        if (plan.HasUnresolvedLimbo)
+        {
+            using var limboPanel = MaidPanel.BeginSubtlePanel("##LimboSummaryBanner", theme, Vector2.Zero, border: true);
+            MaidIcon.DrawInline(
+                FontAwesomeIcon.ExclamationTriangle,
+                MaidColors.StatusReview,
+                $"Decision Limbo Area: {plan.DecisionLimboSlotKeys.Count} leftover stack(s) must be resolved before execution.");
+            return;
+        }
         if (!plan.IsComplete)
         {
             ImGui.TextColored(p.TextSecondary, $"Draft · {plan.UnassignedStackCount} stacks left to assign");
@@ -690,8 +747,14 @@ public sealed class OrganizerWindow
             .Select(x => (x.TargetContainerId, x.ChangeKind))
             .Distinct()
             .Count();
-        ImGui.TextColored(p.TextPrimary,
-            $"{(!plan.IsComplete ? $"Draft · {plan.UnassignedStackCount} stacks remaining" : plan.Validation.IsValid && plan.MoveGraph.IsFeasible ? "Plan ready" : "Review plan")} · {groupedActions} grouped actions");
+        var statusPrefix = plan.HasUnresolvedLimbo
+            ? $"Decision Limbo · {plan.DecisionLimboSlotKeys.Count} stack(s) to resolve"
+            : !plan.IsComplete
+                ? $"Draft · {plan.UnassignedStackCount} stacks remaining"
+                : plan.Validation.IsValid && plan.MoveGraph.IsFeasible
+                    ? "Plan ready"
+                    : "Review plan";
+        ImGui.TextColored(p.TextPrimary, $"{statusPrefix} · {groupedActions} grouped actions");
         ImGui.SameLine();
         if (plan.IsComplete) ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
 

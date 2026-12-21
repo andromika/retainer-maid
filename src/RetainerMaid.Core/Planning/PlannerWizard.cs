@@ -19,29 +19,41 @@ public static class PlannerWizard
         CharacterInventoryState state, IMetadataService metadata, PlanningSettings settings,
         IReadOnlyDictionary<string, DispositionDecision> decisions, IReadOnlyDictionary<string, StackLayoutOverride> overrides,
         PlannerWizardGoal goal, IReadOnlyDictionary<string, HashSet<StorageGroup>> groups,
-        IReadOnlySet<string>? retainedRetainers = null)
+        IReadOnlySet<string>? retainedRetainers = null,
+        IReadOnlySet<string>? gearsetLockedKeys = null)
     {
         var containers = state.Containers.Select(c => c.Snapshot)
             .Where(c => DesiredLayoutService.IsPlannerInventory(c, settings)).ToList();
         var targets = containers.Where(c => goal != PlannerWizardGoal.ReduceRetainers
             || c.Type != ContainerType.Retainer || retainedRetainers?.Contains(c.ContainerId) == true).ToList();
         var free = targets.ToDictionary(c => c.ContainerId, c => c.Capacity, StringComparer.Ordinal);
+        var armouryFree = targets.Where(c => c.Type == ContainerType.ArmouryChest).ToDictionary(
+            c => c.ContainerId,
+            _ => SlotLinearMapper.ArmouryCategories.ToDictionary(cat => cat.SubContainerKey, cat => cat.Capacity, StringComparer.Ordinal),
+            StringComparer.Ordinal);
         var unique = targets.ToDictionary(c => c.ContainerId, _ => new HashSet<uint>(), StringComparer.Ordinal);
         var destinations = new Dictionary<string, string>(StringComparer.Ordinal);
         var trash = new List<string>();
         var unassigned = new List<string>();
-        var stacks = containers.SelectMany(c => c.Items).Select(s => new
-        {
-            Stack = s, Key = OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
-            Meta = metadata.GetItemMetadata(s.ItemId),
-        }).OrderByDescending(s => overrides.GetValueOrDefault(s.Key)?.IsProtectedOverride == true).ToList();
+        var stacks = containers.SelectMany(c => c.Items
+            .Where(s => !(c.Type == ContainerType.ArmouryChest
+                && string.Equals(s.SubContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal)))
+            .Select(s => new
+            {
+                Stack = s, Key = OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex),
+                Meta = metadata.GetItemMetadata(s.ItemId),
+            }))
+            .OrderByDescending(s => overrides.GetValueOrDefault(s.Key)?.IsProtectedOverride == true
+                || gearsetLockedKeys?.Contains(s.Key) == true)
+            .ToList();
 
         if (goal == PlannerWizardGoal.Organize && groups.Values.All(g => g.Count == 0))
         {
             var locks = overrides.Where(kv => kv.Value.IsProtectedOverride == true)
                 .ToDictionary(kv => kv.Key, kv => kv.Value with { TargetContainerId = null, PreferredTargetLinearSlot = null }, StringComparer.Ordinal);
             var proposal = new LayoutOptimizationService().GenerateLayout(state, metadata, decisions,
-                new Dictionary<uint, UserItemOverride>(), settings, DateTimeOffset.UtcNow, stackOverrides: locks);
+                new Dictionary<uint, UserItemOverride>(), settings, DateTimeOffset.UtcNow,
+                stackOverrides: locks, gearsetLockedSlotKeys: gearsetLockedKeys);
             var eligible = containers.Select(c => c.ContainerId).ToHashSet(StringComparer.Ordinal);
             var proposed = proposal.Placements.Where(p => eligible.Contains(p.SourceContainerId) && eligible.Contains(p.TargetContainerId))
                 .ToDictionary(PlannedSlotLayout.KeyOf, p => p.TargetContainerId, StringComparer.Ordinal);
@@ -85,7 +97,8 @@ public static class PlannerWizard
             var decision = decisions.GetValueOrDefault(entry.Key);
             var group = StorageGroupResolver.Resolve(entry.Stack.ItemId, entry.Meta?.Name, entry.Meta?.UiCategoryName,
                 entry.Meta?.IsEquippable == true, settings.StorageGroups, entry.Meta?.SearchCategoryName);
-            var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true;
+            var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true
+                || gearsetLockedKeys?.Contains(entry.Key) == true;
             var curated = locked ? null : ResolveCurated(entry.Stack, entry.Key, entry.Meta, decision);
             var cohesionKey = LayoutOptimizationService.GetCategoryCohesionKey(entry.Meta, group);
             return new { entry.Stack, entry.Key, entry.Meta, Decision = decision, Group = group, Locked = locked, Curated = curated, CohesionKey = cohesionKey };
@@ -157,7 +170,11 @@ public static class PlannerWizard
                 (entry.Stack, entry.Key, entry.Meta, entry.Decision, entry.Group, entry.Locked, entry.Curated, entry.CohesionKey);
             if (decision?.Action == ItemDisposition.PrepareForNpcSale || decision?.Classification.HasTag(ClassificationTags.NpcTrashCandidate) == true)
                 trash.Add(key);
-            var candidates = targets.Where(c => free[c.ContainerId] > 0
+            var armourySubKey = SlotLinearMapper.ArmourySubKeyForItem(meta);
+            var candidates = targets.Where(c =>
+                (c.Type == ContainerType.ArmouryChest
+                    ? armourySubKey is not null && armouryFree[c.ContainerId].GetValueOrDefault(armourySubKey) > 0
+                    : free[c.ContainerId] > 0)
                 && (meta?.IsUnique != true || !unique[c.ContainerId].Contains(stack.ItemId))
                 && (!locked || c.ContainerId == stack.ContainerId)).ToList();
 
@@ -199,7 +216,10 @@ public static class PlannerWizard
                 continue;
             }
             destinations[key] = target.ContainerId;
-            free[target.ContainerId]--;
+            if (target.Type == ContainerType.ArmouryChest && armourySubKey is not null)
+                armouryFree[target.ContainerId][armourySubKey]--;
+            else
+                free[target.ContainerId]--;
             if (meta?.IsUnique == true) unique[target.ContainerId].Add(stack.ItemId);
         }
         return new(destinations, trash, unassigned);

@@ -186,5 +186,7 @@ public sealed class ReorganizationPlan
     public required MoveGraph MoveGraph { get; init; }
     public required PlanValidationResult Validation { get; init; }
     public int UnassignedStackCount { get; init; }
-    public bool IsComplete => UnassignedStackCount == 0;
+    public IReadOnlyList<string> DecisionLimboSlotKeys { get; init; } = [];
+    public bool HasUnresolvedLimbo => DecisionLimboSlotKeys.Count > 0;
+    public bool IsComplete => UnassignedStackCount == 0 && DecisionLimboSlotKeys.Count == 0;
 }

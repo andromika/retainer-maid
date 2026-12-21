@@ -33,7 +33,8 @@ public static class MaidTooltip
         OwnershipAssessment? ownership = null,
         DispositionDecision? disposition = null,
         int? consolidatedDisplayQuantity = null,
-        string? signerName = null)
+        string? signerName = null,
+        bool isGearsetLocked = false)
     {
         using var tip = ImRaii.Tooltip();
         if (!tip.Alive)
@@ -108,7 +109,7 @@ public static class MaidTooltip
         // Protection & User Override notices
         var gearsetEvidence = ownership?.Evidences
             .FirstOrDefault(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned);
-        if (gearsetEvidence is not null)
+        if (isGearsetLocked && gearsetEvidence is not null)
         {
             MaidIcon.DrawInline(
                 FontAwesomeIcon.Lock,
@@ -116,7 +117,7 @@ public static class MaidTooltip
                 FormatGearsetNotice(gearsetEvidence.Detail));
         }
 
-        var isUserProtected = gearsetEvidence is null
+        var isUserProtected = !isGearsetLocked
             && ((placement?.IsProtected == true)
                 || (stackOverride?.IsProtectedOverride == true));
         if (isUserProtected)

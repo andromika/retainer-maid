@@ -1483,7 +1483,7 @@ public sealed class Plugin : IDalamudPlugin
                     state.HomeWorld,
                     state.DataCenter,
                     now,
-                    forceRefresh: false,
+                    forceRefresh: true,
                     _disposeCts.Token).ConfigureAwait(false);
 
                 await _framework.RunOnFrameworkThread(() =>

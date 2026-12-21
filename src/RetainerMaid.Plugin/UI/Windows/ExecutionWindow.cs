@@ -262,6 +262,13 @@ public sealed class ExecutionWindow
             return;
         }
 
+        if (plan.HasUnresolvedLimbo)
+        {
+            ImGui.TextColored(MaidColors.StatusReview,
+                $"Decision Limbo Area · {plan.DecisionLimboSlotKeys.Count} leftover stack(s) must be resolved in the Planner before execution.");
+            return;
+        }
+
         if (!plan.IsComplete)
         {
             ImGui.TextColored(p.TextSecondary, $"Planner draft · {plan.UnassignedStackCount} stacks left to assign.");

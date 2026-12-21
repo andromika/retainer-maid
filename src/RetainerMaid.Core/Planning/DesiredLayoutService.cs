@@ -34,6 +34,7 @@ public sealed class DesiredLayoutService
     private PlanningSettings _planningSettings = new();
     private IReadOnlyDictionary<uint, ItemUsageProfile>? _usageProfiles;
     private HashSet<string> _gearsetLockedKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _limboSlotKeys = new(StringComparer.Ordinal);
     private ReorganizationPlan? _currentPlan;
 
     public DesiredLayoutService(
@@ -62,7 +63,7 @@ public sealed class DesiredLayoutService
     public PlannerWizardSuggestion? SuggestWizardPlan(PlannerWizardGoal goal,
         IReadOnlyDictionary<string, HashSet<StorageGroup>> groups, IReadOnlySet<string>? retainedRetainers)
         => _state is null || _metadataService is null ? null : PlannerWizard.Suggest(
-            _state, _metadataService, _planningSettings, _dispositions, _activeOverrides, goal, groups, retainedRetainers);
+            _state, _metadataService, _planningSettings, _dispositions, _activeOverrides, goal, groups, retainedRetainers, _gearsetLockedKeys);
 
     public static bool IsPlannerInventory(ContainerSnapshot container, PlanningSettings settings)
         => container.IsAvailable && IsWritableStorageType(container.Type)
@@ -71,7 +72,8 @@ public sealed class DesiredLayoutService
 
     /// <summary>Replaces the draft with explicit assignments after validating the whole selection.</summary>
     public DesiredLayoutEditResult ApplyPlannerAssignments(IReadOnlyDictionary<string, string> destinations, DateTimeOffset nowUtc,
-        IReadOnlyDictionary<string, int>? preferredSlots = null)
+        IReadOnlyDictionary<string, int>? preferredSlots = null,
+        IReadOnlyCollection<string>? limboSlotKeys = null)
     {
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
@@ -142,9 +144,24 @@ public sealed class DesiredLayoutService
             _activeOverrides[key] = ov with { TargetContainerId = null, PreferredTargetLinearSlot = null };
         foreach (var (key, target) in destinations)
             SetManualOverride(key, stacks[key], _metadataService.GetItemMetadata(stacks[key].ItemId), target, slots[key], nowUtc);
+        _limboSlotKeys.Clear();
+        if (limboSlotKeys is not null)
+        {
+            foreach (var key in limboSlotKeys)
+            {
+                if (stacks.ContainsKey(key) && !destinations.ContainsKey(key))
+                {
+                    _limboSlotKeys.Add(key);
+                }
+            }
+        }
         PersistOverrides(nowUtc);
         PersistManualOrder(nowUtc);
-        return DesiredLayoutEditResult.Ok("Updated the planner draft.", RecomputePlan(nowUtc, sortPlacements: false));
+        var updatedPlan = RecomputePlan(nowUtc, sortPlacements: false);
+        var message = updatedPlan.HasUnresolvedLimbo
+            ? $"Updated the planner draft. {updatedPlan.DecisionLimboSlotKeys.Count} leftover stack(s) placed in the Decision Limbo Area to resolve."
+            : "Updated the planner draft.";
+        return DesiredLayoutEditResult.Ok(message, updatedPlan);
     }
 
     public DesiredLayoutEditResult KeepRemainingInPlace(DateTimeOffset nowUtc)
@@ -194,6 +211,7 @@ public sealed class DesiredLayoutService
             _redoStack.Clear();
             _activeOverrides.Clear();
             _manualOrder.Clear();
+            _limboSlotKeys.Clear();
             _intelligentOrganizationEnabled = false;
         }
 
@@ -222,7 +240,7 @@ public sealed class DesiredLayoutService
         _itemOverrides = itemOverrides;
         _planningSettings = planningSettings;
         _usageProfiles = usageProfiles;
-        _gearsetLockedKeys = BuildGearsetLockedKeys(ownership);
+        _gearsetLockedKeys = BuildGearsetLockedKeys(state, ownership);
 
         if (_activeOverrides.Count > 0)
         {
@@ -323,7 +341,8 @@ public sealed class DesiredLayoutService
             }
 
             var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
-            if (IsStackProtected(key))
+            if (IsStackProtected(key)
+                && !(_limboSlotKeys.Contains(key) && string.Equals(targetContainerId, found.Container.ContainerId, StringComparison.Ordinal)))
             {
                 var name = meta?.Name ?? $"Item #{found.Stack.ItemId}";
                 return DesiredLayoutEditResult.Rejected(
@@ -896,9 +915,10 @@ public sealed class DesiredLayoutService
     public DesiredLayoutEditResult ResetToCurrentInventory(DateTimeOffset nowUtc, bool clearProtectionLocks = false)
     {
         var hasChanges = clearProtectionLocks
-            ? _activeOverrides.Count > 0 || _manualOrder.Count > 0
+            ? _activeOverrides.Count > 0 || _manualOrder.Count > 0 || _limboSlotKeys.Count > 0
             : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous)
-              || _manualOrder.Values.Any(list => list.Count > 0);
+              || _manualOrder.Values.Any(list => list.Count > 0)
+              || _limboSlotKeys.Count > 0;
 
         if (!hasChanges && !_intelligentOrganizationEnabled)
         {
@@ -1029,7 +1049,7 @@ public sealed class DesiredLayoutService
         or ContainerType.Retainer
         or ContainerType.ArmouryChest;
 
-    private static HashSet<string> BuildGearsetLockedKeys(OwnershipAnalysisResult? ownership)
+    private static HashSet<string> BuildGearsetLockedKeys(CharacterInventoryState state, OwnershipAnalysisResult? ownership)
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
         if (ownership is null)
@@ -1037,9 +1057,26 @@ public sealed class DesiredLayoutService
             return keys;
         }
 
+        // Only gearset items currently inside the Armoury Chest are locked.
+        // Gearset items located outside the Armoury Chest are exempt so they do not impede planning.
+        var armourySlotKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in state.Containers)
+        {
+            if (entry.Snapshot.Type != ContainerType.ArmouryChest)
+            {
+                continue;
+            }
+
+            foreach (var item in entry.Snapshot.Items)
+            {
+                armourySlotKeys.Add(OwnershipAssessment.MakeSlotKey(item.ContainerId, item.SubContainerKey, item.SlotIndex));
+            }
+        }
+
         foreach (var (key, assessment) in ownership.AssessmentsBySlotKey)
         {
-            if (assessment.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned))
+            if (armourySlotKeys.Contains(key)
+                && assessment.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned))
             {
                 keys.Add(key);
             }
@@ -1432,13 +1469,17 @@ public sealed class DesiredLayoutService
         }
 
         var assigned = layout.Placements.Select(PlannedSlotLayout.KeyOf).ToHashSet(StringComparer.Ordinal);
-        var unassigned = _state.Containers.Where(c => c.Snapshot.IsAvailable
+        var eligibleKeys = _state.Containers.Where(c => c.Snapshot.IsAvailable
                 && IsWritableStorageType(c.Snapshot.Type)
                 && (c.Snapshot.CapturedAtUtc.HasValue || c.Snapshot.Type == ContainerType.PlayerInventory)
                 && _planningSettings.RetainerRoles.GetValueOrDefault(c.Snapshot.ContainerId)?.ExcludedFromPlanning != true)
             .SelectMany(c => c.Snapshot.Items.Select(s => (Container: c.Snapshot, Stack: s)))
-            .Count(x => !(x.Container.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(x.Stack.SubContainerKey))
-                && !assigned.Contains(OwnershipAssessment.MakeSlotKey(x.Stack.ContainerId, x.Stack.SubContainerKey, x.Stack.SlotIndex)));
+            .Where(x => !(x.Container.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(x.Stack.SubContainerKey)))
+            .Select(x => OwnershipAssessment.MakeSlotKey(x.Stack.ContainerId, x.Stack.SubContainerKey, x.Stack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal);
+        _limboSlotKeys.RemoveWhere(k => !eligibleKeys.Contains(k) || assigned.Contains(k));
+        var unassigned = eligibleKeys.Count(k => !assigned.Contains(k));
+        var limboKeys = _limboSlotKeys.OrderBy(k => k, StringComparer.Ordinal).ToList();
         // Partial drafts cannot be validated against occupied source slots yet.
         var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout) : new MoveGraph { IsFeasible = true };
         var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions) : new PlanValidationResult();
@@ -1449,6 +1490,7 @@ public sealed class DesiredLayoutService
             MoveGraph = moveGraph,
             Validation = validation,
             UnassignedStackCount = unassigned,
+            DecisionLimboSlotKeys = limboKeys,
         };
         return _currentPlan;
     }
@@ -1564,6 +1606,7 @@ public sealed class DesiredLayoutService
     private void ClearManualOverrides(bool clearProtectionLocks, DateTimeOffset nowUtc)
     {
         _manualOrder.Clear();
+        _limboSlotKeys.Clear();
         if (clearProtectionLocks)
         {
             _activeOverrides.Clear();
@@ -1618,7 +1661,7 @@ public sealed class DesiredLayoutService
                 };
             }
         }
-        return new(overrides, CloneOrder(_manualOrder), _intelligentOrganizationEnabled);
+        return new(overrides, CloneOrder(_manualOrder), _intelligentOrganizationEnabled, new HashSet<string>(_limboSlotKeys, StringComparer.Ordinal));
     }
 
     private void RecordUndoSnapshot()
@@ -1641,6 +1684,9 @@ public sealed class DesiredLayoutService
         {
             _manualOrder[k] = v.ToList();
         }
+
+        _limboSlotKeys.Clear();
+        _limboSlotKeys.UnionWith(snapshot.LimboSlotKeys);
     }
 
     private static Dictionary<string, StackLayoutOverride> CloneOverrides(IReadOnlyDictionary<string, StackLayoutOverride> source)
@@ -1682,7 +1728,8 @@ public sealed class DesiredLayoutService
     private sealed record LayoutEditSnapshot(
         Dictionary<string, StackLayoutOverride> Overrides,
         Dictionary<string, List<string>> Order,
-        bool IntelligentOrganizationEnabled);
+        bool IntelligentOrganizationEnabled,
+        HashSet<string> LimboSlotKeys);
 
     private static Dictionary<string, (ContainerSnapshot Container, ItemStack Stack)> BuildSlotLookup(CharacterInventoryState state)
     {

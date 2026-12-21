@@ -285,7 +285,8 @@ public static class InventoryItemCell
                     cell.Ownership,
                     cell.Disposition,
                     cell.DisplayQuantity,
-                    signerName);
+                    signerName,
+                    cell.IsLocked);
             }
 
             if (!organizerState.IsDragActive)
@@ -401,6 +402,15 @@ public static class InventoryItemCell
                         callbacks.OnDropStacks(targetKeys, target.ContainerId, null);
                     }
                 }
+            }
+        }
+
+        if (container.ContainerId == OrganizerState.DecisionLimboContainerId && !cell.IsLocked)
+        {
+            var origName = organizerState.ContainerDisplayNames.GetValueOrDefault(cell.Stack.ContainerId, cell.Stack.ContainerId);
+            if (ImGui.MenuItem($"Keep in original inventory ({origName})"))
+            {
+                callbacks.OnDropStacks([cell.OriginSlotKey], cell.Stack.ContainerId, null);
             }
         }
 

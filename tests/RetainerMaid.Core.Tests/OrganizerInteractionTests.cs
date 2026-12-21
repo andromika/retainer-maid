@@ -726,6 +726,138 @@ public sealed class OrganizerInteractionTests : IDisposable
         [104] = new() { ItemId = 104, Name = "Protected Helm", StackSize = 1, IsEquippable = true, UiCategoryName = "ZZZ", SortCategoryId = 3 },
     });
 
+    [Fact]
+    public void ReduceRetainers_GearsetItemOutsideArmouryChest_IsExemptAndMovesCleanly()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [200] = new() { ItemId = 200, Name = "Paladin Sword", StackSize = 1, IsEquippable = true, UiCategoryName = "Gladiator's Arm" },
+            [201] = new() { ItemId = 201, Name = "Backup Sword", StackSize = 1, IsEquippable = true, UiCategoryName = "Gladiator's Arm" },
+        });
+
+        var armouryId = "player:armoury";
+        var armouryStack = MakeStack(armouryId, SlotLinearMapper.ArmouryMainHandKey, 0, 200, 1, identityKey: "gear:200:0");
+        var retainerStack = MakeStack("retainer:3", "RetainerPage1", 0, 201, 1, identityKey: "gear:201:0");
+        var armouryKey = OwnershipAssessment.MakeSlotKey(armouryId, SlotLinearMapper.ArmouryMainHandKey, 0);
+        var retainerKey = OwnershipAssessment.MakeSlotKey("retainer:3", "RetainerPage1", 0);
+
+        var state = MakeState(now, [
+            MakeContainer(armouryId, "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, [armouryStack]),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 4, now, [], 1),
+            MakeContainer("retainer:2", "Two", ContainerType.Retainer, 4, now, [], 2),
+            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 4, now, [retainerStack], 3),
+        ]);
+
+        var ownership = new OwnershipAnalysisResult
+        {
+            GearsetsLoaded = true,
+            AssessmentsBySlotKey = new Dictionary<string, OwnershipAssessment>
+            {
+                [armouryKey] = new()
+                {
+                    ItemId = 200,
+                    IdentityKey = armouryStack.IdentityKey,
+                    OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified,
+                    Flags = OwnershipFlags.Protected | OwnershipFlags.AlreadyOwned,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Gearset, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Member of gearset(s): PLD.")],
+                },
+                [retainerKey] = new()
+                {
+                    ItemId = 201,
+                    IdentityKey = retainerStack.IdentityKey,
+                    OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified,
+                    Flags = OwnershipFlags.Protected | OwnershipFlags.AlreadyOwned,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Gearset, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Member of gearset(s): PLD.")],
+                },
+            },
+        };
+
+        var service = new DesiredLayoutService();
+        service.SynchronizeState(state, metadata, new Dictionary<string, DispositionDecision>(), EmptyItemOverrides(), new PlanningSettings(), now, ownership: ownership);
+
+        // Gearset item in Armoury Chest remains locked against manual moves.
+        var lockedMove = service.TryMoveStacks([armouryKey], "retainer:1", null, now);
+        Assert.False(lockedMove.Accepted);
+
+        // Gearset item outside Armoury Chest is exempt from locking and moves cleanly.
+        var suggestion = service.SuggestWizardPlan(
+            PlannerWizardGoal.ReduceRetainers,
+            new Dictionary<string, HashSet<StorageGroup>>(),
+            new HashSet<string> { "retainer:1", "retainer:2" });
+        Assert.NotNull(suggestion);
+        Assert.Empty(suggestion!.UnassignedKeys);
+        Assert.Equal(armouryId, suggestion.Destinations[armouryKey]);
+        Assert.NotEqual("retainer:3", suggestion.Destinations[retainerKey]);
+
+        var applied = service.ApplyPlannerAssignments(suggestion.Destinations, now);
+        Assert.True(applied.Accepted, applied.Message);
+        Assert.True(applied.UpdatedPlan!.IsComplete);
+        Assert.False(applied.UpdatedPlan.HasUnresolvedLimbo);
+    }
+
+    [Fact]
+    public void ReduceRetainers_WithLeftovers_PopulatesDecisionLimboArea_UntilResolved()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [100] = new() { ItemId = 100, Name = "Iron Ore", StackSize = 999, UiCategoryName = "Stone" },
+            [101] = new() { ItemId = 101, Name = "Copper Ore", StackSize = 999, UiCategoryName = "Stone" },
+            [102] = new() { ItemId = 102, Name = "Silver Ore", StackSize = 999, UiCategoryName = "Stone" },
+            [103] = new() { ItemId = 103, Name = "Gold Ore", StackSize = 999, UiCategoryName = "Stone" },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, SlotLinearMapper.ArmouryTotalSlots, now, []),
+            MakeContainer("retainer:1", "One", ContainerType.Retainer, 1, now, [MakeStack("retainer:1", "RetainerPage1", 0, 100, 10)], 1),
+            MakeContainer("retainer:2", "Two", ContainerType.Retainer, 1, now, [MakeStack("retainer:2", "RetainerPage1", 0, 101, 10)], 2),
+            MakeContainer("retainer:3", "Three", ContainerType.Retainer, 2, now, [
+                MakeStack("retainer:3", "RetainerPage1", 0, 102, 10),
+                MakeStack("retainer:3", "RetainerPage1", 1, 103, 10),
+            ], 3),
+        ]);
+
+        var service = new DesiredLayoutService();
+        service.SynchronizeState(state, metadata, new Dictionary<string, DispositionDecision>(), EmptyItemOverrides(), new PlanningSettings(), now);
+
+        var suggestion = service.SuggestWizardPlan(
+            PlannerWizardGoal.ReduceRetainers,
+            new Dictionary<string, HashSet<StorageGroup>>(),
+            new HashSet<string> { "retainer:1", "retainer:2" });
+        Assert.NotNull(suggestion);
+        // Non-equipment leftovers must NOT spill into Armoury Chest; they must go to UnassignedKeys (Decision Limbo).
+        Assert.Equal(2, suggestion!.UnassignedKeys.Count);
+        Assert.DoesNotContain("player:armoury", suggestion.Destinations.Values);
+
+        var applied = service.ApplyPlannerAssignments(suggestion.Destinations, now, limboSlotKeys: suggestion.UnassignedKeys);
+        Assert.True(applied.Accepted, applied.Message);
+        Assert.True(applied.UpdatedPlan!.HasUnresolvedLimbo);
+        Assert.False(applied.UpdatedPlan.IsComplete);
+        Assert.Equal(2, applied.UpdatedPlan.DecisionLimboSlotKeys.Count);
+
+        // Resolving one limbo item removes it from Decision Limbo while keeping the other unresolved.
+        var firstLimboKey = applied.UpdatedPlan.DecisionLimboSlotKeys[0];
+        var resolvedOne = service.TryMoveStacks([firstLimboKey], "retainer:3", null, now);
+        Assert.True(resolvedOne.Accepted, resolvedOne.Message);
+        Assert.Single(resolvedOne.UpdatedPlan!.DecisionLimboSlotKeys);
+        Assert.True(resolvedOne.UpdatedPlan.HasUnresolvedLimbo);
+
+        // Undo restores the resolved item back into Decision Limbo.
+        var undone = service.Undo(now);
+        Assert.True(undone.Accepted);
+        Assert.Equal(2, undone.UpdatedPlan!.DecisionLimboSlotKeys.Count);
+
+        // Resolving all remaining items clears Decision Limbo and completes the plan.
+        var resolvedAll = service.KeepRemainingInPlace(now);
+        Assert.True(resolvedAll.Accepted, resolvedAll.Message);
+        Assert.False(resolvedAll.UpdatedPlan!.HasUnresolvedLimbo);
+        Assert.Empty(resolvedAll.UpdatedPlan.DecisionLimboSlotKeys);
+        Assert.True(resolvedAll.UpdatedPlan.IsComplete);
+    }
+
     private static IReadOnlyDictionary<uint, UserItemOverride> EmptyItemOverrides()
         => new Dictionary<uint, UserItemOverride>();
 

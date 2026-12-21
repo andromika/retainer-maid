@@ -207,8 +207,12 @@ public sealed class OrganizerState
     private IReadOnlyDictionary<string, StackLayoutOverride> _stackOverrides = new Dictionary<string, StackLayoutOverride>();
     private PlanningSettings _planningSettings = new();
 
+    public const string DecisionLimboContainerId = "__decision_limbo__";
+
     private List<ContainerGridViewModel> _cachedContainers = [];
     private List<ContainerGridViewModel>? _sourceContainers;
+    private ContainerGridViewModel? _limboContainer;
+    private bool _limboDirty = true;
     private Dictionary<string, ContainerGridViewModel> _cachedById = new(StringComparer.Ordinal);
     private Dictionary<string, string> _containerDisplayNames = new(StringComparer.Ordinal);
 
@@ -411,7 +415,7 @@ public sealed class OrganizerState
         LastFeedbackIsError = isError;
     }
 
-    public void MarkDirty() { _dirty = true; _sourceContainers = null; }
+    public void MarkDirty() { _dirty = true; _sourceContainers = null; _limboDirty = true; _limboContainer = null; }
 
     public void UpdateData(
         CharacterInventoryState? state,
@@ -446,6 +450,8 @@ public sealed class OrganizerState
         _planningSettings = planningSettings;
         _dirty = true;
         _sourceContainers = null;
+        _limboDirty = true;
+        _limboContainer = null;
 
         if (state is not null)
         {
@@ -550,7 +556,10 @@ public sealed class OrganizerState
         {
             // Collect all currently selected draggable slot keys across containers
             EnsureRebuilt();
-            var draggableSelected = _cachedContainers.Concat(GetUnassignedContainers())
+            var allSources = _cachedContainers.Concat(GetUnassignedContainers());
+            var limbo = GetDecisionLimboContainer();
+            if (limbo is not null) allSources = allSources.Append(limbo);
+            var draggableSelected = allSources
                 .SelectMany(c => c.Cells)
                 .Where(c => c.IsDraggable && !string.IsNullOrWhiteSpace(c.OriginSlotKey) && SelectedSlotKeys.Contains(c.OriginSlotKey!))
                 .Select(c => c.OriginSlotKey!)
@@ -578,7 +587,10 @@ public sealed class OrganizerState
 
         EnsureRebuilt();
         var firstKey = DraggingSlotKeys[0];
-        return _cachedContainers.Concat(GetUnassignedContainers())
+        var allSources = _cachedContainers.Concat(GetUnassignedContainers());
+        var limbo = GetDecisionLimboContainer();
+        if (limbo is not null) allSources = allSources.Append(limbo);
+        return allSources
             .SelectMany(c => c.Cells)
             .FirstOrDefault(c => string.Equals(c.OriginSlotKey, firstKey, StringComparison.Ordinal));
     }
@@ -630,6 +642,87 @@ public sealed class OrganizerState
             });
         }
         return _sourceContainers;
+    }
+
+    public ContainerGridViewModel? GetDecisionLimboContainer()
+    {
+        if (!_limboDirty) return _limboContainer;
+        _limboDirty = false;
+        _limboContainer = null;
+
+        if (_state is null || _metadataService is null || _plan is null || !_plan.HasUnresolvedLimbo)
+            return null;
+
+        var limboSet = _plan.DecisionLimboSlotKeys.ToHashSet(StringComparer.Ordinal);
+        var assigned = _plan.Layout.Placements.Select(PlannedSlotLayout.KeyOf).ToHashSet(StringComparer.Ordinal);
+        var limboStacks = new List<(string Key, ItemStack Stack)>();
+        foreach (var entry in _state.Containers)
+        {
+            foreach (var stack in entry.Snapshot.Items)
+            {
+                var key = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
+                if (limboSet.Contains(key) && !assigned.Contains(key))
+                {
+                    limboStacks.Add((key, stack));
+                }
+            }
+        }
+
+        if (limboStacks.Count == 0)
+            return null;
+
+        const int columns = 10;
+        var rows = (limboStacks.Count + columns - 1) / columns;
+        var cells = new List<InventoryCellViewModel>(limboStacks.Count);
+        for (var i = 0; i < limboStacks.Count; i++)
+        {
+            var (key, stack) = limboStacks[i];
+            cells.Add(BuildOccupiedCell(
+                i,
+                stack.SubContainerKey,
+                stack.SlotIndex,
+                key,
+                stack,
+                stack.Quantity,
+                null,
+                InventoryCellVisualKind.Occupied,
+                isEditableContainer: true));
+        }
+
+        _limboContainer = new ContainerGridViewModel
+        {
+            ContainerId = DecisionLimboContainerId,
+            DisplayName = "Decision Limbo Area",
+            Type = ContainerType.Unknown,
+            Tier = StorageTier.Excluded,
+            Freshness = SnapshotFreshness.Fresh,
+            IsAvailable = true,
+            IsEditable = false,
+            IsReadOnlyType = false,
+            Capacity = cells.Count,
+            EffectiveCapacity = cells.Count,
+            OriginalOccupiedSlots = cells.Count,
+            PlannedOccupiedSlots = cells.Count,
+            DisplayedOccupiedSlots = cells.Count,
+            IncomingCount = 0,
+            OutgoingCount = 0,
+            MatchingItemCount = cells.Count(c => c.MatchesActiveFilter),
+            ProtectedItemCount = cells.Count(c => c.IsProtected),
+            PreferredBlocksPerRow = 1,
+            Blocks =
+            [
+                new ContainerSubBlockGeometry
+                {
+                    BlockLabel = $"Awaiting decision ({cells.Count})",
+                    Columns = columns,
+                    Rows = rows,
+                    StartLinearSlot = 0,
+                    SlotCount = cells.Count,
+                },
+            ],
+            Cells = cells,
+        };
+        return _limboContainer;
     }
 
     public ContainerGridViewModel? GetContainer(string containerId)
@@ -990,7 +1083,10 @@ public sealed class OrganizerState
         _stackOverrides.TryGetValue(originKey, out var stackOv);
         _itemOverrides.TryGetValue(stack.ItemId, out var itemOv);
 
-        var isGearsetLocked = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+        var isInArmouryChest = _containerTypes.TryGetValue(stack.ContainerId, out var stackContainerType)
+            && stackContainerType == ContainerType.ArmouryChest;
+        var isGearsetLocked = isInArmouryChest
+            && ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
 
         // User protection is explicit stack protection. System safety classifications and gearset locks do not use the blue user-protection highlight.
         var isProtected = !isGearsetLocked
