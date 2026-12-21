@@ -19,6 +19,11 @@ public sealed class CuratedArrangementRulesTests
         Assert.Equal("invitations", Match(Meta("Ceremony Invitation")));
         Assert.Equal("expired-invitations", CuratedArrangementRules.Match(Meta("Ceremony Invitation"), settings, 600, 620, false, true));
         Assert.Equal("gc-ticket", Match(Meta("Grand Company Teleport Ticket", "Miscellany")));
+        Assert.Equal("gc-ticket", Match(Meta("Grand Company Aetheryte Ticket", "Miscellany")));
+        Assert.Equal("gc-ticket", Match(Meta("Twin Adder Aetheryte Ticket", "Miscellany")));
+        Assert.Equal("gc-ticket", Match(Meta("Immortal Flames Aetheryte Ticket", "Miscellany")));
+        Assert.Equal("gc-ticket", Match(Meta("Maelstrom Aetheryte Ticket", "Miscellany")));
+        Assert.Equal("tokens", Match(Meta("Twin Adder Token", "Miscellany")));
         Assert.Equal("rare-dyes", Match(Meta("Metallic Gold Dye", "Dye", rarity: 2)));
         Assert.Equal("dyes-glam", Match(Meta("Terebinth")));
         Assert.Equal("dyes-glam", Match(Meta("Wide Spectrum Dye", "Dye")));

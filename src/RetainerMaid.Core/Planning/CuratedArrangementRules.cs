@@ -117,7 +117,8 @@ public sealed class CuratedArrangementRules
             || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
         var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
         var dye = Category("Dye") || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
-        var gcTicket = Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket");
+        var gcTicket = Has("Grand Company Teleport Ticket", "Grand Company Aetheryte Ticket")
+            || (Has("Aetheryte Ticket", "Aetherite Ticket", "Teleport Ticket") && Has("Twin Adder", "Immortal Flames", "Maelstrom"));
         var accessory = Category("Earrings") || Category("Ring") || Category("Necklace") || Category("Bracelets");
         var oldMedicine = Has("Tincture", "Gemdraught") && m.ItemLevel > 0 && m.ItemLevel <= settings.OldContentMaxItemLevel;
         foreach (var rule in Definitions)
