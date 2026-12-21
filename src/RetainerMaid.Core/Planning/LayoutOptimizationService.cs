@@ -27,7 +27,7 @@ public interface ILayoutOptimizationService
 public sealed class LayoutOptimizationService : ILayoutOptimizationService
 {
     private static readonly InventoryHeuristicEngine HeuristicEngine = InventoryHeuristicEngine.CreateDefault();
-    public const int TotalOrganizationPasses = 7;
+    public const int TotalOrganizationPasses = 8;
 
     public ProposedLayout GenerateLayout(
         CharacterInventoryState state,
@@ -776,9 +776,33 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             ? $"Tight crafting-material space: flagged {craftingPruningCandidates.Count} low-value material(s) to consider pruning."
             : "Crafting material space is healthy across retainers.");
 
-        // Pass 7: A new proposal sorts and groups placements once. Later recomputes keep
+        // Pass 7: Final Refinement & Curated Enforcement
+        BeginPass(7, "Final Refinement & Curated Enforcement", "Enforcing curated rules, consolidating Eureka/Occult, and staging GC/NPC/Armoire items...");
+        var refinementMoves = RunFinalRefinementPass(
+            state,
+            allSlots,
+            placements,
+            metadataById,
+            dispositions,
+            overrides,
+            stackOverrides,
+            containerMeta,
+            settings,
+            levels,
+            itemCounts,
+            curatedTargets,
+            gearsetLockedKeys,
+            plannedSlotsUsed,
+            plannedImmediateSaleSlots,
+            plannedUniqueItemIds,
+            nowUtc);
+        CompletePass(7, "Final Refinement & Curated Enforcement", refinementMoves > 0
+            ? $"Refined {refinementMoves} placement(s) for curated priority, Eureka/Occult consolidation, and Inventory 3+ staging."
+            : "All refined constraints already satisfied.");
+
+        // Pass 8: A new proposal sorts and groups placements once. Later recomputes keep
         // the current order so manual moves, undo/redo and refreshes never re-sort.
-        BeginPass(7, "In-Container Grouping & Sort", sortPlacements ? "Grouping and sorting slots inside each container..." : "Finalizing container summaries...");
+        BeginPass(8, "In-Container Grouping & Sort", sortPlacements ? "Grouping and sorting slots inside each container..." : "Finalizing container summaries...");
         var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
         var orderedPlacements = sortPlacements
             ? SortAndGroupPlacements(rawPlacements, metadataById, containerMeta)
@@ -824,7 +848,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             .Distinct(StringComparer.Ordinal)
             .Count(id => containerMeta.TryGetValue(id, out var m) && m.Type == ContainerType.Retainer);
 
-        CompletePass(7, "In-Container Grouping & Sort", $"Completed plan: {physicalMoves} move(s), {consolidationOps} consolidation(s), {touchedRetainerIds} retainer visit(s).");
+        CompletePass(8, "In-Container Grouping & Sort", $"Completed plan: {physicalMoves} move(s), {consolidationOps} consolidation(s), {touchedRetainerIds} retainer visit(s).");
 
         return new ProposedLayout
         {
@@ -1160,6 +1184,338 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         => !StorageGroupResolver.IsMarketPriorityCurrencyItem(metadata)
             && (storageGroup == StorageGroup.FieldOperations
                 || !ItemTradeability.CanSellOnMarket(stack, metadata));
+
+    private static int RunFinalRefinementPass(
+        CharacterInventoryState state,
+        List<SlotEntry> allSlots,
+        Dictionary<string, PlannedItemPlacement> placements,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides,
+        Dictionary<string, ContainerMeta> containerMeta,
+        PlanningSettings settings,
+        (uint Food, uint Medicine) levels,
+        Dictionary<uint, int> itemCounts,
+        Dictionary<CuratedTarget, List<string>> curatedTargets,
+        IReadOnlySet<string> gearsetLockedKeys,
+        Dictionary<string, int> plannedSlotsUsed,
+        Dictionary<string, int> plannedImmediateSaleSlots,
+        Dictionary<string, HashSet<uint>> plannedUniqueItemIds,
+        DateTimeOffset nowUtc)
+    {
+        var moves = 0;
+
+        bool IsLockedSlot(SlotEntry slot)
+        {
+            if (gearsetLockedKeys.Contains(slot.SlotKey)) return true;
+            if (containerMeta[slot.Entry.Snapshot.ContainerId].Tier == StorageTier.Excluded) return true;
+            if (containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest) return true;
+            if (stackOverrides is not null && stackOverrides.TryGetValue(slot.SlotKey, out var ov) && !ov.IsAmbiguous)
+            {
+                if (ov.IsProtectedOverride == true || !string.IsNullOrWhiteSpace(ov.TargetContainerId)) return true;
+            }
+            if (overrides.TryGetValue(slot.Item.ItemId, out var uo) && !string.IsNullOrWhiteSpace(uo.PinnedContainerId))
+                return true;
+            if (placements.TryGetValue(slot.SlotKey, out var pl) && (pl.IsProtected || pl.IsUserPinned || !string.IsNullOrWhiteSpace(pl.ConsolidateIntoSlotKey)))
+                return true;
+            return false;
+        }
+
+        (string? RuleId, List<string> StorageTargets, CuratedTarget? ReviewAction) ResolveCuratedInfo(SlotEntry slot, ItemMetadata? meta, DispositionDecision? decision)
+        {
+            if (!settings.Curated.Enabled || meta is null) return (null, [], null);
+            var ownedGlam = itemCounts.GetValueOrDefault(slot.Item.ItemId) > 1
+                || decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) == true
+                || decision?.Classification.HasTag(ClassificationTags.GlamourDresserDuplicate) == true;
+            var expired = CuratedArrangementRules.IsInvitationExpired(
+                slot.Item, meta, nowUtc, settings.Curated.IsExpired(state.CharacterContentId, slot.SlotKey));
+            var ruleId = CuratedArrangementRules.Match(meta, settings.Curated, levels.Food, levels.Medicine, ownedGlam, expired);
+            if (ruleId is null) return (null, [], null);
+
+            var storage = new List<string>();
+            CuratedTarget? review = null;
+            foreach (var target in CuratedArrangementRules.Targets(ruleId, settings.Curated))
+            {
+                if (CuratedArrangementRules.IsReview(target))
+                {
+                    if (CuratedArrangementRules.CanSuggest(target, slot.Item, meta, state, settings, decision: decision))
+                    {
+                        review = target;
+                        break;
+                    }
+                    continue;
+                }
+                storage.AddRange(curatedTargets[target]);
+            }
+            return (ruleId, storage.Where(id => containerMeta.TryGetValue(id, out var cm) && cm.Tier != StorageTier.Excluded).Distinct(StringComparer.Ordinal).ToList(), review);
+        }
+
+        void MovePlacement(SlotEntry slot, ItemMetadata? meta, string newTargetId, string reason, bool stageInInventory3Plus = false)
+        {
+            var current = placements[slot.SlotKey];
+            var oldTargetId = current.TargetContainerId;
+            if (string.Equals(oldTargetId, newTargetId, StringComparison.Ordinal) && current.StageInInventory3Plus == stageInInventory3Plus)
+            {
+                return;
+            }
+
+            if (!string.Equals(oldTargetId, newTargetId, StringComparison.Ordinal))
+            {
+                plannedSlotsUsed[oldTargetId] = Math.Max(0, plannedSlotsUsed[oldTargetId] - 1);
+                if (PlayerInventoryPolicy.IsImmediateSalePlacement(current))
+                {
+                    plannedImmediateSaleSlots[oldTargetId] = Math.Max(0, plannedImmediateSaleSlots[oldTargetId] - 1);
+                }
+                if (meta?.IsUnique == true)
+                {
+                    plannedUniqueItemIds[oldTargetId].Remove(slot.Item.ItemId);
+                }
+
+                plannedSlotsUsed[newTargetId]++;
+                if (stageInInventory3Plus || current.ChangeKind == PlannedChangeKind.PlannedNpcSale || current.Disposition == ItemDisposition.PrepareForNpcSale)
+                {
+                    plannedImmediateSaleSlots[newTargetId]++;
+                }
+                if (meta?.IsUnique == true)
+                {
+                    plannedUniqueItemIds[newTargetId].Add(slot.Item.ItemId);
+                }
+            }
+            else if (stageInInventory3Plus && !PlayerInventoryPolicy.IsImmediateSalePlacement(current))
+            {
+                plannedImmediateSaleSlots[newTargetId]++;
+            }
+
+            var movedFromSource = !string.Equals(newTargetId, current.SourceContainerId, StringComparison.Ordinal);
+            placements[slot.SlotKey] = new PlannedItemPlacement
+            {
+                OriginalStack = current.OriginalStack,
+                SourceContainerId = current.SourceContainerId,
+                TargetContainerId = newTargetId,
+                PlannedQuantity = current.PlannedQuantity,
+                ChangeKind = current.ChangeKind == PlannedChangeKind.PlannedNpcSale
+                    ? PlannedChangeKind.PlannedNpcSale
+                    : movedFromSource ? PlannedChangeKind.Moved : PlannedChangeKind.Unchanged,
+                Disposition = current.Disposition,
+                Reason = reason,
+                IsProtected = current.IsProtected,
+                IsUserPinned = current.IsUserPinned,
+                StageInInventory3Plus = stageInInventory3Plus || current.StageInInventory3Plus,
+                PreferredTargetLinearSlot = null,
+                ConsolidateIntoSlotKey = current.ConsolidateIntoSlotKey,
+            };
+            moves++;
+        }
+
+        bool HasRegularSpace(string containerId, ItemMetadata? meta, uint itemId)
+        {
+            if (!containerMeta.TryGetValue(containerId, out var cm) || cm.Tier == StorageTier.Excluded) return false;
+            if (meta?.IsUnique == true && plannedUniqueItemIds[containerId].Contains(itemId)) return false;
+            var used = cm.Type == ContainerType.PlayerInventory
+                ? plannedSlotsUsed[containerId] - plannedImmediateSaleSlots[containerId]
+                : plannedSlotsUsed[containerId];
+            return used < cm.EffectiveCapacity && plannedSlotsUsed[containerId] < cm.Capacity;
+        }
+
+        // Precompute curated storage slots so eviction never evicts another curated item.
+        var curatedBySlotKey = new Dictionary<string, (string RuleId, List<string> Targets, CuratedTarget? Review)>(StringComparer.Ordinal);
+        foreach (var slot in allSlots)
+        {
+            metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+            dispositions.TryGetValue(slot.SlotKey, out var decision);
+            var info = ResolveCuratedInfo(slot, meta, decision);
+            if (info.RuleId is not null)
+            {
+                curatedBySlotKey[slot.SlotKey] = (info.RuleId, info.StorageTargets, info.ReviewAction);
+            }
+        }
+
+        // 7a. Maximum-priority second enforcement of Curated Arrangement Rules (including rare green-background dyes).
+        var slotByKey = allSlots.ToDictionary(s => s.SlotKey, StringComparer.Ordinal);
+        foreach (var slot in allSlots)
+        {
+            if (IsLockedSlot(slot)) continue;
+            if (!curatedBySlotKey.TryGetValue(slot.SlotKey, out var curated) || curated.Targets.Count == 0) continue;
+
+            metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+            var currentTarget = placements[slot.SlotKey].TargetContainerId;
+            var preferredTarget = curated.Targets[0];
+            if (string.Equals(currentTarget, preferredTarget, StringComparison.Ordinal)) continue;
+
+            // Try each allowed curated target in priority order; if the top target is full of non-curated items,
+            // evict one non-curated item to another retainer so the curated rule takes maximum priority.
+            string? chosenTarget = null;
+            foreach (var candidateId in curated.Targets)
+            {
+                if (string.Equals(candidateId, currentTarget, StringComparison.Ordinal))
+                {
+                    chosenTarget = candidateId;
+                    break;
+                }
+
+                if (HasRegularSpace(candidateId, meta, slot.Item.ItemId))
+                {
+                    chosenTarget = candidateId;
+                    break;
+                }
+
+                // Attempt to evict a non-curated, non-locked item from candidateId to make room for this curated item.
+                if (meta?.IsUnique == true && plannedUniqueItemIds[candidateId].Contains(slot.Item.ItemId))
+                {
+                    continue;
+                }
+
+                var evictable = allSlots.FirstOrDefault(other =>
+                    !string.Equals(other.SlotKey, slot.SlotKey, StringComparison.Ordinal)
+                    && string.Equals(placements[other.SlotKey].TargetContainerId, candidateId, StringComparison.Ordinal)
+                    && !IsLockedSlot(other)
+                    && !PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])
+                    && (!curatedBySlotKey.TryGetValue(other.SlotKey, out var otherCurated) || otherCurated.Targets.Count == 0));
+
+                if (evictable is not null)
+                {
+                    metadataById.TryGetValue(evictable.Item.ItemId, out var evictMeta);
+                    var evictGroup = evictMeta is null
+                        ? StorageGroup.Miscellaneous
+                        : StorageGroupResolver.Resolve(evictable.Item.ItemId, evictMeta.Name, evictMeta.UiCategoryName,
+                            evictMeta.IsEquippable, settings.StorageGroups, evictMeta.SearchCategoryName,
+                            evictMeta.ExchangesForDyeableGear, evictMeta.IsNormalRaidNonDyeableExchange);
+                    var evictProhibitedMarket = IsProhibitedFromMarketStaging(evictable.Item, evictMeta, evictGroup);
+                    var evictDest = containerMeta.Values
+                        .Where(c => c.Tier != StorageTier.Excluded
+                            && c.Type == ContainerType.Retainer
+                            && !string.Equals(c.ContainerId, candidateId, StringComparison.Ordinal)
+                            && (!evictProhibitedMarket || !IsMarketStagingRetainer(c, settings))
+                            && HasRegularSpace(c.ContainerId, evictMeta, evictable.Item.ItemId))
+                        .OrderByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                        .ThenBy(c => c.Priority)
+                        .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                        .FirstOrDefault();
+
+                    if (evictDest is not null)
+                    {
+                        MovePlacement(evictable, evictMeta, evictDest.ContainerId, $"Relocated to {evictDest.DisplayName} to make room for curated rule.");
+                        chosenTarget = candidateId;
+                        break;
+                    }
+                }
+            }
+
+            if (chosenTarget is not null && !string.Equals(chosenTarget, currentTarget, StringComparison.Ordinal))
+            {
+                MovePlacement(slot, meta, chosenTarget, $"Curated rule ({curated.RuleId}) enforced with maximum priority.");
+            }
+        }
+
+        // 7b. Eureka + Occult Crescent consolidation: rearrange into the same inventory (unless in Main Inventory
+        // or Saddlebag), electing the most empty non-market retainer (unless an explicit Field Ops retainer is configured).
+        var explicitFieldOpsId = settings.Curated.RetainerTargets.GetValueOrDefault(CuratedTarget.FieldOperationsRetainer);
+        var hasExplicitFieldOps = !string.IsNullOrWhiteSpace(explicitFieldOpsId)
+            && containerMeta.TryGetValue(explicitFieldOpsId, out var explicitFieldOpsMeta)
+            && explicitFieldOpsMeta.Tier != StorageTier.Excluded;
+
+        var eurekaOccultSlots = allSlots.Where(slot =>
+        {
+            if (IsLockedSlot(slot)) return false;
+            if (!metadataById.TryGetValue(slot.Item.ItemId, out var meta)) return false;
+            var family = StorageGroupResolver.ResolveFieldOperationFamily(meta);
+            if (family is not (FieldOperationFamily.Eureka or FieldOperationFamily.OccultCrescent)) return false;
+            var targetType = containerMeta[placements[slot.SlotKey].TargetContainerId].Type;
+            return targetType is not (ContainerType.PlayerInventory or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag);
+        }).ToList();
+
+        if (eurekaOccultSlots.Count > 0)
+        {
+            var countByContainer = eurekaOccultSlots
+                .GroupBy(s => placements[s.SlotKey].TargetContainerId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+            var candidateRetainers = containerMeta.Values
+                .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer && !IsMarketStagingRetainer(c, settings))
+                .ToList();
+            if (candidateRetainers.Count == 0)
+            {
+                candidateRetainers = containerMeta.Values
+                    .Where(c => c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer)
+                    .ToList();
+            }
+
+            var electedRetainer = hasExplicitFieldOps
+                ? containerMeta[explicitFieldOpsId!]
+                : candidateRetainers
+                    .OrderByDescending(c => c.EffectiveCapacity - Math.Max(0, plannedSlotsUsed[c.ContainerId] - countByContainer.GetValueOrDefault(c.ContainerId)))
+                    .ThenBy(c => c.Priority)
+                    .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
+                    .FirstOrDefault();
+
+            if (electedRetainer is not null)
+            {
+                foreach (var slot in eurekaOccultSlots)
+                {
+                    var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                    if (string.Equals(currentTarget, electedRetainer.ContainerId, StringComparison.Ordinal)) continue;
+                    metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                    if (HasRegularSpace(electedRetainer.ContainerId, meta, slot.Item.ItemId))
+                    {
+                        MovePlacement(slot, meta, electedRetainer.ContainerId, $"Consolidated Eureka/Occult Crescent items into {electedRetainer.DisplayName}.");
+                    }
+                }
+            }
+        }
+
+        // 7c. Items to be moved to Armoire/Armoury or sold to GC or NPC move to Main Inventory (Inventory 3 onwards).
+        var playerContainer = containerMeta.Values.FirstOrDefault(c => c.Type == ContainerType.PlayerInventory && c.Tier != StorageTier.Excluded);
+        if (playerContainer is not null)
+        {
+            var hasMarketRetainer = containerMeta.Values.Any(c =>
+                c.Tier != StorageTier.Excluded && c.Type == ContainerType.Retainer && IsMarketStagingRetainer(c, settings));
+            var reservedCap = PlayerInventoryPolicy.RequiredVacantSlots(playerContainer.Capacity, settings.PlayerInventoryFreeSlotReserve);
+
+            foreach (var slot in allSlots)
+            {
+                if (IsLockedSlot(slot)) continue;
+                metadataById.TryGetValue(slot.Item.ItemId, out var meta);
+                dispositions.TryGetValue(slot.SlotKey, out var decision);
+
+                var isMarketPriorityCurrency = StorageGroupResolver.IsMarketPriorityCurrencyItem(meta);
+                if (isMarketPriorityCurrency && hasMarketRetainer) continue;
+
+                curatedBySlotKey.TryGetValue(slot.SlotKey, out var curated);
+                var isNpcSale = decision?.Action == ItemDisposition.PrepareForNpcSale
+                    || curated.Review == CuratedTarget.NpcSaleReview;
+                var isGcTurnIn = curated.Review == CuratedTarget.GrandCompanyReview;
+                var isArmoireMove = (meta?.IsArmoireEligible == true
+                        || decision?.Classification.HasTag(ClassificationTags.ArmoireEligible) == true)
+                    && decision?.Classification.HasTag(ClassificationTags.AlreadyOwned) != true;
+
+                if (!isNpcSale && !isGcTurnIn && !isArmoireMove) continue;
+
+                var currentTarget = placements[slot.SlotKey].TargetContainerId;
+                var alreadyInPlayer = string.Equals(currentTarget, playerContainer.ContainerId, StringComparison.Ordinal);
+                if (alreadyInPlayer && placements[slot.SlotKey].StageInInventory3Plus) continue;
+
+                if (!alreadyInPlayer)
+                {
+                    if (meta?.IsUnique == true && plannedUniqueItemIds[playerContainer.ContainerId].Contains(slot.Item.ItemId)) continue;
+                    if (plannedImmediateSaleSlots[playerContainer.ContainerId] >= reservedCap
+                        || plannedSlotsUsed[playerContainer.ContainerId] >= playerContainer.Capacity)
+                    {
+                        continue;
+                    }
+                }
+
+                var stageReason = isGcTurnIn
+                    ? "Staged in Main Inventory (Inventory 3+) for Grand Company turn-in."
+                    : isArmoireMove
+                        ? "Staged in Main Inventory (Inventory 3+) to store in Armoire."
+                        : "Staged in Main Inventory (Inventory 3+) for NPC sale.";
+                MovePlacement(slot, meta, playerContainer.ContainerId, stageReason, stageInInventory3Plus: true);
+            }
+        }
+
+        return moves;
+    }
 
     private static List<string> EvaluateCraftingMaterialSpacePressure(
         List<SlotEntry> allSlots,
@@ -1598,7 +1954,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     .ThenByDescending(r => r.Type == ContainerType.Retainer)
                     .ThenByDescending(r => AvailableCapacityForGroup(r, g.UiCategory, ignoreCategoryShareCap: true) >= g.DemandSlots)
                     .ThenBy(r => IsCraftingRich(r))
-                    .ThenByDescending(r => HasMarketRole(r.Role))
+                    .ThenByDescending(r => IsMarketStagingRetainer(r, settings))
                     .ThenByDescending(r => marketableCounts[r.ContainerId])
                     .ThenBy(r => craftingMaterialCounts[r.ContainerId])
                     .ThenByDescending(r => g.CurrentCounts[r.ContainerId])
