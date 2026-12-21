@@ -627,7 +627,7 @@ public sealed class SettingsWindow
                     foreach (var choice in missing)
                         if (ImGui.Selectable(CuratedTargetLabel(choice))) targets.Add(choice);
             }
-            if (ImGui.SmallButton("Default targets")) targets = rule.Targets.ToList();
+            if (MaidButton.Small("Default targets", theme)) targets = rule.Targets.ToList();
             pref.Targets = targets;
             if (!_curatedIdInputs.TryGetValue(rule.Id, out var ids))
                 _curatedIdInputs[rule.Id] = ids = string.Join(", ", pref.ItemIds.Order());

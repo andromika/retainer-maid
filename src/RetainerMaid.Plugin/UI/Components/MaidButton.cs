@@ -11,6 +11,11 @@ namespace RetainerMaid.Plugin.UI.Components;
 /// </summary>
 public static class MaidButton
 {
+    public const float MinButtonHeight = 24f;
+
+    private static Vector2 WithMinHeight(MaidTheme theme, Vector2 size)
+        => new(size.X, MathF.Max(size.Y, MinButtonHeight * theme.Style.Scale));
+
     public static bool Primary(string label, MaidTheme theme, Vector2 size = default)
     {
         var p = theme.Palette;
@@ -23,7 +28,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, size);
+        return ImGui.Button(label, WithMinHeight(theme, size));
     }
 
     public static bool Secondary(string label, MaidTheme theme, Vector2 size = default)
@@ -38,7 +43,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, size);
+        return ImGui.Button(label, WithMinHeight(theme, size));
     }
 
     public static bool Neutral(string label, MaidTheme theme, Vector2 size = default)
@@ -47,7 +52,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, size);
+        return ImGui.Button(label, WithMinHeight(theme, size));
     }
 
     public static bool Small(string label, MaidTheme theme, bool active = false, Vector2? framePadding = null)
@@ -57,15 +62,16 @@ public static class MaidButton
         var padding = framePadding ?? new Vector2(8f * s, 4f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
         
+        var buttonSize = WithMinHeight(theme, default);
         if (!active)
         {
-            return ImGui.SmallButton(label);
+            return ImGui.Button(label, buttonSize);
         }
 
         using var c1 = ImRaii.PushColor(ImGuiCol.Button, MaidColors.WithAlpha(p.AccentPrimary, 0.30f));
         using var c2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, MaidColors.WithAlpha(p.AccentPrimary, 0.45f));
         using var c3 = ImRaii.PushColor(ImGuiCol.Border, p.AccentPrimary);
-        return ImGui.SmallButton(label);
+        return ImGui.Button(label, buttonSize);
     }
 
     public static bool Danger(string label, MaidTheme theme, Vector2 size = default)
@@ -80,7 +86,7 @@ public static class MaidButton
         // Adjust padding for consistent look
         var padding = new Vector2(12f * s, 8f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        return ImGui.Button(label, size);
+        return ImGui.Button(label, WithMinHeight(theme, size));
     }
 
     public static bool Primary(FontAwesomeIcon icon, string label, MaidTheme theme, Vector2 size = default, string? id = null)
@@ -111,7 +117,7 @@ public static class MaidButton
             var padding = framePadding ?? new Vector2(8f * s, 4f * s);
             var glyph = MaidIcon.Glyph(icon);
             var glyphSize = ImGui.CalcTextSize(glyph);
-            var side = MathF.Max(glyphSize.X + (padding.X * 2f), glyphSize.Y + (padding.Y * 2f));
+            var side = MathF.Max(MinButtonHeight * s, MathF.Max(glyphSize.X + (padding.X * 2f), glyphSize.Y + (padding.Y * 2f)));
             clicked = SmallSized($"{glyph}##{id}", theme, new Vector2(side, side), active, padding);
         }
         finally
@@ -163,7 +169,7 @@ public static class MaidButton
             contentHeight + (paddingY * 2f));
         var buttonSize = new Vector2(
             size.X > 0f ? size.X : naturalSize.X,
-            size.Y > 0f ? size.Y : naturalSize.Y);
+            MathF.Max(size.Y > 0f ? size.Y : naturalSize.Y, MinButtonHeight * s));
         // Hidden ImGui label: the visible icon + text are drawn once below, never by ImGui itself.
         var buttonId = $"##{id ?? label}";
 
