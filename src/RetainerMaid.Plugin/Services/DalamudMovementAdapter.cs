@@ -104,8 +104,6 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
     private DateTimeOffset _nextUiActionUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _nextActionUtc = DateTimeOffset.MinValue;
-    private uint? _inFlightMoveContextId;
-    private bool _sawInventoryEventSinceMove;
 
     public DalamudMovementAdapter(
         ICondition condition,
@@ -584,13 +582,6 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
-        if (HasPendingServerOperations())
-        {
-            errorMessage = "Game server still has a pending inventory operation awaiting acknowledgement.";
-            _log.Debug($"[Ack] Delaying move #{command.ExpectedItemId}: {errorMessage}");
-            return false;
-        }
-
         var srcContainer = invManager->GetInventoryContainer(srcType);
         var dstContainer = invManager->GetInventoryContainer(dstType);
         if (srcContainer == null || !srcContainer->IsLoaded || dstContainer == null || !dstContainer->IsLoaded)
@@ -659,62 +650,49 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
-        var contextIdBefore = invManager->NextContextId;
-        _inFlightMoveContextId = null;
-        _sawInventoryEventSinceMove = false;
-
-        // Cross-container transfers (Player <-> Retainer, Player <-> Saddlebag) MUST invoke the native
-        // AgentInventoryContext handler ("Entrust to Retainer", "Retrieve", "Add to Saddlebag") so the
-        // game client dispatches a real server transaction packet instead of only mutating local slots.
+        // Cross-container transfers (Player <-> Retainer, Player <-> Saddlebag) invoke the native
+        // AgentInventoryContext handler ("Entrust to Retainer", "Retrieve", "Add to Saddlebag", "Remove All from Saddlebag").
         if (srcIsPlayer && dstIsRetainer)
         {
             return TryInvokeContextTransfer(
-                invManager,
                 srcType,
                 command.SourceSlotIndex,
                 playerInvAddon->Id,
                 command,
                 TransferDirection.EntrustToRetainer,
-                contextIdBefore,
                 out errorMessage);
         }
 
         if (srcIsRetainer && dstIsPlayer)
         {
             return TryInvokeContextTransfer(
-                invManager,
                 srcType,
                 command.SourceSlotIndex,
                 retainerInvAddon->Id,
                 command,
                 TransferDirection.RetrieveFromRetainer,
-                contextIdBefore,
                 out errorMessage);
         }
 
         if (srcIsPlayer && dstIsSaddlebag)
         {
             return TryInvokeContextTransfer(
-                invManager,
                 srcType,
                 command.SourceSlotIndex,
                 playerInvAddon->Id,
                 command,
                 TransferDirection.AddToSaddlebag,
-                contextIdBefore,
                 out errorMessage);
         }
 
         if (srcIsSaddlebag && dstIsPlayer)
         {
             return TryInvokeContextTransfer(
-                invManager,
                 srcType,
                 command.SourceSlotIndex,
                 saddlebagAddon->Id,
                 command,
                 TransferDirection.RetrieveFromSaddlebag,
-                contextIdBefore,
                 out errorMessage);
         }
 
@@ -727,20 +705,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             false);
 
         RecordAction(DateTimeOffset.UtcNow);
-        if (result == 0)
-        {
-            var contextIdAfter = invManager->NextContextId;
-            _inFlightMoveContextId = FindTrackedContextId(
-                invManager,
-                srcType,
-                command.SourceSlotIndex,
-                dstType,
-                command.DestinationSlotIndex,
-                contextIdBefore,
-                contextIdAfter);
-        }
-
-        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result} (ctx={_inFlightMoveContextId?.ToString() ?? "none"}).");
+        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result}.");
         if (result != 0)
         {
             errorMessage = $"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}) failed with code {result}.";
@@ -761,13 +726,11 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
     }
 
     private bool TryInvokeContextTransfer(
-        InventoryManager* invManager,
         InventoryType srcType,
         int srcSlotIndex,
         uint ownerAddonId,
         MovementCommand command,
         TransferDirection direction,
-        uint contextIdBefore,
         out string? errorMessage)
     {
         var ctxAgent = AgentInventoryContext.Instance();
@@ -780,8 +743,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         ctxAgent->OpenForItemSlot(srcType, srcSlotIndex, 0, ownerAddonId);
 
         var count = ctxAgent->ContextItemCount;
-        var infos = ctxAgent->ContextCallbackInfos;
-        if (infos == null || count <= 0)
+        if (count <= 0)
         {
             CloseContextMenuIfVisible();
             errorMessage = $"Inventory context menu returned no actions for {srcType}:{srcSlotIndex} ({direction}).";
@@ -789,18 +751,32 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
+        var startIdx = ctxAgent->ContexItemStartIndex;
+        var eventParams = ctxAgent->EventParams;
+        var eventIds = ctxAgent->EventIds;
+        var infos = ctxAgent->ContextCallbackInfos;
+
         var matchedIndex = -1;
         var matchedLabel = string.Empty;
         var availableLabels = new List<string>(count);
 
         for (var i = 0; i < count; i++)
         {
-            var info = infos[i];
             var disabled = ctxAgent->IsContextItemDisabled(i);
-            var labelText = ResolveAddonText(info.LabelId);
-            availableLabels.Add($"[{i}] id={info.LabelId} '{labelText}' custom={info.IsCustomItemContextMenu} disabled={disabled} param={info.CallbackParam}");
+            var paramIdx = startIdx + i;
+            var labelText = paramIdx >= 0 && paramIdx < eventParams.Length
+                ? ReadAtkString(eventParams[paramIdx])
+                : string.Empty;
 
-            if (!info.IsCustomItemContextMenu || info.Handler == null || disabled)
+            if (string.IsNullOrWhiteSpace(labelText) && infos != null && infos[i].LabelId != 0)
+            {
+                labelText = ResolveAddonText(infos[i].LabelId);
+            }
+
+            var eventId = i < eventIds.Length ? eventIds[i] : (byte)0;
+            availableLabels.Add($"[{i}] ev={eventId} '{labelText}' disabled={disabled}");
+
+            if (disabled)
             {
                 continue;
             }
@@ -821,17 +797,47 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
-        var chosen = infos[matchedIndex];
-        chosen.Handler->HandleCallback((uint)srcSlotIndex, srcType, (InventoryContextFlag)0, chosen.CallbackParam);
-        CloseContextMenuIfVisible();
+        var matchedEventId = matchedIndex < eventIds.Length ? eventIds[matchedIndex] : (byte)0;
+        if (infos != null && infos[matchedIndex].IsCustomItemContextMenu && infos[matchedIndex].Handler != null)
+        {
+            var chosen = infos[matchedIndex];
+            chosen.Handler->HandleCallback((uint)srcSlotIndex, srcType, (InventoryContextFlag)0, chosen.CallbackParam);
+            CloseContextMenuIfVisible();
+        }
+        else
+        {
+            var contextMenu = GetReadyVisibleAddon("ContextMenu");
+            if (contextMenu != null)
+            {
+                var vals = stackalloc AtkValue[4];
+                vals[0].SetInt(0);
+                vals[1].SetInt(matchedIndex);
+                vals[2].SetInt(0);
+                vals[3].SetInt(0);
+                contextMenu->FireCallback(4, vals, true);
+            }
+            else
+            {
+                var retVal = new AtkValue();
+                var vals = stackalloc AtkValue[2];
+                vals[0].SetInt(0);
+                vals[1].SetInt(matchedIndex);
+                ctxAgent->ReceiveEvent(&retVal, vals, 2, 0);
+                CloseContextMenuIfVisible();
+            }
+        }
+
         RecordAction(DateTimeOffset.UtcNow);
 
-        var contextIdAfter = invManager->NextContextId;
-        _inFlightMoveContextId = FindTrackedContextIdBySource(invManager, srcType, srcSlotIndex, contextIdBefore, contextIdAfter);
-        _log.Info($"[Transfer] Invoked '{matchedLabel}' (labelId={chosen.LabelId}, param={chosen.CallbackParam}, ctx={_inFlightMoveContextId?.ToString() ?? "none"}) for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity} -> {command.DestinationContainerId}).");
+        _log.Info($"[Transfer] Invoked '{matchedLabel}' (idx={matchedIndex}, ev={matchedEventId}) for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity} -> {command.DestinationContainerId}).");
 
         errorMessage = null;
         return true;
+    }
+
+    private static string ReadAtkString(AtkValue value)
+    {
+        return value.GetValueAsString() ?? string.Empty;
     }
 
     private string ResolveAddonText(uint labelId)
@@ -872,49 +878,17 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
                 string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
                 || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
             TransferDirection.AddToSaddlebag =>
-                labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase),
+                labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase)
+                && !labelText.Contains("Remove", StringComparison.OrdinalIgnoreCase),
             TransferDirection.RetrieveFromSaddlebag =>
-                string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
+                string.Equals(labelText, "Remove All from Saddlebag", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(labelText, "Remove from Saddlebag", StringComparison.OrdinalIgnoreCase)
+                || (labelText.Contains("Remove", StringComparison.OrdinalIgnoreCase)
+                    && labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
                 || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
             _ => false,
         };
-    }
-
-    private static uint? FindTrackedContextIdBySource(
-        InventoryManager* invManager,
-        InventoryType srcType,
-        int srcSlot,
-        uint contextIdBefore,
-        uint contextIdAfter)
-    {
-        var ops = invManager->PendingOperations;
-        for (var i = 0; i < ops.Length; i++)
-        {
-            ref readonly var op = ref ops[i];
-            if (op.IsEmpty)
-            {
-                continue;
-            }
-
-            if (op.SourceInventoryType == srcType && op.SourceInventorySlot == srcSlot)
-            {
-                return op.ContextId;
-            }
-        }
-
-        if (contextIdAfter != contextIdBefore)
-        {
-            for (var i = 0; i < ops.Length; i++)
-            {
-                ref readonly var op = ref ops[i];
-                if (!op.IsEmpty && (op.ContextId == contextIdBefore || op.ContextId == contextIdAfter))
-                {
-                    return op.ContextId;
-                }
-            }
-        }
-
-        return null;
     }
 
     private void CloseContextMenuIfVisible()
@@ -1020,89 +994,6 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             _log.Warning(errorMessage);
             return false;
         }
-    }
-
-    public void NotifyInventoryChanged()
-    {
-        _sawInventoryEventSinceMove = true;
-    }
-
-    public bool HasPendingServerOperations()
-    {
-        var invManager = InventoryManager.Instance();
-        if (invManager == null)
-        {
-            return false;
-        }
-
-        var ops = invManager->PendingOperations;
-        var anyPending = false;
-        var trackedStillPending = false;
-
-        for (var i = 0; i < ops.Length; i++)
-        {
-            ref readonly var op = ref ops[i];
-            if (op.IsEmpty)
-            {
-                continue;
-            }
-
-            anyPending = true;
-            if (_inFlightMoveContextId.HasValue && op.ContextId == _inFlightMoveContextId.Value)
-            {
-                trackedStillPending = true;
-            }
-        }
-
-        if (_inFlightMoveContextId.HasValue && !trackedStillPending)
-        {
-            _log.Debug($"[Ack] Server acknowledged inventory operation ctx={_inFlightMoveContextId.Value} (inventoryEvent={_sawInventoryEventSinceMove}).");
-            _inFlightMoveContextId = null;
-        }
-
-        return anyPending;
-    }
-
-    private static uint? FindTrackedContextId(
-        InventoryManager* invManager,
-        InventoryType srcType,
-        int srcSlot,
-        InventoryType dstType,
-        int dstSlot,
-        uint contextIdBefore,
-        uint contextIdAfter)
-    {
-        var ops = invManager->PendingOperations;
-        for (var i = 0; i < ops.Length; i++)
-        {
-            ref readonly var op = ref ops[i];
-            if (op.IsEmpty)
-            {
-                continue;
-            }
-
-            if (op.SourceInventoryType == srcType
-                && op.SourceInventorySlot == srcSlot
-                && op.DestinationInventoryType == dstType
-                && op.DestinationInventorySlot == dstSlot)
-            {
-                return op.ContextId;
-            }
-        }
-
-        if (contextIdAfter != contextIdBefore)
-        {
-            for (var i = 0; i < ops.Length; i++)
-            {
-                ref readonly var op = ref ops[i];
-                if (!op.IsEmpty && (op.ContextId == contextIdBefore || op.ContextId == contextIdAfter))
-                {
-                    return op.ContextId;
-                }
-            }
-        }
-
-        return null;
     }
 
     private void RecordAction(DateTimeOffset nowUtc)

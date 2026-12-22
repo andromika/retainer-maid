@@ -124,6 +124,7 @@ public sealed class Plugin : IDalamudPlugin
     private ExecutionRunRecord? _activeGuidedRun;
     private GuidedExecutionSession? _guidedSession;
     private bool _guidedHighlightEnabled = true;
+    private bool _autoHighlightEnabled = true;
     private bool _guidedInventoryDirty;
     private DateTimeOffset _lastGuidedTickUtc = DateTimeOffset.MinValue;
     private static readonly TimeSpan GuidedPollInterval = TimeSpan.FromMilliseconds(200);
@@ -302,6 +303,7 @@ public sealed class Plugin : IDalamudPlugin
             CancelGuidedRun,
             StartAutomatedExecution,
             ResumeAutomatedExecution,
+            ToggleAutomatedHighlight,
             EmergencyStopAutomatedExecution,
             ReconcileAutomatedExecution,
             _executionPlanStepsWindow);
@@ -641,11 +643,13 @@ public sealed class Plugin : IDalamudPlugin
         {
             var prevState = _automatedStateMachine.State;
             _automatedStateMachine.Tick(now);
+            SyncAutomatedHighlight();
             RefreshAutomatedWindowView();
 
             if (prevState != _automatedStateMachine.State
                 && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
             {
+                _stepHighlightService.Clear();
                 UnlockPlanAndRecalculateExecution(now);
             }
         }
@@ -714,7 +718,6 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (events.Count > 0)
         {
-            _movementAdapter.NotifyInventoryChanged();
             if (_guidedSession is not null && !_guidedSession.IsFinished)
             {
                 _guidedInventoryDirty = true;
@@ -1485,13 +1488,71 @@ public sealed class Plugin : IDalamudPlugin
             _latestExecutionLiveState = calc.InventoryState;
             _desiredLayout.LockForExecution();
             _executionView.SetPlanLocked(true);
+            SyncAutomatedHighlight();
         }
         RefreshAutomatedWindowView();
+    }
+
+    private void ToggleAutomatedHighlight()
+    {
+        _autoHighlightEnabled = !_autoHighlightEnabled;
+        SyncAutomatedHighlight();
+        RefreshAutomatedWindowView();
+    }
+
+    private void SyncAutomatedHighlight()
+    {
+        if (!_autoHighlightEnabled
+            || !_automatedStateMachine.IsActive
+            || _automatedStateMachine.ActiveRun is null)
+        {
+            if (_guidedSession is null || _guidedSession.IsFinished)
+            {
+                _stepHighlightService.Clear();
+            }
+            return;
+        }
+
+        var state = _latestExecutionLiveState ?? _latestState;
+        var macroSteps = _automatedStateMachine.MacroSteps;
+        if (state is null || macroSteps.Count == 0)
+        {
+            return;
+        }
+
+        var entriesByOpId = _automatedStateMachine.ActiveRun.Entries
+            .ToDictionary(e => e.OperationId, StringComparer.Ordinal);
+
+        ExecutionMacroStep? activeStep = null;
+        List<MoveOperation>? remainingOps = null;
+        foreach (var step in macroSteps)
+        {
+            var pending = step.Operations
+                .Where(op => !entriesByOpId.TryGetValue(op.OperationId, out var e)
+                    || e.Status is not (OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled))
+                .ToList();
+            if (pending.Count > 0)
+            {
+                activeStep = step;
+                remainingOps = pending;
+                break;
+            }
+        }
+
+        if (activeStep is null || remainingOps is null || remainingOps.Count == 0)
+        {
+            _stepHighlightService.Clear();
+            return;
+        }
+
+        var req = StepHighlightRequest.FromMacroStep(state, activeStep, remainingOps);
+        _stepHighlightService.Highlight(req);
     }
 
     private void ResumeAutomatedExecution()
     {
         _automatedStateMachine.ResumePaused(DateTimeOffset.UtcNow);
+        SyncAutomatedHighlight();
         RefreshAutomatedWindowView();
     }
 
@@ -1499,6 +1560,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         var now = DateTimeOffset.UtcNow;
         _automatedStateMachine.EmergencyStop(now);
+        _stepHighlightService.Clear();
         UnlockPlanAndRecalculateExecution(now);
         RefreshAutomatedWindowView();
     }
@@ -1526,7 +1588,8 @@ public sealed class Plugin : IDalamudPlugin
             _automatedStateMachine.MacroSteps,
             _automatedStateMachine.DeferredCount,
             _automatedStateMachine.SkippedCount,
-            _automatedStateMachine.CurrentPass);
+            _automatedStateMachine.CurrentPass,
+            _autoHighlightEnabled);
     }
 
     private void RefreshAutomatedWindowView()
@@ -1541,7 +1604,8 @@ public sealed class Plugin : IDalamudPlugin
             macroSteps: _automatedStateMachine.MacroSteps,
             deferredCount: _automatedStateMachine.DeferredCount,
             skippedCount: _automatedStateMachine.SkippedCount,
-            currentPass: _automatedStateMachine.CurrentPass);
+            currentPass: _automatedStateMachine.CurrentPass,
+            highlightEnabled: _autoHighlightEnabled);
     }
 
     private void LoadDryRunSession()

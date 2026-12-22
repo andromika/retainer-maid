@@ -1464,50 +1464,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Equal(new[] { "retainer:1" }, driver.SortedContainers);
     }
 
-    [Fact]
-    public void ServerAckDetection_WaitsForPendingServerOperationsBeforeVerifyingOrIssuingNextMove()
-    {
-        var now = DateTimeOffset.UtcNow;
-        var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
-        var driver = new FakeLiveMovementDriver(state)
-        {
-            ActiveRetainerId = 1,
-            PendingServerOperations = true,
-        };
-        var machine = new AutomatedExecutionStateMachine(
-            driver,
-            _repository,
-            metadata,
-            new AutomatedExecutionSettings { EnableAutomatedMode = true });
-
-        Assert.True(machine.Start(state, plan, dispositions, now));
-
-        // 1. While a prior server transaction is still pending, no move is issued.
-        machine.Tick(now);
-        Assert.Equal(AutomatedExecutionState.Running, machine.State);
-        Assert.Empty(driver.IssuedMoves);
-
-        // 2. Prior server transaction clears -> move 1 is issued and enters WaitingForAck.
-        driver.PendingServerOperations = false;
-        machine.Tick(now.AddMilliseconds(50));
-        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
-        Assert.Single(driver.IssuedMoves);
-
-        // 3. Even if local slots already reflect the move, pending server ACK keeps us in WaitingForAck.
-        driver.PendingServerOperations = true;
-        driver.CommitPendingMove();
-        machine.Tick(now.AddMilliseconds(100));
-        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
-        Assert.Equal(OperationJournalStatus.Executed, machine.ActiveRun!.Entries[0].Status);
-
-        // 4. Server ACK arrives (PendingServerOperations clears) -> move is now verified!
-        driver.PendingServerOperations = false;
-        machine.Tick(now.AddMilliseconds(150));
-        Assert.Equal(AutomatedExecutionState.Running, machine.State);
-        Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun.Entries[0].Status);
-        Assert.Contains("Server ACK verified", machine.ActiveRun.Entries[0].AfterState);
-    }
-
     private static (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)
         BuildTwoStepCrossRetainerPlan(DateTimeOffset now)
     {
@@ -1626,7 +1582,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         public ulong? ActiveRetainerId { get; set; }
         public bool BellInRange { get; set; } = true;
         public bool SimulateFullLivePlayerBag { get; set; }
-        public bool PendingServerOperations { get; set; }
         public int FailFirstMoveAttempts { get; set; }
         public Dictionary<string, bool> OpenWindowOverrides { get; set; } = new(StringComparer.Ordinal);
         public List<MovementCommand> IssuedMoves { get; } = [];
@@ -1640,8 +1595,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         }
 
         public ExecutionPreconditionResult CheckPreconditions() => Preconditions;
-
-        public bool HasPendingServerOperations() => PendingServerOperations;
 
         public ulong? GetActiveRetainerId() => ActiveRetainerId;
 

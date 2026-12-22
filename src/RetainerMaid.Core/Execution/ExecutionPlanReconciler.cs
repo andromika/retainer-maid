@@ -64,7 +64,33 @@ public static class ExecutionPlanReconciler
         IReadOnlySet<string> protectedSlotKeys,
         IMetadataService? metadataService,
         DateTimeOffset nowUtc,
-        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null)
+        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null,
+        IMoveGraphService? moveGraphService = null)
+    {
+        var (layout, moveGraph) = BuildStraightPath(
+            currentState,
+            desiredQuantities,
+            protectedSlotKeys,
+            metadataService,
+            nowUtc,
+            excludedContainerItems,
+            moveGraphService);
+        return layout is not null && layout.PhysicalMoveCount > 0 ? moveGraph : null;
+    }
+
+    /// <summary>
+    /// Computes a minimal straight-path layout and MoveGraph directly from <paramref name="currentState"/>
+    /// to <paramref name="desiredQuantities"/>. Items already in their target container are never moved;
+    /// only net surplus stacks are routed directly to net deficit containers.
+    /// </summary>
+    public static (ProposedLayout? Layout, MoveGraph MoveGraph) BuildStraightPath(
+        CharacterInventoryState currentState,
+        IReadOnlyDictionary<(string ContainerId, uint ItemId, string IdentityKey), int> desiredQuantities,
+        IReadOnlySet<string> protectedSlotKeys,
+        IMetadataService? metadataService,
+        DateTimeOffset nowUtc,
+        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null,
+        IMoveGraphService? moveGraphService = null)
     {
         ArgumentNullException.ThrowIfNull(currentState);
         ArgumentNullException.ThrowIfNull(desiredQuantities);
@@ -72,7 +98,7 @@ public static class ExecutionPlanReconciler
 
         if (desiredQuantities.Count == 0)
         {
-            return null;
+            return (null, new MoveGraph { IsFeasible = true });
         }
 
         var movableContainerIds = currentState.Containers
@@ -123,11 +149,6 @@ public static class ExecutionPlanReconciler
             }
         }
 
-        if (deficitsByItem.Count == 0)
-        {
-            return null;
-        }
-
         var placements = new List<PlannedItemPlacement>();
         var surplusRemaining = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
         foreach (var kvp in actualQuantities)
@@ -143,7 +164,9 @@ public static class ExecutionPlanReconciler
         foreach (var c in currentState.Containers)
         {
             var cid = c.Snapshot.ContainerId;
-            foreach (var stack in c.Snapshot.Items)
+            // Process larger stacks first so exact/large surplus quantities match deficits before smaller stacks
+            // that should stay in place.
+            foreach (var stack in c.Snapshot.Items.OrderByDescending(s => s.Quantity))
             {
                 var idKey = NormalizeIdentity(stack);
                 var containerItemKey = (cid, stack.ItemId, idKey);
@@ -160,7 +183,21 @@ public static class ExecutionPlanReconciler
                     && surplusRemaining.GetValueOrDefault(containerItemKey) >= stack.Quantity
                     && deficitsByItem.TryGetValue((stack.ItemId, idKey), out var deficits))
                 {
-                    var matchIdx = deficits.FindIndex(d => d.Needed >= stack.Quantity);
+                    // Prefer an exact deficit match first, then the smallest deficit >= stack.Quantity.
+                    var matchIdx = deficits.FindIndex(d => d.Needed == stack.Quantity);
+                    if (matchIdx < 0)
+                    {
+                        var bestNeeded = int.MaxValue;
+                        for (var di = 0; di < deficits.Count; di++)
+                        {
+                            if (deficits[di].Needed >= stack.Quantity && deficits[di].Needed < bestNeeded)
+                            {
+                                bestNeeded = deficits[di].Needed;
+                                matchIdx = di;
+                            }
+                        }
+                    }
+
                     if (matchIdx >= 0)
                     {
                         var match = deficits[matchIdx];
@@ -191,14 +228,9 @@ public static class ExecutionPlanReconciler
                     PlannedQuantity = stack.Quantity,
                     ChangeKind = moved ? PlannedChangeKind.Moved : (isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged),
                     IsProtected = isProtected,
-                    Reason = moved ? "Recalculated move to match planned container contents." : "Already in target container.",
+                    Reason = moved ? "Direct move from current inventory to planned container." : "Already in target container.",
                 });
             }
-        }
-
-        if (movedCount == 0)
-        {
-            return null;
         }
 
         var layout = new ProposedLayout
@@ -209,7 +241,13 @@ public static class ExecutionPlanReconciler
             PhysicalMoveCount = movedCount,
         };
 
-        return new MoveGraphService().BuildMoveGraph(currentState, layout, metadataService);
+        if (movedCount == 0)
+        {
+            return (layout, new MoveGraph { IsFeasible = true });
+        }
+
+        var graph = (moveGraphService ?? new MoveGraphService()).BuildMoveGraph(currentState, layout, metadataService);
+        return (layout, graph);
     }
 
     public static string NormalizeIdentity(ItemStack item)

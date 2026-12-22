@@ -3,6 +3,7 @@ using System.Text;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Core.Validation;
 
@@ -129,12 +130,31 @@ public sealed class ExecutionPlanManager
             return null;
         }
 
-        var moveGraph = _moveGraphService.BuildMoveGraph(state, plannerPlan.Layout, metadataService);
-        var validation = _planValidator.Validate(state, plannerPlan.Layout, moveGraph, dispositions, metadataService);
+        // Compute a straight-path execution plan directly from current container contents to the
+        // planner's desired container contents so items already in the right place are never moved.
+        var desiredQuantities = ExecutionPlanReconciler.ComputeDesiredQuantities(state, plannerPlan);
+        var protectedSlotKeys = plannerPlan.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal);
+
+        var (straightLayout, moveGraph) = ExecutionPlanReconciler.BuildStraightPath(
+            state,
+            desiredQuantities,
+            protectedSlotKeys,
+            metadataService,
+            nowUtc,
+            moveGraphService: _moveGraphService);
+
+        var effectiveLayout = straightLayout ?? plannerPlan.Layout;
+        var validation = _planValidator.Validate(state, effectiveLayout, moveGraph, dispositions, metadataService);
 
         var freshReorgPlan = new ReorganizationPlan
         {
-            Layout = plannerPlan.Layout,
+            Layout = effectiveLayout,
             MoveGraph = moveGraph,
             Validation = validation,
             UnassignedStackCount = plannerPlan.UnassignedStackCount,

@@ -104,6 +104,167 @@ public sealed class ExecutionPlanManagerTests
         Assert.Null(manager.FreshPlan);
     }
 
+    [Fact]
+    public void CalculateFromScratch_ComputesStraightPath_NeverMovesItemsAlreadyInTargetContainer()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Test Ore", StackSize = 999 },
+        });
+
+        var stackR1 = new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 10,
+            Quantity = 5,
+            IdentityKey = "item:10:0",
+        };
+        var stackR2 = new ItemStack
+        {
+            ContainerId = "retainer:2",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 10,
+            Quantity = 5,
+            IdentityKey = "item:10:0",
+        };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 4242,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                new ContainerStateEntry
+                {
+                    Freshness = SnapshotFreshness.Fresh,
+                    Snapshot = new ContainerSnapshot
+                    {
+                        ContainerId = "player:inventory",
+                        DisplayName = "Player Inventory",
+                        Type = ContainerType.PlayerInventory,
+                        Access = ContainerAccess.Live,
+                        Capabilities = ContainerCapabilities.ReadLive,
+                        Capacity = 20,
+                        IsAvailable = true,
+                        CapturedAtUtc = now,
+                        Items = [],
+                    },
+                },
+                new ContainerStateEntry
+                {
+                    Freshness = SnapshotFreshness.Fresh,
+                    Snapshot = new ContainerSnapshot
+                    {
+                        ContainerId = "retainer:1",
+                        DisplayName = "Retainer 1",
+                        Type = ContainerType.Retainer,
+                        Access = ContainerAccess.Live,
+                        Capabilities = ContainerCapabilities.ReadLive,
+                        RetainerId = 1,
+                        Capacity = 20,
+                        IsAvailable = true,
+                        CapturedAtUtc = now,
+                        Items = [stackR1],
+                    },
+                },
+                new ContainerStateEntry
+                {
+                    Freshness = SnapshotFreshness.Fresh,
+                    Snapshot = new ContainerSnapshot
+                    {
+                        ContainerId = "retainer:2",
+                        DisplayName = "Retainer 2",
+                        Type = ContainerType.Retainer,
+                        Access = ContainerAccess.Live,
+                        Capabilities = ContainerCapabilities.ReadLive,
+                        RetainerId = 2,
+                        Capacity = 20,
+                        IsAvailable = true,
+                        CapturedAtUtc = now,
+                        Items = [stackR2],
+                    },
+                },
+                new ContainerStateEntry
+                {
+                    Freshness = SnapshotFreshness.Fresh,
+                    Snapshot = new ContainerSnapshot
+                    {
+                        ContainerId = "retainer:3",
+                        DisplayName = "Retainer 3",
+                        Type = ContainerType.Retainer,
+                        Access = ContainerAccess.Live,
+                        Capabilities = ContainerCapabilities.ReadLive,
+                        RetainerId = 3,
+                        Capacity = 20,
+                        IsAvailable = true,
+                        CapturedAtUtc = now,
+                        Items = [],
+                    },
+                },
+            ],
+        };
+
+        // Raw planner layout has a redundant chain: R1 -> R2 (Consolidated) AND R2 -> R3 (Moved),
+        // even though R2 ALREADY has Item 10 x5!
+        var rawPlannerPlan = new ReorganizationPlan
+        {
+            Layout = new ProposedLayout
+            {
+                CharacterContentId = 4242,
+                GeneratedAtUtc = now,
+                Placements =
+                [
+                    new PlannedItemPlacement
+                    {
+                        OriginalStack = stackR1,
+                        SourceContainerId = "retainer:1",
+                        TargetContainerId = "retainer:2",
+                        PlannedQuantity = 5,
+                        ChangeKind = PlannedChangeKind.Consolidated,
+                        ConsolidateIntoSlotKey = "retainer:2|RetainerPage1|0",
+                        Reason = "Redundant consolidation",
+                    },
+                    new PlannedItemPlacement
+                    {
+                        OriginalStack = stackR2,
+                        SourceContainerId = "retainer:2",
+                        TargetContainerId = "retainer:3",
+                        PlannedQuantity = 5,
+                        ChangeKind = PlannedChangeKind.Moved,
+                        Reason = "Redundant move out of R2",
+                    },
+                ],
+            },
+            MoveGraph = new MoveGraph { IsFeasible = true },
+            Validation = new Validation.PlanValidationResult(),
+        };
+
+        var manager = new ExecutionPlanManager();
+        var calculated = manager.CalculateFromScratch(
+            state,
+            rawPlannerPlan,
+            new Dictionary<string, DispositionDecision>(StringComparer.Ordinal),
+            metadata,
+            now);
+
+        Assert.NotNull(calculated);
+        Assert.True(calculated!.Plan.MoveGraph.IsFeasible);
+        // Straight path must ONLY move R1 -> Player -> R3, never touching R2!
+        Assert.Equal(2, calculated.Plan.MoveGraph.Operations.Count);
+        Assert.DoesNotContain(calculated.Plan.MoveGraph.Operations, op =>
+            op.SourceContainerId == "retainer:2" || op.DestinationContainerId == "retainer:2");
+        Assert.Equal("retainer:1", calculated.Plan.MoveGraph.Operations[0].SourceContainerId);
+        Assert.Equal("player:inventory", calculated.Plan.MoveGraph.Operations[0].DestinationContainerId);
+        Assert.Equal("player:inventory", calculated.Plan.MoveGraph.Operations[1].SourceContainerId);
+        Assert.Equal("retainer:3", calculated.Plan.MoveGraph.Operations[1].DestinationContainerId);
+    }
+
     private static (
         CharacterInventoryState State,
         IMetadataService Metadata,
