@@ -180,7 +180,11 @@ public static class StateReconciler
             }
         }
 
-        var frozenInitial = new WorldStateSnapshot(liveCurrentState.Timestamp, frozenContainers).DeepClone();
+        var frozenInitial = new WorldStateSnapshot(
+            liveCurrentState.Timestamp,
+            frozenContainers,
+            liveCurrentState.ReadOnlyPlayerUniqueIds,
+            liveCurrentState.ReadOnlyPlayerUniqueLocations).DeepClone();
         var frozenTarget = new TargetPlan(prunedAssignments).DeepClone();
         var report = new ReconciliationReport(removedMissing, untouchedNew, matchedInstances);
 

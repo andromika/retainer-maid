@@ -69,10 +69,8 @@ public sealed class SettingsWindow
     private IReadOnlyDictionary<uint, ItemUsageProfile> _usageProfiles = new Dictionary<uint, ItemUsageProfile>();
     private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
 
-    private string? _selectedRoleContainerId;
     private string? _curatedInfoRuleId;
     private List<CuratedAffectedItem> _curatedInfoItems = [];
-    private string _categorySearch = string.Empty;
     private int _newOffLimitsItemId;
     private string _customRuleName = string.Empty;
     private string _customRuleCategory = string.Empty;
@@ -321,8 +319,8 @@ public sealed class SettingsWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        MaidPanel.DrawSectionHeader("ORGANIZATION — COMPARTMENTS & CAPACITY RESERVES", theme);
-        ImGui.TextColored(p.TextSecondary, "Configure player free-slot reserves, unavailable-retainer fallback, and per-retainer compartment roles.");
+        MaidPanel.DrawSectionHeader("ORGANIZATION — CAPACITY RESERVES & CURATED RULES", theme);
+        ImGui.TextColored(p.TextSecondary, "Configure player free-slot reserves, unavailable-retainer fallback, and curated rules. Per-inventory role templates, categories, and planned fill are managed in the Assignments tab.");
         ImGui.Spacing();
 
         var freeReserve = Math.Max(PlayerInventoryPolicy.MinimumVacantSlots, _planningSettings.PlayerInventoryFreeSlotReserve);
@@ -371,208 +369,6 @@ public sealed class SettingsWindow
             _onPersistSettings();
             _onSettingsAndPlanChanged();
             SetStatus("Updated organization policies and recalculated plan.", isError: false);
-        }
-
-        ImGui.Spacing();
-        MaidPanel.DrawLaceSeparator(theme);
-
-        // Template Presets
-        var hasState = _state is not null && _state.CharacterContentId != 0;
-        ImGui.TextColored(p.TextSecondary, "Quick Role Templates:");
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!hasState))
-        {
-            foreach (var preset in Enum.GetValues<RetainerTemplatePreset>())
-            {
-                if (MaidButton.Small($"{preset}##preset_{preset}", theme))
-                {
-                    _onApplyPreset(preset);
-                    SetStatus($"Applied '{preset}' compartment template and recalculated plan.", isError: false);
-                }
-                ImGui.SameLine();
-            }
-        }
-        ImGui.NewLine();
-
-        if (!hasState)
-        {
-            ImGui.TextColored(p.TextMuted, "Scan containers on the Dashboard first to configure individual retainer and saddlebag compartments.");
-            return;
-        }
-
-        var configurable = ContainerOrdering.OrderContainers(
-            _state!.Containers
-                .Select(c => c.Snapshot)
-                .Where(sn => sn.Type is ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag));
-
-        if (configurable.Count == 0)
-        {
-            ImGui.TextColored(p.TextMuted, "No retainers or saddlebags discovered yet.");
-            return;
-        }
-
-        if (_selectedRoleContainerId is null || !configurable.Any(c => c.ContainerId == _selectedRoleContainerId))
-        {
-            _selectedRoleContainerId = configurable[0].ContainerId;
-        }
-
-        foreach (var c in configurable)
-        {
-            var sel = string.Equals(c.ContainerId, _selectedRoleContainerId, StringComparison.Ordinal);
-            if (MaidButton.Small($"{c.DisplayName}##rc_{c.ContainerId}", theme, active: sel))
-            {
-                _selectedRoleContainerId = c.ContainerId;
-            }
-            ImGui.SameLine();
-        }
-        ImGui.NewLine();
-
-        var managed = _planningSettings.OrganizationMode == OrganizationMode.MaidManaged;
-        if (ImGui.Checkbox("Let the Maid manage retainer categories automatically (only fills empty roles)", ref managed))
-        {
-            _planningSettings.OrganizationMode = managed ? OrganizationMode.MaidManaged : OrganizationMode.UserDefined;
-        }
-
-        var snap = configurable.First(c => c.ContainerId == _selectedRoleContainerId);
-        if (!_planningSettings.RetainerRoles.TryGetValue(snap.ContainerId, out var role))
-        {
-            role = new RetainerRoleConfig
-            {
-                ContainerId = snap.ContainerId,
-                RoleName = snap.DisplayName,
-                Tier = snap.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag
-                    ? StorageTier.Tier0_5_Saddlebag
-                    : (snap.IsPaidRetainer == true ? StorageTier.Tier2_PaidRetainer : StorageTier.Tier1_FreeRetainer),
-            };
-            _planningSettings.RetainerRoles[snap.ContainerId] = role;
-        }
-
-        var roleName = role.RoleName;
-        ImGui.SetNextItemWidth(220f * s.Scale);
-        if (ImGui.InputText("Compartment Role Label", ref roleName, 64))
-        {
-            role.RoleName = roleName;
-        }
-
-        ImGui.SameLine();
-        var excluded = role.ExcludedFromPlanning;
-        if (ImGui.Checkbox("Exclude from Planning", ref excluded))
-        {
-            role.ExcludedFromPlanning = excluded;
-        }
-
-        ImGui.SameLine();
-        var maxCat = (float)role.MaxCategoryShare;
-        ImGui.SetNextItemWidth(140f * s.Scale);
-        if (ImGui.SliderFloat("Max Category Share", ref maxCat, 0.10f, 1.00f, "%.0f%%"))
-        {
-            role.MaxCategoryShare = Math.Clamp(maxCat, 0.10, 1.0);
-        }
-
-        if (MaidButton.Primary($"Save '{snap.DisplayName}' Role & Recalculate", theme))
-        {
-            _onSaveRetainerRoles();
-            SetStatus($"Saved compartment role '{role.RoleName}' for {snap.DisplayName}.", isError: false);
-        }
-
-        // Category assignment + live preview split
-        if (ImGui.BeginTable("##OrgRoleSplit", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable))
-        {
-            ImGui.TableSetupColumn("Preferred / Secondary Categories", ImGuiTableColumnFlags.WidthStretch, 0.55f);
-            ImGui.TableSetupColumn("Planned Compartment Fill", ImGuiTableColumnFlags.WidthStretch, 0.45f);
-            ImGui.TableHeadersRow();
-            ImGui.TableNextRow();
-
-            ImGui.TableNextColumn();
-            ImGui.TextColored(p.TextSecondary, "Storage Groups");
-            foreach (var storageGroup in Enum.GetValues<StorageGroup>())
-            {
-                if (storageGroup == StorageGroup.Miscellaneous)
-                {
-                    continue;
-                }
-
-                var mainGroup = role.PreferredStorageGroups.Contains(storageGroup);
-                if (ImGui.Checkbox($"Main##sg_m_{storageGroup}", ref mainGroup))
-                {
-                    if (mainGroup) { role.PreferredStorageGroups.Add(storageGroup); role.SecondaryStorageGroups.Remove(storageGroup); }
-                    else { role.PreferredStorageGroups.Remove(storageGroup); }
-                }
-                ImGui.SameLine();
-                var secGroup = role.SecondaryStorageGroups.Contains(storageGroup);
-                if (ImGui.Checkbox($"Sec##sg_s_{storageGroup}", ref secGroup))
-                {
-                    if (secGroup) { role.SecondaryStorageGroups.Add(storageGroup); role.PreferredStorageGroups.Remove(storageGroup); }
-                    else { role.SecondaryStorageGroups.Remove(storageGroup); }
-                }
-                ImGui.SameLine();
-                ImGui.TextUnformatted(StorageGroupResolver.DisplayName(storageGroup));
-            }
-            ImGui.Spacing();
-            ImGui.SetNextItemWidth(200f * s.Scale);
-            ImGui.InputTextWithHint("##roleCatFilter", "Filter Lumina categories...", ref _categorySearch, 64);
-            using (var catChild = ImRaii.Child("##RoleCatList", new Vector2(0, 220f * s.Scale), true))
-            {
-                if (catChild)
-                {
-                    var flt = _categorySearch.Trim();
-                    foreach (var cat in _metadataService.GetAllUiCategoryNames())
-                    {
-                        if (!string.IsNullOrEmpty(flt) && !cat.Contains(flt, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        var isMain = role.PreferredUiCategories.Contains(cat);
-                        if (ImGui.Checkbox($"Main##m_{cat}", ref isMain))
-                        {
-                            if (isMain)
-                            {
-                                role.PreferredUiCategories.Add(cat);
-                                role.SecondaryCategories.Remove(cat);
-                            }
-                            else
-                            {
-                                role.PreferredUiCategories.Remove(cat);
-                            }
-                        }
-                        ImGui.SameLine();
-                        var isSec = role.SecondaryCategories.Contains(cat);
-                        if (ImGui.Checkbox($"Sec##s_{cat}", ref isSec))
-                        {
-                            if (isSec)
-                            {
-                                role.SecondaryCategories.Add(cat);
-                                role.PreferredUiCategories.Remove(cat);
-                            }
-                            else
-                            {
-                                role.SecondaryCategories.Remove(cat);
-                            }
-                        }
-                        ImGui.SameLine();
-                        ImGui.TextUnformatted(cat);
-                    }
-                }
-            }
-
-            ImGui.TableNextColumn();
-            var summary = _plan?.Layout.Containers.FirstOrDefault(c => c.ContainerId == snap.ContainerId);
-            if (summary is not null)
-            {
-                MaidProgressBar.DrawCapacityBar(summary.PlannedOccupiedSlots, summary.EffectiveCapacity, theme, originalSlots: summary.OriginalOccupiedSlots);
-                var grouped = _plan!.Layout.Placements
-                    .Where(pl => pl.TargetContainerId == snap.ContainerId)
-                    .GroupBy(pl => _metadataService.GetItemMetadata(pl.OriginalStack.ItemId)?.UiCategoryName ?? "Uncategorized")
-                    .OrderByDescending(g => g.Count())
-                    .Take(8);
-                foreach (var grp in grouped)
-                {
-                    ImGui.TextColored(p.TextSecondary, $"• {grp.Key}: {grp.Count()} slot(s)");
-                }
-            }
-
-            ImGui.EndTable();
         }
     }
 

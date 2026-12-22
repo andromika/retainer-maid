@@ -636,76 +636,35 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
-        if ((srcIsSaddlebag || dstIsSaddlebag) && saddlebagAddon == null)
+        if ((srcIsSaddlebag || dstIsSaddlebag) && (saddlebagAddon == null || _condition[ConditionFlag.OccupiedSummoningBell]))
         {
-            errorMessage = "Chocobo Saddlebag window must be open to move items.";
+            errorMessage = "Chocobo Saddlebag window must be open (and Retainer Bell closed) to move saddlebag items.";
             _log.Warning(errorMessage);
             return false;
         }
 
-        if ((srcIsRetainer || dstIsRetainer) && retainerInvAddon == null)
+        if (srcIsRetainer || dstIsRetainer)
         {
-            errorMessage = "Retainer Inventory window must be open to move items.";
-            _log.Warning(errorMessage);
-            return false;
+            var rm = RetainerManager.Instance();
+            if (rm == null || !rm->IsReady || retainerInvAddon == null || GetReadyVisibleAddon("SelectString") != null)
+            {
+                errorMessage = "RetainerManager must be ready and Retainer Inventory window open (past SelectString) to move retainer items.";
+                _log.Warning(errorMessage);
+                return false;
+            }
         }
 
-        // Cross-container transfers (Player <-> Retainer, Player <-> Saddlebag) invoke the native
-        // AgentInventoryContext handler ("Entrust to Retainer", "Retrieve", "Add to Saddlebag", "Remove All from Saddlebag").
-        if (srcIsPlayer && dstIsRetainer)
-        {
-            return TryInvokeContextTransfer(
-                srcType,
-                command.SourceSlotIndex,
-                playerInvAddon->Id,
-                command,
-                TransferDirection.EntrustToRetainer,
-                out errorMessage);
-        }
-
-        if (srcIsRetainer && dstIsPlayer)
-        {
-            return TryInvokeContextTransfer(
-                srcType,
-                command.SourceSlotIndex,
-                retainerInvAddon->Id,
-                command,
-                TransferDirection.RetrieveFromRetainer,
-                out errorMessage);
-        }
-
-        if (srcIsPlayer && dstIsSaddlebag)
-        {
-            return TryInvokeContextTransfer(
-                srcType,
-                command.SourceSlotIndex,
-                playerInvAddon->Id,
-                command,
-                TransferDirection.AddToSaddlebag,
-                out errorMessage);
-        }
-
-        if (srcIsSaddlebag && dstIsPlayer)
-        {
-            return TryInvokeContextTransfer(
-                srcType,
-                command.SourceSlotIndex,
-                saddlebagAddon->Id,
-                command,
-                TransferDirection.RetrieveFromSaddlebag,
-                out errorMessage);
-        }
-
-        // Same-container move / stack merge
+        // Full-stack transfer via FFXIV's native InventoryManager.MoveItemSlot with check=true (1),
+        // targeting the exact pre-resolved empty or stack-merge destination slot.
         var result = invManager->MoveItemSlot(
             srcType,
             (ushort)command.SourceSlotIndex,
             dstType,
             (ushort)command.DestinationSlotIndex,
-            false);
+            true);
 
         RecordAction(DateTimeOffset.UtcNow);
-        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result}.");
+        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, check=true, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result}.");
         if (result != 0)
         {
             errorMessage = $"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}) failed with code {result}.";
@@ -715,189 +674,6 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
         errorMessage = null;
         return true;
-    }
-
-    private enum TransferDirection
-    {
-        EntrustToRetainer,
-        RetrieveFromRetainer,
-        AddToSaddlebag,
-        RetrieveFromSaddlebag,
-    }
-
-    private bool TryInvokeContextTransfer(
-        InventoryType srcType,
-        int srcSlotIndex,
-        uint ownerAddonId,
-        MovementCommand command,
-        TransferDirection direction,
-        out string? errorMessage)
-    {
-        var ctxAgent = AgentInventoryContext.Instance();
-        if (ctxAgent == null)
-        {
-            errorMessage = "AgentInventoryContext unavailable.";
-            return false;
-        }
-
-        ctxAgent->OpenForItemSlot(srcType, srcSlotIndex, 0, ownerAddonId);
-
-        var count = ctxAgent->ContextItemCount;
-        if (count <= 0)
-        {
-            CloseContextMenuIfVisible();
-            errorMessage = $"Inventory context menu returned no actions for {srcType}:{srcSlotIndex} ({direction}).";
-            _log.Warning($"[Transfer] {errorMessage}");
-            return false;
-        }
-
-        var startIdx = ctxAgent->ContexItemStartIndex;
-        var eventParams = ctxAgent->EventParams;
-        var eventIds = ctxAgent->EventIds;
-        var infos = ctxAgent->ContextCallbackInfos;
-
-        var matchedIndex = -1;
-        var matchedLabel = string.Empty;
-        var availableLabels = new List<string>(count);
-
-        for (var i = 0; i < count; i++)
-        {
-            var disabled = ctxAgent->IsContextItemDisabled(i);
-            var paramIdx = startIdx + i;
-            var labelText = paramIdx >= 0 && paramIdx < eventParams.Length
-                ? ReadAtkString(eventParams[paramIdx])
-                : string.Empty;
-
-            if (string.IsNullOrWhiteSpace(labelText) && infos != null && infos[i].LabelId != 0)
-            {
-                labelText = ResolveAddonText(infos[i].LabelId);
-            }
-
-            var eventId = i < eventIds.Length ? eventIds[i] : (byte)0;
-            availableLabels.Add($"[{i}] ev={eventId} '{labelText}' disabled={disabled}");
-
-            if (disabled)
-            {
-                continue;
-            }
-
-            if (MatchesTransferLabel(direction, labelText))
-            {
-                matchedIndex = i;
-                matchedLabel = labelText;
-                break;
-            }
-        }
-
-        if (matchedIndex < 0)
-        {
-            CloseContextMenuIfVisible();
-            errorMessage = $"No matching '{direction}' context action found for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity}). Entries: {string.Join("; ", availableLabels)}";
-            _log.Warning($"[Transfer] {errorMessage}");
-            return false;
-        }
-
-        var matchedEventId = matchedIndex < eventIds.Length ? eventIds[matchedIndex] : (byte)0;
-        if (infos != null && infos[matchedIndex].IsCustomItemContextMenu && infos[matchedIndex].Handler != null)
-        {
-            var chosen = infos[matchedIndex];
-            chosen.Handler->HandleCallback((uint)srcSlotIndex, srcType, (InventoryContextFlag)0, chosen.CallbackParam);
-            CloseContextMenuIfVisible();
-        }
-        else
-        {
-            var contextMenu = GetReadyVisibleAddon("ContextMenu");
-            if (contextMenu != null)
-            {
-                var vals = stackalloc AtkValue[4];
-                vals[0].SetInt(0);
-                vals[1].SetInt(matchedIndex);
-                vals[2].SetInt(0);
-                vals[3].SetInt(0);
-                contextMenu->FireCallback(4, vals, true);
-            }
-            else
-            {
-                var retVal = new AtkValue();
-                var vals = stackalloc AtkValue[2];
-                vals[0].SetInt(0);
-                vals[1].SetInt(matchedIndex);
-                ctxAgent->ReceiveEvent(&retVal, vals, 2, 0);
-                CloseContextMenuIfVisible();
-            }
-        }
-
-        RecordAction(DateTimeOffset.UtcNow);
-
-        _log.Info($"[Transfer] Invoked '{matchedLabel}' (idx={matchedIndex}, ev={matchedEventId}) for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity} -> {command.DestinationContainerId}).");
-
-        errorMessage = null;
-        return true;
-    }
-
-    private static string ReadAtkString(AtkValue value)
-    {
-        return value.GetValueAsString() ?? string.Empty;
-    }
-
-    private string ResolveAddonText(uint labelId)
-    {
-        if (_addonSheet is null || labelId == 0)
-        {
-            return string.Empty;
-        }
-
-        var row = _addonSheet.GetRowOrDefault(labelId);
-        return row.HasValue ? row.Value.Text.ExtractText() : string.Empty;
-    }
-
-    private static bool MatchesTransferLabel(TransferDirection direction, string labelText)
-    {
-        if (string.IsNullOrWhiteSpace(labelText))
-        {
-            return false;
-        }
-
-        // Never invoke destructive, market-listing, or partial-quantity split actions.
-        if (labelText.Contains("Quantity", StringComparison.OrdinalIgnoreCase)
-            || labelText.Contains("Discard", StringComparison.OrdinalIgnoreCase)
-            || labelText.Contains("Sell", StringComparison.OrdinalIgnoreCase)
-            || labelText.Contains("Put Up", StringComparison.OrdinalIgnoreCase)
-            || labelText.Contains("Lower", StringComparison.OrdinalIgnoreCase)
-            || labelText.Contains("Desynth", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return direction switch
-        {
-            TransferDirection.EntrustToRetainer =>
-                string.Equals(labelText, "Entrust to Retainer", StringComparison.OrdinalIgnoreCase)
-                || labelText.Contains("Entrust", StringComparison.OrdinalIgnoreCase),
-            TransferDirection.RetrieveFromRetainer =>
-                string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
-                || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
-            TransferDirection.AddToSaddlebag =>
-                labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase)
-                && !labelText.Contains("Remove", StringComparison.OrdinalIgnoreCase),
-            TransferDirection.RetrieveFromSaddlebag =>
-                string.Equals(labelText, "Remove All from Saddlebag", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(labelText, "Remove from Saddlebag", StringComparison.OrdinalIgnoreCase)
-                || (labelText.Contains("Remove", StringComparison.OrdinalIgnoreCase)
-                    && labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase))
-                || string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
-                || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
-            _ => false,
-        };
-    }
-
-    private void CloseContextMenuIfVisible()
-    {
-        var menu = GetReadyVisibleAddon("ContextMenu");
-        if (menu != null)
-        {
-            menu->Close(true);
-        }
     }
 
     public bool TrySortContainer(string containerId, out string? errorMessage)
@@ -1045,6 +821,10 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         if (addon == null)
         {
             addon = GetReadyVisibleAddon("InventoryRetainerLarge");
+        }
+        if (addon == null)
+        {
+            addon = GetReadyVisibleAddon("RetainerGrid");
         }
         return addon;
     }

@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.ExecutionPlanner;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
@@ -23,17 +24,18 @@ public sealed class CalculatedExecutionPlan
     public required CharacterInventoryState InventoryState { get; init; }
     public required ReorganizationPlan Plan { get; init; }
     public required IReadOnlyList<ExecutionMacroStep> MacroSteps { get; init; }
+    public ExecutionPlan? AtomicExecutionPlan { get; init; }
     public required DateTimeOffset CalculatedAtUtc { get; init; }
 }
 
 /// <summary>
-/// Manages the separately calculated execution plan derived from the current Planner state.
+/// Manages the separately calculated execution plan derived from the current Planner state
+/// using the new deadlock-free ExecutionPlanner (DeterministicPlanSolver).
 /// Automatically invalidates any previously calculated execution plan whenever the Planner
 /// layout, constraints, or underlying inventory snapshot change.
 /// </summary>
 public sealed class ExecutionPlanManager
 {
-    private readonly IMoveGraphService _moveGraphService;
     private readonly IPlanValidationService _planValidator;
 
     private string? _currentPlannerFingerprint;
@@ -45,7 +47,7 @@ public sealed class ExecutionPlanManager
         IMoveGraphService? moveGraphService = null,
         IPlanValidationService? planValidator = null)
     {
-        _moveGraphService = moveGraphService ?? new MoveGraphService();
+        _ = moveGraphService; // Legacy MoveGraphService is no longer used; replaced by ExecutionPlanner.
         _planValidator = planValidator ?? new PlanValidationService();
     }
 
@@ -138,19 +140,16 @@ public sealed class ExecutionPlanManager
             return null;
         }
 
-        var desiredQuantities = ExecutionPlanReconciler.ComputeDesiredQuantities(state, plannerPlan);
-
-        var (straightLayout, moveGraph) = ExecutionPlanReconciler.BuildStraightPath(
+        var bridged = ExecutionPlannerBridge.BuildPlan(
             state,
-            desiredQuantities,
-            protectedSlotKeys,
+            plannerPlan,
             metadataService,
             nowUtc,
-            excludedContainerItems: excludedContainerItems,
-            moveGraphService: _moveGraphService);
+            protectedSlotKeys: protectedSlotKeys,
+            excludedContainerItems: excludedContainerItems);
 
-        var effectiveLayout = straightLayout ?? plannerPlan.Layout;
-        var effectiveMoveGraph = moveGraph;
+        var effectiveLayout = bridged.EffectiveLayout;
+        var effectiveMoveGraph = bridged.MoveGraph;
         var validation = _planValidator.Validate(state, effectiveLayout, effectiveMoveGraph, dispositions, metadataService);
 
         var macroSteps = effectiveMoveGraph.Operations.Count == 0
@@ -174,6 +173,7 @@ public sealed class ExecutionPlanManager
             InventoryState = state,
             Plan = freshReorgPlan,
             MacroSteps = macroSteps,
+            AtomicExecutionPlan = bridged.ExecutionPlan,
             CalculatedAtUtc = nowUtc,
         };
         _wasInvalidated = false;

@@ -17,7 +17,7 @@ namespace RetainerMaid.Plugin.UI.Windows;
 /// <summary>
 /// Primary visual icon-grid cabinet Organizer supporting Original, Planned, and Diff views,
 /// stack-identity drag-and-drop, multi-selection, rich filtering, pop-out drawers,
-/// Undo/Redo, Reset to Proposal, and live MoveGraph + PlanValidation metrics (Sections 6 &amp; 7).
+/// Undo/Redo and Reset to Proposal (Sections 6 &amp; 7).
 /// </summary>
 public sealed class OrganizerWindow
 {
@@ -48,8 +48,6 @@ public sealed class OrganizerWindow
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
     private readonly Action _onNavigateToExecution;
-    private readonly Action _onCalculateExecutionPlan;
-    private readonly ExecutionPlanStepsWindow _executionPlanSteps;
     private readonly Action _onScanRequested;
     private readonly OriginalInventoryWindow _originalInventoryWindow;
     private readonly Action _onOpenOrganizationPreferences;
@@ -57,7 +55,6 @@ public sealed class OrganizerWindow
     private readonly Func<bool> _isPlanLocked;
     private readonly PlannerWizardPanel _smartPlanner = new();
     private bool _splitView;
-    private bool _showExecutionStepsPane;
     private bool _showReviewIssuesPane;
 
     private bool _showFilterDrawer;
@@ -74,8 +71,6 @@ public sealed class OrganizerWindow
         Action onResetToProposal,
         Action onRecalculatePlan,
         Action onNavigateToExecution,
-        Action onCalculateExecutionPlan,
-        ExecutionPlanStepsWindow executionPlanSteps,
         Action onScanRequested,
         OriginalInventoryWindow originalInventoryWindow,
         Action onOpenOrganizationPreferences,
@@ -93,8 +88,6 @@ public sealed class OrganizerWindow
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
         _onNavigateToExecution = onNavigateToExecution;
-        _onCalculateExecutionPlan = onCalculateExecutionPlan;
-        _executionPlanSteps = executionPlanSteps;
         _onScanRequested = onScanRequested;
         _originalInventoryWindow = originalInventoryWindow;
         _onOpenOrganizationPreferences = onOpenOrganizationPreferences;
@@ -207,7 +200,7 @@ public sealed class OrganizerWindow
         var splitHeight = MathF.Max(100f * s.Scale, availRegion.Y - footerReserve - tableChrome);
 
         var hasLeftPane = _splitView;
-        var hasRightPane = _smartPlanner.IsOpen || _showExecutionStepsPane || _showReviewIssuesPane;
+        var hasRightPane = _smartPlanner.IsOpen || _showReviewIssuesPane;
         var colCount = 1 + (hasLeftPane ? 1 : 0) + (hasRightPane ? 1 : 0);
 
         _organizerState.BeginBoxSelectFrame();
@@ -227,7 +220,7 @@ public sealed class OrganizerWindow
 
             if (hasRightPane)
             {
-                var wideRight = _showExecutionStepsPane || _showReviewIssuesPane;
+                var wideRight = _showReviewIssuesPane;
                 var maxRightWidth = wideRight ? 400f * s.Scale : 340f * s.Scale;
                 var minRightWidth = wideRight ? 260f * s.Scale : 220f * s.Scale;
                 var rightWidth = MathF.Min(
@@ -353,11 +346,6 @@ public sealed class OrganizerWindow
                 {
                     _organizerState.SetWizardNonMainContainers(null);
                     DrawReviewIssuesPane(plan, splitHeight, theme);
-                }
-                else if (_showExecutionStepsPane)
-                {
-                    _organizerState.SetWizardNonMainContainers(null);
-                    _executionPlanSteps.DrawPane(splitHeight, () => _showExecutionStepsPane = false);
                 }
                 else
                 {
@@ -1002,7 +990,6 @@ public sealed class OrganizerWindow
                 _showReviewIssuesPane = !_showReviewIssuesPane;
                 if (_showReviewIssuesPane)
                 {
-                    _showExecutionStepsPane = false;
                     _smartPlanner.Close(_organizerState);
                 }
             }
@@ -1059,24 +1046,11 @@ public sealed class OrganizerWindow
             return;
         }
 
-        var deadlock = plan.MoveGraph.Deadlock;
-        if (deadlock is not null)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusError);
-            ImGui.TextWrapped(deadlock.Reason);
-            ImGui.PopStyleColor();
-            ImGui.Spacing();
-        }
-
         var layoutIssues = plan.SpaceBudget?.Issues ?? [];
         if (layoutIssues.Count > 0)
         {
             foreach (var err in layoutIssues)
             {
-                if (deadlock is not null && string.Equals(err, deadlock.Reason, StringComparison.Ordinal))
-                {
-                    continue;
-                }
                 ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusError);
                 ImGui.TextWrapped($"• {err}");
                 ImGui.PopStyleColor();
@@ -1084,77 +1058,17 @@ public sealed class OrganizerWindow
             ImGui.Spacing();
         }
 
-        var blockedItems = deadlock?.BlockedItems ?? [];
-        if (blockedItems.Count == 0)
+        if (plan.SpaceBudget?.IsFeasible != false)
         {
-            if (plan.Validation.IsValid && plan.MoveGraph.IsFeasible && plan.SpaceBudget?.IsFeasible != false)
-            {
-                ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusSuccess);
-                ImGui.TextWrapped("All deadlock and validation issues have been resolved.");
-                ImGui.PopStyleColor();
-            }
-            else
-            {
-                ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
-                ImGui.TextWrapped("No specific blocked items were reported. Check the errors above.");
-                ImGui.PopStyleColor();
-            }
-            return;
+            ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusSuccess);
+            ImGui.TextWrapped("All layout issues have been resolved.");
+            ImGui.PopStyleColor();
         }
-
-        ImGui.TextColored(p.TextSecondary, $"{blockedItems.Count} item(s) causing deadlock — click an item to locate and highlight it:");
-        ImGui.Spacing();
-
-        for (var i = 0; i < blockedItems.Count; i++)
+        else if (layoutIssues.Count == 0)
         {
-            var item = blockedItems[i];
-            using var idScope = ImRaii.PushId(i);
-            using var borderCol = ImRaii.PushColor(
-                ImGuiCol.Border,
-                item.IsUniqueConflict ? MaidColors.StatusReview : MaidColors.StatusError);
-            using var card = MaidPanel.BeginSubtlePanel($"##BlockedItemCard_{i}", theme, Vector2.Zero, border: true);
-
-            var meta = _metadataService.GetItemMetadata(item.ItemId);
-            var itemName = meta?.Name ?? $"Item #{item.ItemId}";
-
-            if (meta is not null && _assets.TryGetItemIcon(meta.IconId, isHq: false, out var tex) && tex is not null)
-            {
-                ImGui.Image(tex.Handle, new Vector2(s.SmallIconSize, s.SmallIconSize));
-                ImGui.SameLine(0, 6f * s.Scale);
-            }
-
-            if (ImGui.Selectable($"{itemName} ×{item.Quantity}##locateBlocked_{i}", false, ImGuiSelectableFlags.None))
-            {
-                FocusProblematicSlot(item.OriginSlotKey, item.DestinationContainerId);
-            }
-
-            MaidBadge.Draw(
-                item.IsUniqueConflict ? FontAwesomeIcon.Clone : FontAwesomeIcon.Ban,
-                item.IsUniqueConflict ? "Unique Conflict" : "Capacity Blocked",
-                item.IsUniqueConflict ? MaidColors.StatusReview : MaidColors.StatusError,
-                theme);
-
             ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
-            ImGui.TextWrapped($"{item.SourceContainerName} → {item.DestinationContainerName}");
+            ImGui.TextWrapped("No specific issues were reported. Check the errors above.");
             ImGui.PopStyleColor();
-
-            ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
-            ImGui.TextWrapped(item.Reason);
-            ImGui.PopStyleColor();
-
-            if (!string.IsNullOrWhiteSpace(item.ConflictingSlotKey) && !string.IsNullOrWhiteSpace(item.ConflictingScopeContainerName))
-            {
-                if (MaidButton.Small(
-                    FontAwesomeIcon.Crosshairs,
-                    $"Locate copy in {item.ConflictingScopeContainerName}",
-                    theme,
-                    id: $"locateDup_{i}"))
-                {
-                    FocusProblematicSlot(item.ConflictingSlotKey, null);
-                }
-            }
-
-            ImGui.Dummy(new Vector2(0, 4f * s.Scale));
         }
     }
 
@@ -1262,29 +1176,10 @@ public sealed class OrganizerWindow
             DrawSmartPlannerSplitButton(theme);
         }
 
-        ImGui.SameLine(0, 6f * s.Scale);
-        using (ImRaii.Disabled(!plan.IsComplete))
-        {
-            var stepsClicked = _showExecutionStepsPane
-                ? MaidButton.Secondary(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps")
-                : MaidButton.Neutral(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps");
-            if (stepsClicked)
-            {
-                _showExecutionStepsPane = !_showExecutionStepsPane;
-                if (_showExecutionStepsPane)
-                {
-                    _showReviewIssuesPane = false;
-                    _smartPlanner.Close(_organizerState);
-                    _onCalculateExecutionPlan();
-                }
-            }
-        }
-
         ImGui.SameLine(0, 12f * s.Scale);
         using (ImRaii.Disabled(!plan.IsComplete))
         if (MaidButton.Primary(FontAwesomeIcon.ArrowRight, "Review Execution Plan", theme, id: "reviewPlan"))
         {
-            _onCalculateExecutionPlan();
             _onNavigateToExecution();
         }
     }
@@ -1357,14 +1252,12 @@ public sealed class OrganizerWindow
         {
             if (ImGui.Selectable("Organizer", _smartPlanner.Mode == SmartPlannerMode.Organizer))
             {
-                _showExecutionStepsPane = false;
                 _showReviewIssuesPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.Organizer, _organizerState);
             }
 
             if (ImGui.Selectable("Reduce Retainers", _smartPlanner.Mode == SmartPlannerMode.ReduceRetainers))
             {
-                _showExecutionStepsPane = false;
                 _showReviewIssuesPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.ReduceRetainers, _organizerState);
             }

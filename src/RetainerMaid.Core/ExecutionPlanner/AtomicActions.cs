@@ -22,15 +22,54 @@ public enum DiversionReason
     None = 0,
     BufferDump80Percent = 1,
     FullInventoryNoDropAtNext = 2,
+    UniqueUnblock = 3,
 }
+
+public enum UniqueConflictPolicy
+{
+    /// <summary>
+    /// Leave unresolvable conflicting unique items untouched in place and continue planning all other items.
+    /// </summary>
+    LeaveUntouched = 0,
+
+    /// <summary>
+    /// Block planning with a structured UniqueItemConflictError detailing every unresolvable conflict.
+    /// </summary>
+    BlockPlanning = 1,
+}
+
+public sealed record UntouchedUniqueItemRecord(
+    ContainerId CurrentContainer,
+    SlotRef SourceSlot,
+    uint ItemId,
+    string ItemName,
+    string ItemKey,
+    string UniqueKey,
+    ContainerId IntendedDestination,
+    string BlockingCopyLocation,
+    string BlockedMove,
+    string Reason);
+
+public sealed record IgnoredItemRecord(
+    ContainerId CurrentContainer,
+    SlotRef SourceSlot,
+    uint ItemId,
+    string ItemName,
+    string ItemKey,
+    ContainerId IntendedDestination,
+    string Reason);
 
 public sealed record AtomicAction
 {
     public AtomicActionType Type { get; init; }
     public string? RetainerId { get; init; }
     public ContainerType? TabId { get; init; }
+    public uint ItemId { get; init; }
+    public string? ItemName { get; init; }
     public string? ItemKey { get; init; }
     public string? ItemInstanceId { get; init; }
+    public bool IsUnique { get; init; }
+    public string? UniqueKey { get; init; }
     public int Quantity { get; init; }
     public SlotRef? FromSlot { get; init; }
     public DiversionReason Reason { get; init; }
@@ -67,15 +106,23 @@ public sealed record AtomicAction
         string itemInstanceId,
         int quantity,
         SlotRef fromSlot,
-        string toRetainerId) => new()
+        string toRetainerId,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null) => new()
         {
             Type = AtomicActionType.DepositToRetainer,
+            ItemId = itemId,
+            ItemName = itemName ?? itemKey,
             ItemKey = itemKey,
             ItemInstanceId = itemInstanceId,
+            IsUnique = isUnique,
+            UniqueKey = uniqueKey ?? itemKey,
             Quantity = quantity,
             FromSlot = fromSlot,
             RetainerId = toRetainerId,
-            Description = $"Deposit {quantity}x {itemKey} from {fromSlot} to retainer '{toRetainerId}'",
+            Description = $"Deposit {quantity}x {itemName ?? itemKey} from {fromSlot} to retainer '{toRetainerId}'",
         };
 
     public static AtomicAction RetrieveFromRetainer(
@@ -83,15 +130,23 @@ public sealed record AtomicAction
         string itemInstanceId,
         int quantity,
         string fromRetainerId,
-        SlotRef fromSlot) => new()
+        SlotRef fromSlot,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null) => new()
         {
             Type = AtomicActionType.RetrieveFromRetainer,
+            ItemId = itemId,
+            ItemName = itemName ?? itemKey,
             ItemKey = itemKey,
             ItemInstanceId = itemInstanceId,
+            IsUnique = isUnique,
+            UniqueKey = uniqueKey ?? itemKey,
             Quantity = quantity,
             RetainerId = fromRetainerId,
             FromSlot = fromSlot,
-            Description = $"Retrieve {quantity}x {itemKey} from retainer '{fromRetainerId}' ({fromSlot})",
+            Description = $"Retrieve {quantity}x {itemName ?? itemKey} from retainer '{fromRetainerId}' ({fromSlot})",
         };
 
     public static AtomicAction OpenSaddlebag(ContainerType tabId)
@@ -120,7 +175,11 @@ public sealed record AtomicAction
         string itemInstanceId,
         int quantity,
         SlotRef fromSlot,
-        ContainerType toTabId)
+        ContainerType toTabId,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null)
     {
         if (!ContainerId.IsSaddlebagType(toTabId))
         {
@@ -130,12 +189,16 @@ public sealed record AtomicAction
         return new()
         {
             Type = AtomicActionType.MoveInventoryToSaddlebag,
+            ItemId = itemId,
+            ItemName = itemName ?? itemKey,
             ItemKey = itemKey,
             ItemInstanceId = itemInstanceId,
+            IsUnique = isUnique,
+            UniqueKey = uniqueKey ?? itemKey,
             Quantity = quantity,
             FromSlot = fromSlot,
             TabId = toTabId,
-            Description = $"Move {quantity}x {itemKey} from {fromSlot} to {toTabId}",
+            Description = $"Move {quantity}x {itemName ?? itemKey} from {fromSlot} to {toTabId}",
         };
     }
 
@@ -144,7 +207,11 @@ public sealed record AtomicAction
         string itemInstanceId,
         int quantity,
         ContainerType fromTabId,
-        SlotRef fromSlot)
+        SlotRef fromSlot,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null)
     {
         if (!ContainerId.IsSaddlebagType(fromTabId))
         {
@@ -154,12 +221,16 @@ public sealed record AtomicAction
         return new()
         {
             Type = AtomicActionType.RetrieveFromSaddlebag,
+            ItemId = itemId,
+            ItemName = itemName ?? itemKey,
             ItemKey = itemKey,
             ItemInstanceId = itemInstanceId,
+            IsUnique = isUnique,
+            UniqueKey = uniqueKey ?? itemKey,
             Quantity = quantity,
             TabId = fromTabId,
             FromSlot = fromSlot,
-            Description = $"Retrieve {quantity}x {itemKey} from {fromTabId} ({fromSlot})",
+            Description = $"Retrieve {quantity}x {itemName ?? itemKey} from {fromTabId} ({fromSlot})",
         };
     }
 
@@ -178,17 +249,25 @@ public sealed class ExecutionPlan
     public WorldStateSnapshot FrozenInitialState { get; }
     public TargetPlan FrozenTargetPlan { get; }
     public IReadOnlyList<string> RetainerOrder { get; }
+    public IReadOnlyList<UntouchedUniqueItemRecord> UntouchedUniqueItems { get; }
+    public IReadOnlyList<IgnoredItemRecord> IgnoredUnmovableItems { get; }
 
     public ExecutionPlan(
         IEnumerable<AtomicAction> steps,
         WorldStateSnapshot frozenInitialState,
         TargetPlan frozenTargetPlan,
-        IEnumerable<string> retainerOrder)
+        IEnumerable<string> retainerOrder,
+        IEnumerable<UntouchedUniqueItemRecord>? untouchedUniqueItems = null,
+        IEnumerable<IgnoredItemRecord>? ignoredUnmovableItems = null)
     {
         Steps = new ReadOnlyCollection<AtomicAction>((steps ?? throw new ArgumentNullException(nameof(steps))).ToList());
         FrozenInitialState = (frozenInitialState ?? throw new ArgumentNullException(nameof(frozenInitialState))).DeepClone();
         FrozenTargetPlan = (frozenTargetPlan ?? throw new ArgumentNullException(nameof(frozenTargetPlan))).DeepClone();
         RetainerOrder = new ReadOnlyCollection<string>((retainerOrder ?? throw new ArgumentNullException(nameof(retainerOrder))).ToList());
+        UntouchedUniqueItems = new ReadOnlyCollection<UntouchedUniqueItemRecord>(
+            (untouchedUniqueItems ?? []).ToList());
+        IgnoredUnmovableItems = new ReadOnlyCollection<IgnoredItemRecord>(
+            (ignoredUnmovableItems ?? []).ToList());
     }
 }
 
@@ -208,6 +287,11 @@ public sealed record SolverDeadlockError(
     string Message,
     WorldStateSnapshot DiagnosticState)
     : PlannerError("SOLVER_DEADLOCK", Message);
+
+public sealed record UniqueItemConflictError(
+    IReadOnlyList<UntouchedUniqueItemRecord> Conflicts,
+    string Message)
+    : PlannerError("UNIQUE_ITEM_CONFLICT", Message);
 
 public readonly struct PlannerResult<T>
 {

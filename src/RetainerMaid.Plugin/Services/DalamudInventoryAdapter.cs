@@ -1,3 +1,4 @@
+using Dalamud.Game.Inventory;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
@@ -69,22 +70,61 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
 
     private readonly IClientState _clientState;
     private readonly IPlayerState _playerState;
+    private readonly IGameInventory _gameInventory;
     private readonly IInventoryIdentityService _identityService;
     private readonly IMetadataService _metadataService;
 
     public DalamudInventoryAdapter(
         IClientState clientState,
         IPlayerState playerState,
+        IGameInventory gameInventory,
         IInventoryIdentityService identityService,
         IMetadataService metadataService)
     {
         _clientState = clientState ?? throw new ArgumentNullException(nameof(clientState));
         _playerState = playerState ?? throw new ArgumentNullException(nameof(playerState));
+        _gameInventory = gameInventory ?? throw new ArgumentNullException(nameof(gameInventory));
         _identityService = identityService ?? throw new ArgumentNullException(nameof(identityService));
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
     }
 
     public bool IsCharacterLoaded => _clientState.IsLoggedIn && _playerState.IsLoaded && _playerState.ContentId != 0;
+
+    /// <summary>Returns the currently open retainer's ID if its inventory pages are live-loaded.</summary>
+    public ulong? GetLiveLoadedRetainerId()
+    {
+        if (!IsCharacterLoaded)
+        {
+            return null;
+        }
+
+        var invManager = InventoryManager.Instance();
+        var rm = RetainerManager.Instance();
+        if (invManager == null || rm == null || !rm->IsReady)
+        {
+            return null;
+        }
+
+        var active = rm->GetActiveRetainer();
+        if (active == null || active->RetainerId == 0 || !active->Available)
+        {
+            return null;
+        }
+
+        return AreAllLoaded(invManager, RetainerBags) ? active->RetainerId : null;
+    }
+
+    /// <summary>Returns true when Chocobo Saddlebag bags are live-loaded in memory.</summary>
+    public bool IsSaddlebagLiveLoaded()
+    {
+        if (!IsCharacterLoaded)
+        {
+            return false;
+        }
+
+        var invManager = InventoryManager.Instance();
+        return invManager != null && AreAllLoaded(invManager, SaddlebagBags);
+    }
 
     /// <summary>Returns the armory InventoryType for an equippable item, if it has a section.</summary>
     public bool TryGetArmouryInventoryType(uint itemId, out InventoryType inventoryType)
@@ -251,36 +291,70 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
                 return null;
             }
 
-            for (var slotIndex = 0; slotIndex < container->Size; slotIndex++)
+            // Read directly from Dalamud's IGameInventory (validated game inventory view)
+            var dalamudItems = _gameInventory.GetInventoryItems((GameInventoryType)(int)invType);
+            for (var i = 0; i < dalamudItems.Length; i++)
             {
-                var slot = container->GetInventorySlot(slotIndex);
-                if (slot == null || slot->IsEmpty() || slot->ItemId == 0 || slot->Quantity <= 0)
+                var gItem = dalamudItems[i];
+                var baseItemId = gItem.BaseItemId != 0 ? gItem.BaseItemId : gItem.ItemId;
+                if (gItem.IsEmpty || baseItemId == 0 || gItem.Quantity <= 0)
                 {
                     continue;
                 }
 
-                var itemMeta = _metadataService.GetItemMetadata(slot->ItemId);
+                var slotIndex = (int)gItem.InventorySlot;
+                // Skip symbolic/phantom slots if present in raw InventoryManager
+                var rawSlot = slotIndex >= 0 && slotIndex < container->Size
+                    ? container->GetInventorySlot(slotIndex)
+                    : null;
+                if (rawSlot != null && rawSlot->IsSymbolic)
+                {
+                    continue;
+                }
+
+                var itemMeta = _metadataService.GetItemMetadata(baseItemId);
                 var maxStackSize = itemMeta?.StackSize ?? 1;
-                var materiaIds = slot->Materia.ToArray();
-                var materiaGrades = slot->MateriaGrades.ToArray();
-                var stainIds = slot->Stains.ToArray();
+                var flags = CoreItemFlags.None;
+                if (gItem.IsHq)
+                {
+                    flags |= CoreItemFlags.HighQuality;
+                }
+                if (gItem.IsCompanyCrestApplied)
+                {
+                    flags |= CoreItemFlags.CompanyCrestApplied;
+                }
+                if (gItem.IsRelic)
+                {
+                    flags |= CoreItemFlags.Relic;
+                }
+                if (gItem.IsCollectable)
+                {
+                    flags |= CoreItemFlags.Collectable;
+                }
 
                 var stack = new ItemStack
                 {
                     ContainerId = containerId,
                     SubContainerKey = invType.ToString(),
                     SlotIndex = slotIndex,
-                    ItemId = slot->ItemId,
-                    Quantity = slot->Quantity,
-                    IsHq = slot->IsHighQuality(),
-                    SpiritbondOrCollectability = slot->SpiritbondOrCollectability,
-                    Condition = slot->Condition,
-                    MateriaIds = materiaIds,
-                    MateriaGrades = materiaGrades,
-                    StainIds = stainIds,
-                    GlamourId = slot->GlamourId,
-                    CrafterContentId = slot->CrafterContentId,
-                    Flags = (CoreItemFlags)(int)slot->Flags,
+                    ItemId = baseItemId,
+                    Quantity = gItem.Quantity,
+                    IsHq = gItem.IsHq,
+                    SpiritbondOrCollectability = rawSlot != null
+                        ? rawSlot->SpiritbondOrCollectability
+                        : (ushort)Math.Clamp(gItem.SpiritbondOrCollectability, 0u, ushort.MaxValue),
+                    Condition = rawSlot != null
+                        ? rawSlot->Condition
+                        : (ushort)Math.Clamp(gItem.Condition, 0u, ushort.MaxValue),
+                    // Read raw InventoryItem.Materia/MateriaGrades directly so non-gear items that
+                    // pack metadata into materia slots (such as Ceremony Invitation #8699 dates)
+                    // are never stripped by Dalamud's GameInventoryItem.Materia property.
+                    MateriaIds = rawSlot != null ? rawSlot->Materia.ToArray() : gItem.Materia.ToArray(),
+                    MateriaGrades = rawSlot != null ? rawSlot->MateriaGrades.ToArray() : gItem.MateriaGrade.ToArray(),
+                    StainIds = rawSlot != null ? rawSlot->Stains.ToArray() : gItem.Stains.ToArray(),
+                    GlamourId = rawSlot != null ? rawSlot->GlamourId : gItem.GlamourId,
+                    CrafterContentId = rawSlot != null ? rawSlot->CrafterContentId : 0UL,
+                    Flags = flags,
                     CapturedAtUtc = nowUtc,
                 };
 
@@ -353,10 +427,6 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
         if (containerId == PlayerPremiumSaddlebagId && finder->IsSaddleBagCached)
         {
             var items = ReadItemFinderSlots(containerId, finder->PremiumSaddleBagItemIds, finder->PremiumSaddleBagItemCount, "PremiumSaddleBag", 35, nowUtc);
-            if (items.Count == 0)
-            {
-                return null;
-            }
             return BuildGameCachedSnapshot(descriptor, nowUtc, items);
         }
 

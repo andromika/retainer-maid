@@ -55,6 +55,21 @@ public readonly record struct ContainerId : IComparable<ContainerId>
         ContainerType.SaddlebagPremiumTab1 or
         ContainerType.SaddlebagPremiumTab2;
 
+    /// <summary>
+    /// Returns the FFXIV uniqueness domain key for this container.
+    /// Standard Saddlebag tabs 1 &amp; 2 share one uniqueness domain;
+    /// Premium Saddlebag tabs 1 &amp; 2 share one uniqueness domain;
+    /// PlayerInventory and each Retainer have their own domains.
+    /// </summary>
+    public string GetUniquenessDomain() => Type switch
+    {
+        ContainerType.PlayerInventory => "PlayerInventory",
+        ContainerType.SaddlebagStandardTab1 or ContainerType.SaddlebagStandardTab2 => "SaddlebagStandard",
+        ContainerType.SaddlebagPremiumTab1 or ContainerType.SaddlebagPremiumTab2 => "SaddlebagPremium",
+        ContainerType.Retainer => $"Retainer:{RetainerId}",
+        _ => ToString(),
+    };
+
     public int CompareTo(ContainerId other)
     {
         var typeCmp = Type.CompareTo(other.Type);
@@ -84,17 +99,25 @@ public readonly record struct SlotRef(ContainerId Container, int SlotIndex) : IC
 public sealed record ItemInstance
 {
     public string InstanceId { get; }
+    public uint ItemId { get; }
+    public string ItemName { get; }
     public string ItemKey { get; }
     public int Quantity { get; }
     public SlotRef SourceSlot { get; }
     public bool IsLocked { get; }
+    public bool IsUnique { get; }
+    public string UniqueKey { get; }
 
     public ItemInstance(
         string itemKey,
         int quantity,
         SlotRef sourceSlot,
         bool isLocked = false,
-        string? instanceId = null)
+        string? instanceId = null,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null)
     {
         if (string.IsNullOrWhiteSpace(itemKey))
         {
@@ -106,23 +129,44 @@ public sealed record ItemInstance
             throw new ArgumentOutOfRangeException(nameof(quantity), "Quantity must be positive.");
         }
 
+        ItemId = itemId;
+        ItemName = string.IsNullOrWhiteSpace(itemName) ? itemKey : itemName;
         ItemKey = itemKey;
         Quantity = quantity;
         SourceSlot = sourceSlot;
         IsLocked = isLocked;
+        IsUnique = isUnique;
+        UniqueKey = !string.IsNullOrWhiteSpace(uniqueKey)
+            ? uniqueKey
+            : (itemId != 0 ? $"id:{itemId}" : itemKey);
         InstanceId = string.IsNullOrWhiteSpace(instanceId)
             ? $"{sourceSlot}:{itemKey}:{quantity}"
             : instanceId;
     }
 
+    public bool MatchesUniqueIdentity(ItemInstance other)
+    {
+        if (!IsUnique || !other.IsUnique)
+        {
+            return false;
+        }
+
+        if (ItemId != 0 && other.ItemId != 0)
+        {
+            return ItemId == other.ItemId;
+        }
+
+        return string.Equals(UniqueKey, other.UniqueKey, StringComparison.Ordinal);
+    }
+
     public ItemInstance WithLocked(bool isLocked) =>
-        new(ItemKey, Quantity, SourceSlot, isLocked, InstanceId);
+        new(ItemKey, Quantity, SourceSlot, isLocked, InstanceId, IsUnique, UniqueKey, ItemId, ItemName);
 
     public ItemInstance WithQuantity(int quantity, string? instanceId = null) =>
-        new(ItemKey, quantity, SourceSlot, IsLocked, instanceId ?? InstanceId);
+        new(ItemKey, quantity, SourceSlot, IsLocked, instanceId ?? InstanceId, IsUnique, UniqueKey, ItemId, ItemName);
 
     public ItemInstance WithSlot(SlotRef newSlot) =>
-        new(ItemKey, Quantity, newSlot, IsLocked, InstanceId);
+        new(ItemKey, Quantity, newSlot, IsLocked, InstanceId, IsUnique, UniqueKey, ItemId, ItemName);
 }
 
 public sealed class ContainerState
@@ -161,13 +205,21 @@ public sealed class ContainerState
 
 /// <summary>
 /// Immutable snapshot of all relevant containers once frozen.
+/// Also captures read-only player-side Unique item IDs (Equipped Gear + Armoury Chest)
+/// and their human-readable locations for actionable diagnostics.
 /// </summary>
 public sealed class WorldStateSnapshot
 {
     public DateTimeOffset Timestamp { get; }
     public IReadOnlyDictionary<ContainerId, ContainerState> Containers { get; }
+    public IReadOnlySet<uint> ReadOnlyPlayerUniqueIds { get; }
+    public IReadOnlyDictionary<uint, string> ReadOnlyPlayerUniqueLocations { get; }
 
-    public WorldStateSnapshot(DateTimeOffset timestamp, IEnumerable<ContainerState> containers)
+    public WorldStateSnapshot(
+        DateTimeOffset timestamp,
+        IEnumerable<ContainerState> containers,
+        IEnumerable<uint>? readOnlyPlayerUniqueIds = null,
+        IReadOnlyDictionary<uint, string>? readOnlyPlayerUniqueLocations = null)
     {
         Timestamp = timestamp;
         var dict = new Dictionary<ContainerId, ContainerState>();
@@ -177,6 +229,20 @@ public sealed class WorldStateSnapshot
         }
 
         Containers = new ReadOnlyDictionary<ContainerId, ContainerState>(dict);
+
+        var uniqueIds = new HashSet<uint>(readOnlyPlayerUniqueIds ?? []);
+        var locations = new Dictionary<uint, string>();
+        if (readOnlyPlayerUniqueLocations is not null)
+        {
+            foreach (var (id, loc) in readOnlyPlayerUniqueLocations)
+            {
+                uniqueIds.Add(id);
+                locations[id] = loc;
+            }
+        }
+
+        ReadOnlyPlayerUniqueIds = uniqueIds;
+        ReadOnlyPlayerUniqueLocations = new ReadOnlyDictionary<uint, string>(locations);
     }
 
     public bool HasPremiumSaddlebag =>
@@ -192,7 +258,11 @@ public sealed class WorldStateSnapshot
         Containers.TryGetValue(id, out state!);
 
     public WorldStateSnapshot DeepClone() =>
-        new(Timestamp, Containers.Values.Select(c => c.DeepClone()));
+        new(
+            Timestamp,
+            Containers.Values.Select(c => c.DeepClone()),
+            ReadOnlyPlayerUniqueIds,
+            ReadOnlyPlayerUniqueLocations);
 }
 
 public sealed record TargetAssignment

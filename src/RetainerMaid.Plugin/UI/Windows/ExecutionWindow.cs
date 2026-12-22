@@ -83,6 +83,8 @@ public sealed class ExecutionWindow
     private int _autoDeferredCount;
     private int _autoSkippedCount;
     private ReconciliationReport? _autoReconciliation;
+    private ExecutionCompletionReport? _completionReport;
+    private IReadOnlyList<string> _containersNeedingRefresh = [];
 
     public ExecutionWindow(
         ThemeManager themeManager,
@@ -164,6 +166,16 @@ public sealed class ExecutionWindow
     public void SetDryRunSession(DryRunSimulationSession? session)
     {
         _dryRunSession = session;
+    }
+
+    public void SetCompletionReport(ExecutionCompletionReport? report)
+    {
+        _completionReport = report;
+    }
+
+    public void UpdateRefreshPrompt(IReadOnlyList<string> containersNeedingRefresh)
+    {
+        _containersNeedingRefresh = containersNeedingRefresh ?? [];
     }
 
     public void UpdateGuidedSession(
@@ -356,6 +368,29 @@ public sealed class ExecutionWindow
     {
         var p = theme.Palette;
         var s = theme.Style;
+
+        if (_containersNeedingRefresh.Count > 0)
+        {
+            using (var panel = MaidPanel.BeginSubtlePanel("##InventoryRefreshPrompt", theme, Vector2.Zero, border: true))
+            {
+                StatusIndicator.DrawBadge(MaidSemanticStatus.RequiresReview, theme, "REFRESH NEEDED");
+                ImGui.SameLine(0, 8f * s.Scale);
+                ImGui.TextColored(
+                    MaidColors.StatusReview,
+                    "Open these inventories in-game to refresh live item counts (prevents stale/extra items):");
+                ImGui.SameLine(0, 8f * s.Scale);
+                if (MaidButton.Small("Scan Now##ScanNowRefresh", theme))
+                {
+                    _onRefreshLiveScan();
+                }
+
+                ImGui.PushStyleColor(ImGuiCol.Text, p.TextPrimary);
+                ImGui.TextWrapped(string.Join(", ", _containersNeedingRefresh));
+                ImGui.PopStyleColor();
+            }
+            ImGui.Spacing();
+        }
+
         var plannerPlan = _plan;
         if (plannerPlan is null || _state is null || _state.CharacterContentId == 0)
         {
@@ -552,6 +587,12 @@ public sealed class ExecutionWindow
             {
                 _onStartGuided();
             }
+        }
+
+        if (_completionReport is not null && _completionReport.Mode == ExecutionMode.Guided)
+        {
+            ImGui.Spacing();
+            DrawCompletionReportCard(_completionReport, theme);
         }
 
         if (_guidedSession is null)
@@ -1024,6 +1065,12 @@ public sealed class ExecutionWindow
                 $"Summoning Bell switching to '{retName}'...");
         }
 
+        if (_completionReport is not null && _completionReport.Mode == ExecutionMode.Automated)
+        {
+            ImGui.Spacing();
+            DrawCompletionReportCard(_completionReport, theme);
+        }
+
         if (_autoRun is null)
         {
             ImGui.Spacing();
@@ -1129,6 +1176,62 @@ public sealed class ExecutionWindow
         {
             OperationTimeline.DrawJournalTimelineTable("##AutoTimelineTbl", _autoRun.Entries, containerNames, _metadataService, _assets, theme);
             ImGui.TreePop();
+        }
+    }
+
+    private void DrawCompletionReportCard(ExecutionCompletionReport report, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var panel = MaidPanel.BeginSubtlePanel("##ExecutionCompletionReportCard", theme, Vector2.Zero, border: true);
+
+        var badgeStatus = report.MatchedPlanExactly
+            ? MaidSemanticStatus.Successful
+            : MaidSemanticStatus.RequiresReview;
+        var badgeText = report.MatchedPlanExactly
+            ? "EXECUTION COMPLETED"
+            : "COMPLETED WITH NOTES";
+
+        StatusIndicator.DrawBadge(badgeStatus, theme, badgeText);
+        ImGui.SameLine(0, 8f * s.Scale);
+        ImGui.TextColored(
+            report.MatchedPlanExactly ? MaidColors.StatusSuccess : MaidColors.StatusReview,
+            report.SummaryLine);
+
+        ImGui.SameLine(0, 10f * s.Scale);
+        if (MaidButton.Small("Dismiss##DismissCompletionReport", theme))
+        {
+            _completionReport = null;
+            return;
+        }
+
+        if (report.ItemsNotMoved.Count > 0)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(MaidColors.StatusError, $"Items supposed to move that didn't ({report.ItemsNotMoved.Count}):");
+            foreach (var item in report.ItemsNotMoved)
+            {
+                var qtyPrefix = item.Quantity > 1 ? $"{item.Quantity}x " : string.Empty;
+                ImGui.BulletText($"[{item.Category}] {qtyPrefix}{item.ItemName} ({item.Route}) — {item.Reason}");
+            }
+        }
+
+        if (report.Deviations.Count > 0)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(MaidColors.StatusReview, $"Differences from original plan ({report.Deviations.Count}):");
+            foreach (var dev in report.Deviations)
+            {
+                ImGui.BulletText($"[{dev.Category}] {dev.ItemName} ({dev.Route}) — {dev.Reason}");
+            }
+        }
+
+        if (report.MatchedPlanExactly)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+            ImGui.TextWrapped("Every planned item moved to its target inventory with zero deviations or skipped items.");
+            ImGui.PopStyleColor();
         }
     }
 

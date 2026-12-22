@@ -36,6 +36,9 @@ public sealed class VirtualContainer
         throw new InvalidOperationException($"Container {Id} has no free slots.");
     }
 
+    public bool ContainsItemId(uint itemId) =>
+        itemId != 0 && Items.Any(i => i.ItemId == itemId);
+
     public ContainerState ToImmutable() => new(Id, TotalCapacity, Items);
 }
 
@@ -46,6 +49,8 @@ public sealed class VirtualContainer
 public sealed class VirtualState
 {
     private readonly Dictionary<ContainerId, VirtualContainer> _containers;
+    private readonly HashSet<uint> _readOnlyPlayerUniqueIds;
+    private readonly Dictionary<uint, string> _readOnlyPlayerUniqueLocations;
 
     public VirtualState(WorldStateSnapshot frozenSnapshot)
     {
@@ -55,9 +60,19 @@ public sealed class VirtualState
         {
             _containers[id] = new VirtualContainer(id, container.TotalCapacity, container.Items);
         }
+
+        _readOnlyPlayerUniqueIds = new HashSet<uint>(frozenSnapshot.ReadOnlyPlayerUniqueIds);
+        _readOnlyPlayerUniqueLocations = new Dictionary<uint, string>(frozenSnapshot.ReadOnlyPlayerUniqueLocations);
     }
 
     public IReadOnlyDictionary<ContainerId, VirtualContainer> Containers => _containers;
+    public IReadOnlySet<uint> ReadOnlyPlayerUniqueIds => _readOnlyPlayerUniqueIds;
+    public IReadOnlyDictionary<uint, string> ReadOnlyPlayerUniqueLocations => _readOnlyPlayerUniqueLocations;
+
+    public string GetReadOnlyUniqueLocation(uint itemId) =>
+        _readOnlyPlayerUniqueLocations.TryGetValue(itemId, out var loc) && !string.IsNullOrWhiteSpace(loc)
+            ? loc
+            : "Equipped Gear / Armoury Chest";
 
     public VirtualContainer PlayerInventory => Get(ContainerId.PlayerInventory);
 
@@ -68,6 +83,111 @@ public sealed class VirtualState
 
     public bool TryGet(ContainerId id, out VirtualContainer container) =>
         _containers.TryGetValue(id, out container!);
+
+    public bool HasUniqueConflict(ContainerId destination, ItemInstance item)
+    {
+        if (!item.IsUnique)
+        {
+            return false;
+        }
+
+        if (destination.Type == ContainerType.PlayerInventory &&
+            item.ItemId != 0 &&
+            _readOnlyPlayerUniqueIds.Contains(item.ItemId))
+        {
+            return true;
+        }
+
+        return HasUniqueItemInDomain(destination, item.UniqueKey, item.ItemId, excludeInstanceId: item.InstanceId);
+    }
+
+    public bool HasUniqueItemInDomain(
+        ContainerId targetContainer,
+        string uniqueKey,
+        uint itemId = 0,
+        string? excludeInstanceId = null)
+    {
+        if (targetContainer.Type == ContainerType.PlayerInventory &&
+            itemId != 0 &&
+            _readOnlyPlayerUniqueIds.Contains(itemId))
+        {
+            return true;
+        }
+
+        var domain = targetContainer.GetUniquenessDomain();
+        foreach (var (id, container) in _containers)
+        {
+            if (!string.Equals(id.GetUniquenessDomain(), domain, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (var existing in container.Items)
+            {
+                if (!existing.IsUnique)
+                {
+                    continue;
+                }
+
+                if (excludeInstanceId is not null &&
+                    string.Equals(existing.InstanceId, excludeInstanceId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var matches = (itemId != 0 && existing.ItemId != 0)
+                    ? existing.ItemId == itemId
+                    : string.Equals(existing.UniqueKey, uniqueKey, StringComparison.Ordinal);
+
+                if (matches)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public ItemInstance? FindConflictingUniqueItemInDomain(
+        ContainerId targetContainer,
+        ItemInstance item)
+    {
+        if (!item.IsUnique)
+        {
+            return null;
+        }
+
+        var domain = targetContainer.GetUniquenessDomain();
+        foreach (var (id, container) in _containers)
+        {
+            if (!string.Equals(id.GetUniquenessDomain(), domain, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (var existing in container.Items)
+            {
+                if (!string.Equals(existing.InstanceId, item.InstanceId, StringComparison.Ordinal) &&
+                    existing.MatchesUniqueIdentity(item))
+                {
+                    return existing;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public void LockItem(ContainerId containerId, string instanceId)
+    {
+        var container = Get(containerId);
+        var idx = container.Items.FindIndex(i => string.Equals(i.InstanceId, instanceId, StringComparison.Ordinal));
+        if (idx >= 0)
+        {
+            container.Items[idx] = container.Items[idx].WithLocked(true);
+        }
+    }
 
     public ItemInstance Transfer(ContainerId from, ContainerId to, string instanceId)
     {
@@ -89,6 +209,12 @@ public sealed class VirtualState
         if (destination.FreeSlots() < 1)
         {
             throw new InvalidOperationException($"Invariant violation: destination {to} has 0 free slots.");
+        }
+
+        if (HasUniqueConflict(to, item))
+        {
+            throw new InvalidOperationException(
+                $"Invariant violation: unique item '{item.ItemKey}' ({item.UniqueKey}) already exists in destination domain '{to.GetUniquenessDomain()}'.");
         }
 
         source.Items.RemoveAt(idx);
@@ -135,7 +261,11 @@ public sealed class VirtualState
     }
 
     public WorldStateSnapshot ToSnapshot(DateTimeOffset timestamp) =>
-        new(timestamp, _containers.Values.Select(c => c.ToImmutable()));
+        new(
+            timestamp,
+            _containers.Values.Select(c => c.ToImmutable()),
+            _readOnlyPlayerUniqueIds,
+            _readOnlyPlayerUniqueLocations);
 
     public string ComputeCanonicalStateHash()
     {

@@ -147,12 +147,12 @@ public sealed class ExecutionPlanningOverhaulTests : IDisposable
         Assert.NotNull(plan.SpaceBudget);
         Assert.Equal(0, plan.SpaceBudget!.StagingSlots);
 
-        // Execution calculation accounts for inventory space and reports the deadlock.
+        // New deadlock-free ExecutionPlanner resolves full PlayerInventory via 80% buffer diversion instead of deadlocking.
         var calculated = new ExecutionPlanManager().CalculateFromScratch(
             state, plan, new Dictionary<string, DispositionDecision>(), metadata, now);
         Assert.NotNull(calculated);
-        Assert.False(calculated!.Plan.MoveGraph.IsFeasible);
-        Assert.NotEmpty(calculated.Plan.Validation.Errors);
+        Assert.True(calculated!.Plan.MoveGraph.IsFeasible);
+        Assert.Empty(calculated.Plan.Validation.Errors);
     }
 
     [Fact]

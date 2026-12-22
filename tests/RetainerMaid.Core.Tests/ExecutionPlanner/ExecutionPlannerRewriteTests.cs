@@ -72,8 +72,17 @@ public sealed class ExecutionPlannerRewriteTests
         public void MutateExternally(Action<VirtualState> mutator) => mutator(_liveState);
     }
 
-    private static ItemInstance MakeItem(ContainerId container, int slot, string key, int qty = 1, bool isLocked = false) =>
-        new(key, qty, new SlotRef(container, slot), isLocked, instanceId: $"{container}:{slot}:{key}");
+    private static ItemInstance MakeItem(
+        ContainerId container,
+        int slot,
+        string key,
+        int qty = 1,
+        bool isLocked = false,
+        bool isUnique = false,
+        string? uniqueKey = null,
+        uint itemId = 0,
+        string? itemName = null) =>
+        new(key, qty, new SlotRef(container, slot), isLocked, instanceId: $"{container}:{slot}:{key}", isUnique: isUnique, uniqueKey: uniqueKey, itemId: itemId, itemName: itemName);
 
     private static PreFlightSyncGate CreateFullySyncedGate(bool hasPremium, params string[] retainers)
     {
@@ -334,12 +343,13 @@ public sealed class ExecutionPlannerRewriteTests
     }
 
     [Fact]
-    public void BufferDiversion80Percent_ExactCapStop_AndHardDeadlockGuard()
+    public void BufferDiversion80Percent_NoEligibleBuffer_AvoidsDeadlockAndIgnoresUnmovableItems()
     {
         var retA = ContainerId.ForRetainer("A");
         var retB = ContainerId.ForRetainer("B");
 
-        // Retainer B already at 80% (8/10) -> no retainer below 80% -> must fail with InsufficientGlobalSpaceError
+        // Retainer B already at 80% (8/10) -> no retainer below 80% -> must NOT deadlock;
+        // ignores unmovable items and succeeds cleanly with 0 wasted steps.
         var bItems = Enumerable.Range(0, 8).Select(i => MakeItem(retB, i, $"StayB_{i}")).ToList();
         var snapshot = new WorldStateSnapshot(BaseTime, [
             new ContainerState(ContainerId.PlayerInventory, 2, [
@@ -363,8 +373,9 @@ public sealed class ExecutionPlannerRewriteTests
         var solver = new DeterministicPlanSolver();
         var result = solver.Solve(snapshot, target, ["A", "B"]);
 
-        Assert.False(result.IsSuccess);
-        Assert.IsType<InsufficientGlobalSpaceError>(result.Error);
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.Value!.Steps);
+        Assert.Equal(4, result.Value.IgnoredUnmovableItems.Count);
     }
 
     // -------------------------------------------------------------------------
@@ -635,5 +646,426 @@ public sealed class ExecutionPlannerRewriteTests
         {
             Assert.Equal(run1.Steps[i], run2.Steps[i]);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Unique-Item Guards (Destination, PlayerInventory, Saddlebag Domain, Buffer, Runtime)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void UniqueItemGuard_DestinationAlreadyHasCopy_LeavesItemUntouchedAndMovesOthers()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 5, [
+                MakeItem(ContainerId.PlayerInventory, 0, "RelicRing", qty: 1, isUnique: true),
+                MakeItem(ContainerId.PlayerInventory, 1, "NormalOre", qty: 10),
+            ]),
+            new ContainerState(retA, 5, [
+                MakeItem(retA, 0, "RelicRing", qty: 1, isUnique: true),
+            ]),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("RelicRing", 1, retA),
+            new TargetAssignment("RelicRing", 1, retA),
+            new TargetAssignment("NormalOre", 10, retA),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+        var result = solver.Solve(snapshot, target, ["A"]);
+
+        Assert.True(result.IsSuccess);
+        var plan = result.Value!;
+        Assert.DoesNotContain(plan.Steps, s => s.ItemKey == "RelicRing");
+        Assert.Contains(plan.Steps, s => s.Type == AtomicActionType.DepositToRetainer && s.ItemKey == "NormalOre");
+        Assert.Single(plan.UntouchedUniqueItems, u => u.ItemKey == "RelicRing");
+
+        var replay = new VirtualState(snapshot);
+        foreach (var step in plan.Steps)
+        {
+            replay.ApplyAction(step);
+        }
+
+        // RelicRing remains untouched in PlayerInventory; NormalOre moved to Retainer A
+        Assert.Single(replay.PlayerInventory.Items, i => i.ItemKey == "RelicRing");
+        Assert.Single(replay.Get(retA).Items, i => i.ItemKey == "NormalOre");
+        Assert.Single(replay.Get(retA).Items, i => i.ItemKey == "RelicRing");
+    }
+
+    [Fact]
+    public void UniqueItemGuard_PlayerInventoryAlreadyHasCopy_LeavesRetainerTransitItemUntouched()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var retB = ContainerId.ForRetainer("B");
+
+        // PlayerInventory already holds a Unique "SavageWeapon".
+        // Retainer A holds another copy of "SavageWeapon" targeted for Retainer B (requires transit through PlayerInventory)
+        // plus a normal item targeted for Retainer B.
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 5, [
+                MakeItem(ContainerId.PlayerInventory, 0, "SavageWeapon", qty: 1, isUnique: true),
+            ]),
+            new ContainerState(retA, 5, [
+                MakeItem(retA, 0, "SavageWeapon", qty: 1, isUnique: true),
+                MakeItem(retA, 1, "Timber", qty: 5),
+            ]),
+            new ContainerState(retB, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("SavageWeapon", 1, ContainerId.PlayerInventory),
+            new TargetAssignment("SavageWeapon", 1, retB),
+            new TargetAssignment("Timber", 5, retB),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+        var result = solver.Solve(snapshot, target, ["A", "B"]);
+
+        Assert.True(result.IsSuccess);
+        var plan = result.Value!;
+        Assert.DoesNotContain(plan.Steps, s => s.ItemKey == "SavageWeapon");
+        Assert.Single(plan.UntouchedUniqueItems, u => u.ItemKey == "SavageWeapon");
+
+        var replay = new VirtualState(snapshot);
+        foreach (var step in plan.Steps)
+        {
+            replay.ApplyAction(step);
+        }
+
+        // SavageWeapon remained untouched in Retainer A and PlayerInventory; Timber moved to Retainer B
+        Assert.Single(replay.Get(retA).Items, i => i.ItemKey == "SavageWeapon");
+        Assert.Single(replay.PlayerInventory.Items, i => i.ItemKey == "SavageWeapon");
+        Assert.Single(replay.Get(retB).Items, i => i.ItemKey == "Timber");
+    }
+
+    [Fact]
+    public void UniqueItemGuard_SaddlebagStandardTabsShareUniquenessDomain()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 5, [
+                MakeItem(ContainerId.PlayerInventory, 0, "UniqueMap", qty: 1, isUnique: true),
+            ]),
+            new ContainerState(ContainerId.SaddlebagStandardTab1, 5, [
+                MakeItem(ContainerId.SaddlebagStandardTab1, 0, "UniqueMap", qty: 1, isUnique: true),
+            ]),
+            new ContainerState(ContainerId.SaddlebagStandardTab2, 5, []),
+            new ContainerState(retA, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("UniqueMap", 1, ContainerId.SaddlebagStandardTab1),
+            new TargetAssignment("UniqueMap", 1, ContainerId.SaddlebagStandardTab2),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+        var result = solver.Solve(snapshot, target, ["A"]);
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.Value!.Steps);
+        Assert.Single(result.Value.UntouchedUniqueItems, u => u.ItemKey == "UniqueMap");
+    }
+
+    [Fact]
+    public void UniqueItemGuard_BufferDiversionSkipsUniqueItemAlreadyInBufferRetainer()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var retB = ContainerId.ForRetainer("B");
+
+        // PlayerInventory (cap 2, full): 1 Unique "UniqueToken" (already in B) + 1 normal "ForA_Normal"
+        // Retainer A (cap 2, full): 2 items destined for PlayerInventory
+        // Retainer B (cap 10, 1 used): already has "UniqueToken"
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 2, [
+                MakeItem(ContainerId.PlayerInventory, 0, "UniqueToken", qty: 1, isUnique: true),
+                MakeItem(ContainerId.PlayerInventory, 1, "ForA_Normal", qty: 1),
+            ]),
+            new ContainerState(retA, 2, [
+                MakeItem(retA, 0, "ForP_1"),
+                MakeItem(retA, 1, "ForP_2"),
+            ]),
+            new ContainerState(retB, 10, [
+                MakeItem(retB, 0, "UniqueToken", qty: 1, isUnique: true),
+            ]),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("UniqueToken", 1, retA),
+            new TargetAssignment("UniqueToken", 1, retB),
+            new TargetAssignment("ForA_Normal", 1, retA),
+            new TargetAssignment("ForP_1", 1, ContainerId.PlayerInventory),
+            new TargetAssignment("ForP_2", 1, ContainerId.PlayerInventory),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+        var result = solver.Solve(snapshot, target, ["A", "B"]);
+
+        Assert.True(result.IsSuccess);
+        var steps = result.Value!.Steps;
+
+        // UniqueToken must NEVER be deposited into B (where another copy exists)
+        Assert.DoesNotContain(steps, s =>
+            s.Type == AtomicActionType.DepositToRetainer &&
+            s.ItemKey == "UniqueToken" &&
+            s.RetainerId == "B");
+
+        var replay = new VirtualState(snapshot);
+        foreach (var step in steps)
+        {
+            replay.ApplyAction(step);
+        }
+
+        Assert.Single(replay.Get(retA).Items, i => i.ItemKey == "UniqueToken");
+        Assert.Single(replay.Get(retA).Items, i => i.ItemKey == "ForA_Normal");
+        Assert.Single(replay.Get(retB).Items, i => i.ItemKey == "UniqueToken");
+        Assert.Equal(2, replay.PlayerInventory.Items.Count(i => i.ItemKey.StartsWith("ForP_", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ExecutionEngine_RuntimeUniqueGuard_LeavesItemUntouchedWhenLiveDestinationHasUniqueCopy()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 5, [
+                MakeItem(ContainerId.PlayerInventory, 0, "UniqueGear", qty: 1, isUnique: true),
+                MakeItem(ContainerId.PlayerInventory, 1, "Potion", qty: 5),
+            ]),
+            new ContainerState(retA, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("UniqueGear", 1, retA),
+            new TargetAssignment("Potion", 5, retA),
+        ]);
+
+        // Plan was calculated cleanly when Retainer A did not have UniqueGear
+        var plan = new DeterministicPlanSolver().Solve(snapshot, target, ["A"]).Value!;
+        var driver = new TestSimulatedDriver(snapshot);
+
+        // Simulate UniqueGear being present in live Retainer A before execution runs
+        driver.MutateExternally(vs =>
+        {
+            vs.Get(retA).Items.Add(MakeItem(retA, 4, "UniqueGear", qty: 1, isUnique: true));
+        });
+
+        var engine = new ExecutionEngine(driver);
+        engine.LoadPlan(plan);
+        engine.Start(ExecutionMode.Automated);
+
+        await engine.RunAutomatedAsync();
+
+        // Execution must complete without blocking; UniqueGear was NOT dispatched to driver and remained untouched
+        Assert.Equal(ExecutionEngineState.Completed, engine.State);
+        Assert.DoesNotContain(driver.ExecutedActions, a =>
+            a.Type == AtomicActionType.DepositToRetainer && a.ItemKey == "UniqueGear");
+        Assert.Contains(driver.ExecutedActions, a =>
+            a.Type == AtomicActionType.DepositToRetainer && a.ItemKey == "Potion");
+        Assert.Single(engine.RuntimeUntouchedUniqueItems, u => u.ItemKey == "UniqueGear");
+        Assert.Single(driver.CaptureLiveState().Get(ContainerId.PlayerInventory).Items, i => i.ItemKey == "UniqueGear");
+        Assert.Single(driver.CaptureLiveState().Get(retA).Items, i => i.ItemKey == "Potion");
+    }
+
+    [Fact]
+    public void UniqueItemGuard_EquippedOrArmouryReadOnlyLock_ReportsActionableDiagnostics_AndSupportsBothPolicies()
+    {
+        const uint ringItemId = 41234;
+        const string ringName = "Augmented Credendum Ring of Aiming";
+        var retA = ContainerId.ForRetainer("A");
+        var retDorothea = ContainerId.ForRetainer("D'orothea");
+
+        var snapshot = new WorldStateSnapshot(
+            BaseTime,
+            [
+                new ContainerState(ContainerId.PlayerInventory, 5, []),
+                new ContainerState(retA, 5, [
+                    MakeItem(retA, 0, "Ring_Key", qty: 1, isUnique: true, itemId: ringItemId, itemName: ringName),
+                    MakeItem(retA, 1, "NormalMat", qty: 10),
+                ]),
+                new ContainerState(retDorothea, 5, []),
+            ],
+            readOnlyPlayerUniqueIds: [ringItemId],
+            readOnlyPlayerUniqueLocations: new Dictionary<uint, string>
+            {
+                [ringItemId] = "Armoury Chest (Rings)",
+            });
+
+        var target = new TargetPlan([
+            new TargetAssignment("Ring_Key", 1, retDorothea),
+            new TargetAssignment("NormalMat", 10, retDorothea),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+
+        // Policy 1: LeaveUntouched (default) -> ring stays untouched in A, NormalMat moves to D'orothea
+        var leaveResult = solver.Solve(snapshot, target, ["A", "D'orothea"], UniqueConflictPolicy.LeaveUntouched);
+        Assert.True(leaveResult.IsSuccess);
+        var plan = leaveResult.Value!;
+        Assert.DoesNotContain(plan.Steps, s => s.ItemId == ringItemId);
+        Assert.Contains(plan.Steps, s => s.ItemKey == "NormalMat");
+
+        var conflict = Assert.Single(plan.UntouchedUniqueItems);
+        Assert.Equal(ringItemId, conflict.ItemId);
+        Assert.Equal(ringName, conflict.ItemName);
+        Assert.Equal("Armoury Chest (Rings)", conflict.BlockingCopyLocation);
+        Assert.Equal("Retainer:A -> Retainer:D'orothea", conflict.BlockedMove);
+
+        // Policy 2: BlockPlanning -> fails with structured UniqueItemConflictError containing exact diagnostics
+        var blockResult = solver.Solve(snapshot, target, ["A", "D'orothea"], UniqueConflictPolicy.BlockPlanning);
+        Assert.False(blockResult.IsSuccess);
+        var conflictErr = Assert.IsType<UniqueItemConflictError>(blockResult.Error);
+        Assert.Contains(ringName, conflictErr.Message);
+        Assert.Contains("Armoury Chest (Rings)", conflictErr.Message);
+        Assert.Contains("Retainer:A -> Retainer:D'orothea", conflictErr.Message);
+        Assert.Single(conflictErr.Conflicts);
+    }
+
+    [Fact]
+    public void UniqueItemGuard_MovablePlayerInventoryCopy_IsResolvableViaUniqueUnblockDiversion()
+    {
+        const uint ringItemId = 41234;
+        const string ringName = "Augmented Credendum Ring of Aiming";
+        var retA = ContainerId.ForRetainer("A");
+        var retB = ContainerId.ForRetainer("B");
+        var retC = ContainerId.ForRetainer("C");
+
+        // PlayerInventory has an UNLOCKED copy of the unique ring destined for Retainer B.
+        // Retainer A (visited FIRST in bell order) has another copy destined for Retainer C.
+        // Solver must divert to B to deposit PlayerInventory's copy FIRST, then return to A to retrieve A's copy!
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 5, [
+                MakeItem(ContainerId.PlayerInventory, 0, "Ring_Key", qty: 1, isUnique: true, itemId: ringItemId, itemName: ringName),
+            ]),
+            new ContainerState(retA, 5, [
+                MakeItem(retA, 0, "Ring_Key", qty: 1, isUnique: true, itemId: ringItemId, itemName: ringName),
+            ]),
+            new ContainerState(retB, 5, []),
+            new ContainerState(retC, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("Ring_Key", 1, retB),
+            new TargetAssignment("Ring_Key", 1, retC),
+        ]);
+
+        var solver = new DeterministicPlanSolver();
+        var result = solver.Solve(snapshot, target, ["A", "B", "C"]);
+
+        Assert.True(result.IsSuccess);
+        var plan = result.Value!;
+        Assert.Empty(plan.UntouchedUniqueItems);
+
+        // Must emit UniqueUnblock diversion to Retainer B before retrieving from A
+        Assert.Contains(plan.Steps, s =>
+            s.Type == AtomicActionType.DiversionNotice &&
+            s.Reason == DiversionReason.UniqueUnblock &&
+            s.RetainerId == "B");
+
+        // Replay all steps and verify both unique copies reached B and C cleanly without ever violating uniqueness
+        var replay = new VirtualState(snapshot);
+        foreach (var step in plan.Steps)
+        {
+            replay.ApplyAction(step);
+        }
+
+        Assert.Empty(replay.PlayerInventory.Items);
+        Assert.Empty(replay.Get(retA).Items);
+        Assert.Single(replay.Get(retB).Items, i => i.ItemId == ringItemId);
+        Assert.Single(replay.Get(retC).Items, i => i.ItemId == ringItemId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Zero-Deadlock Guarantee Tests (If something can't move, ignore it)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void DeadlockAvoidance_AllContainers100PercentFull_NeverDeadlocks_IgnoresUnmovableItems()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 1, [MakeItem(ContainerId.PlayerInventory, 0, "Item_P")]),
+            new ContainerState(retA, 1, [MakeItem(retA, 0, "Item_A")]),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("Item_P", 1, retA),
+            new TargetAssignment("Item_A", 1, ContainerId.PlayerInventory),
+        ]);
+
+        var result = new DeterministicPlanSolver().Solve(snapshot, target, ["A"]);
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.Value!.Steps);
+        Assert.Equal(2, result.Value.IgnoredUnmovableItems.Count);
+    }
+
+    [Fact]
+    public void DeadlockAvoidance_PermanentlyFullDestination_IgnoresBlockedItem_AndMovesMovableItems()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var retB = ContainerId.ForRetainer("B");
+
+        // Retainer A is 100% full of locked items (cannot accept anything).
+        // PlayerInventory has 1 item targeting A (impossible) and 1 item targeting B (possible).
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 2, [
+                MakeItem(ContainerId.PlayerInventory, 0, "BlockedForA"),
+                MakeItem(ContainerId.PlayerInventory, 1, "MovableForB"),
+            ]),
+            new ContainerState(retA, 1, [
+                MakeItem(retA, 0, "LockedInA", isLocked: true),
+            ]),
+            new ContainerState(retB, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("BlockedForA", 1, retA),
+            new TargetAssignment("MovableForB", 1, retB),
+        ]);
+
+        var result = new DeterministicPlanSolver().Solve(snapshot, target, ["A", "B"]);
+
+        Assert.True(result.IsSuccess);
+        var plan = result.Value!;
+        Assert.Single(plan.IgnoredUnmovableItems, i => i.ItemKey == "BlockedForA");
+        Assert.DoesNotContain(plan.Steps, s => s.ItemKey == "BlockedForA");
+        Assert.Contains(plan.Steps, s => s.Type == AtomicActionType.DepositToRetainer && s.ItemKey == "MovableForB");
+
+        var replay = new VirtualState(snapshot);
+        foreach (var step in plan.Steps)
+        {
+            replay.ApplyAction(step);
+        }
+
+        Assert.Single(replay.PlayerInventory.Items, i => i.ItemKey == "BlockedForA");
+        Assert.Single(replay.Get(retB).Items, i => i.ItemKey == "MovableForB");
+    }
+
+    [Fact]
+    public void DeadlockAvoidance_PlayerInventoryFullOfLockedItems_NeverDeadlocks()
+    {
+        var retA = ContainerId.ForRetainer("A");
+        var retB = ContainerId.ForRetainer("B");
+
+        var snapshot = new WorldStateSnapshot(BaseTime, [
+            new ContainerState(ContainerId.PlayerInventory, 2, [
+                MakeItem(ContainerId.PlayerInventory, 0, "Locked_1", isLocked: true),
+                MakeItem(ContainerId.PlayerInventory, 1, "Locked_2", isLocked: true),
+            ]),
+            new ContainerState(retA, 2, [
+                MakeItem(retA, 0, "WantToMoveToB"),
+            ]),
+            new ContainerState(retB, 5, []),
+        ]);
+
+        var target = new TargetPlan([
+            new TargetAssignment("WantToMoveToB", 1, retB),
+        ]);
+
+        var result = new DeterministicPlanSolver().Solve(snapshot, target, ["A", "B"]);
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(result.Value!.Steps);
+        Assert.Single(result.Value.IgnoredUnmovableItems, i => i.ItemKey == "WantToMoveToB");
     }
 }

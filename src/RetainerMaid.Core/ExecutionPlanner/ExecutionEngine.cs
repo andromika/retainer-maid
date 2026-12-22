@@ -61,6 +61,8 @@ public interface IExecutionActionDriver
 public sealed class ExecutionEngine
 {
     private readonly IExecutionActionDriver _driver;
+    private readonly List<UntouchedUniqueItemRecord> _runtimeUntouchedUniqueItems = [];
+    private readonly HashSet<string> _untouchedInstanceIds = new(StringComparer.Ordinal);
     private ExecutionPlan? _plan;
     private VirtualState? _expectedState;
     private volatile bool _pauseRequested;
@@ -78,6 +80,7 @@ public sealed class ExecutionEngine
     public bool IsActionInFlight => _actionInFlight;
     public string? LastDiagnosticMessage { get; private set; }
     public ExecutionPlan? ActivePlan => _plan;
+    public IReadOnlyList<UntouchedUniqueItemRecord> RuntimeUntouchedUniqueItems => _runtimeUntouchedUniqueItems;
 
     public AtomicAction? CurrentStep =>
         _plan is not null && CurrentStepIndex < _plan.Steps.Count
@@ -108,6 +111,8 @@ public sealed class ExecutionEngine
         EnsureNotInFlight();
         _plan = plan ?? throw new ArgumentNullException(nameof(plan));
         _expectedState = new VirtualState(plan.FrozenInitialState);
+        _runtimeUntouchedUniqueItems.Clear();
+        _untouchedInstanceIds.Clear();
         CurrentStepIndex = 0;
         IsWaitingForUserInput = false;
         _pauseRequested = false;
@@ -320,6 +325,58 @@ public sealed class ExecutionEngine
         var expectedState = _expectedState!;
         var stepIndex = CurrentStepIndex;
         var action = plan.Steps[stepIndex];
+        var liveBefore = _driver.CaptureLiveState();
+
+        // Runtime unique-item guard: if this transfer targets an item already left untouched,
+        // or if the live destination / PlayerInventory already contains a conflicting unique item,
+        // leave the item untouched and advance cleanly without blocking execution.
+        if (TryGetTransferEndpoints(action, out var sourceContainer, out var destContainer))
+        {
+            if (!string.IsNullOrWhiteSpace(action.ItemInstanceId) &&
+                _untouchedInstanceIds.Contains(action.ItemInstanceId))
+            {
+                LastDiagnosticMessage = $"Step {stepIndex} ({action.Type}) skipped: unique item '{action.ItemKey}' was previously left untouched.";
+                CurrentStepIndex = stepIndex + 1;
+                return new ExecutionStepResult(false, true, action, stepIndex, LastDiagnosticMessage);
+            }
+
+            if (action.IsUnique)
+            {
+                var liveVirtual = new VirtualState(liveBefore);
+                var uniqueKey = action.UniqueKey ?? action.ItemKey!;
+                if (liveVirtual.HasUniqueItemInDomain(destContainer, uniqueKey, action.ItemId, excludeInstanceId: action.ItemInstanceId))
+                {
+                    if (!string.IsNullOrWhiteSpace(action.ItemInstanceId))
+                    {
+                        _untouchedInstanceIds.Add(action.ItemInstanceId);
+                    }
+
+                    var blockingLoc = (destContainer.Type == ContainerType.PlayerInventory &&
+                                       action.ItemId != 0 &&
+                                       liveVirtual.ReadOnlyPlayerUniqueIds.Contains(action.ItemId))
+                        ? liveVirtual.GetReadOnlyUniqueLocation(action.ItemId)
+                        : destContainer.GetUniquenessDomain();
+
+                    var itemName = action.ItemName ?? action.ItemKey ?? string.Empty;
+                    var blockedMove = $"{sourceContainer} -> {destContainer}";
+                    var reason = $"Unique item '{itemName}' is already present in '{blockingLoc}'; item left untouched.";
+                    _runtimeUntouchedUniqueItems.Add(new UntouchedUniqueItemRecord(
+                        sourceContainer,
+                        action.FromSlot ?? new SlotRef(sourceContainer, 0),
+                        action.ItemId,
+                        itemName,
+                        action.ItemKey ?? string.Empty,
+                        uniqueKey,
+                        destContainer,
+                        blockingLoc,
+                        blockedMove,
+                        reason));
+                    LastDiagnosticMessage = reason;
+                    CurrentStepIndex = stepIndex + 1;
+                    return new ExecutionStepResult(false, true, action, stepIndex, reason);
+                }
+            }
+        }
 
         if (enforceUiPrecondition)
         {
@@ -361,12 +418,12 @@ public sealed class ExecutionEngine
             return new ExecutionStepResult(true, false, action, stepIndex, LastDiagnosticMessage);
         }
 
-        // Compute expected virtual state after this single action and verify live game state postcondition
-        var nextExpected = new VirtualState(expectedState.ToSnapshot(plan.FrozenInitialState.Timestamp));
-        nextExpected.ApplyAction(action);
+        // Verify live game state postcondition relative to liveBefore for this single atomic action
+        var expectedLiveAfter = new VirtualState(liveBefore);
+        expectedLiveAfter.ApplyAction(action);
 
         var liveAfter = _driver.CaptureLiveState();
-        var postconditionError = VerifyPostcondition(action, nextExpected, liveAfter);
+        var postconditionError = VerifyPostcondition(action, expectedLiveAfter, liveAfter);
         if (postconditionError is not null)
         {
             PauseWithDiagnostic($"Step {stepIndex} ({action.Type}) postcondition mismatch: {postconditionError}");
@@ -374,6 +431,8 @@ public sealed class ExecutionEngine
         }
 
         // Commit step advancement
+        var nextExpected = new VirtualState(expectedState.ToSnapshot(plan.FrozenInitialState.Timestamp));
+        nextExpected.ApplyAction(action);
         _expectedState = nextExpected;
         CurrentStepIndex = stepIndex + 1;
 
@@ -393,6 +452,40 @@ public sealed class ExecutionEngine
         if (_actionInFlight)
         {
             throw new InvalidOperationException("Cannot perform state transition while an atomic action is in flight.");
+        }
+    }
+
+    private static bool TryGetTransferEndpoints(
+        AtomicAction action,
+        out ContainerId source,
+        out ContainerId destination)
+    {
+        switch (action.Type)
+        {
+            case AtomicActionType.DepositToRetainer:
+                source = ContainerId.PlayerInventory;
+                destination = ContainerId.ForRetainer(action.RetainerId!);
+                return true;
+
+            case AtomicActionType.RetrieveFromRetainer:
+                source = ContainerId.ForRetainer(action.RetainerId!);
+                destination = ContainerId.PlayerInventory;
+                return true;
+
+            case AtomicActionType.MoveInventoryToSaddlebag:
+                source = ContainerId.PlayerInventory;
+                destination = new ContainerId(action.TabId!.Value);
+                return true;
+
+            case AtomicActionType.RetrieveFromSaddlebag:
+                source = new ContainerId(action.TabId!.Value);
+                destination = ContainerId.PlayerInventory;
+                return true;
+
+            default:
+                source = default;
+                destination = default;
+                return false;
         }
     }
 

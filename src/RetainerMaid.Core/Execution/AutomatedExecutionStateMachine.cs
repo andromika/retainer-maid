@@ -27,6 +27,7 @@ public sealed class AutomatedExecutionSettings
     public bool EnableAutomatedMode { get; set; }
     public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(320);
     public TimeSpan RetainerSwitchTimeout { get; set; } = TimeSpan.FromSeconds(20);
+    public TimeSpan AckTimeout { get; set; } = TimeSpan.FromSeconds(3);
 }
 
 public sealed class AutomatedExecutionStateMachine
@@ -63,6 +64,7 @@ public sealed class AutomatedExecutionStateMachine
 
     private ExecutionJournalEntry? _inFlightEntry;
     private MovementCommand? _inFlightCommand;
+    private DateTimeOffset? _ackDeadlineUtc;
     private string? _currentStopContainerId;
     private bool _touchedCurrentStop;
     private bool _sortedPlayerOnFinalExit;
@@ -202,6 +204,7 @@ public sealed class AutomatedExecutionStateMachine
 
         _inFlightEntry = null;
         _inFlightCommand = null;
+        _ackDeadlineUtc = null;
         _currentStopContainerId = null;
         _touchedCurrentStop = false;
         _sortedPlayerOnFinalExit = false;
@@ -514,6 +517,7 @@ public sealed class AutomatedExecutionStateMachine
 
         _inFlightEntry = next;
         _inFlightCommand = command;
+        _ackDeadlineUtc = nowUtc + (_settings.AckTimeout > TimeSpan.Zero ? _settings.AckTimeout : TimeSpan.FromSeconds(5));
         State = AutomatedExecutionState.WaitingForAck;
         StatusMessage = $"Issued {next.OperationId}; awaiting interface verification...";
     }
@@ -557,6 +561,7 @@ public sealed class AutomatedExecutionStateMachine
 
                 _inFlightEntry = null;
                 _inFlightCommand = null;
+                _ackDeadlineUtc = null;
                 _currentStopContainerId = GetStopContainerId(entry);
                 _touchedCurrentStop = true;
                 _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
@@ -566,8 +571,21 @@ public sealed class AutomatedExecutionStateMachine
             }
         }
 
-        // Interface action verification waits for the live inventory result. There is no server
-        // acknowledgement requirement and therefore no timeout or skip here.
+        // Timeout guard: never hang or halt the run in WaitingForAck; defer/retry and if still
+        // unmovable, skip this single item and keep moving all remaining items.
+        if (_ackDeadlineUtc.HasValue && nowUtc >= _ackDeadlineUtc.Value)
+        {
+            var itemName = _metadataService.GetItemMetadata(entry.ItemId)?.Name ?? $"Item #{entry.ItemId}";
+            var diag = $"Timed out waiting for {entry.OperationId} ({itemName} x{cmd.ExpectedQuantity}: {cmd.SourceContainerId} -> {cmd.DestinationContainerId}).";
+
+            _inFlightEntry = null;
+            _inFlightCommand = null;
+            _ackDeadlineUtc = null;
+            _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+            State = AutomatedExecutionState.Running;
+            _log.Warning($"[Auto] {diag}");
+            DeferOrSkipOperation(entry, diag, nowUtc);
+        }
     }
 
     /// <summary>
@@ -589,6 +607,7 @@ public sealed class AutomatedExecutionStateMachine
         _resolutionCounter = 0;
         _inFlightEntry = null;
         _inFlightCommand = null;
+        _ackDeadlineUtc = null;
         _currentStopContainerId = null;
         _touchedCurrentStop = false;
         _sortedPlayerOnFinalExit = false;

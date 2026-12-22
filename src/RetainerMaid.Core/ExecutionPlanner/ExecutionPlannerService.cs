@@ -37,7 +37,8 @@ public sealed class ExecutionPlannerService
         WorldStateSnapshot presumedOldState,
         TargetPlan targetPlan,
         WorldStateSnapshot liveCurrentState,
-        IReadOnlyList<string> retainerOrder)
+        IReadOnlyList<string> retainerOrder,
+        UniqueConflictPolicy uniqueConflictPolicy = UniqueConflictPolicy.LeaveUntouched)
     {
         ArgumentNullException.ThrowIfNull(presumedOldState);
         ArgumentNullException.ThrowIfNull(targetPlan);
@@ -59,7 +60,8 @@ public sealed class ExecutionPlannerService
         var solveResult = _solver.Solve(
             reconciled.FrozenInitialState,
             reconciled.FrozenTargetPlan,
-            retainerOrder);
+            retainerOrder,
+            uniqueConflictPolicy);
 
         if (!solveResult.IsSuccess)
         {

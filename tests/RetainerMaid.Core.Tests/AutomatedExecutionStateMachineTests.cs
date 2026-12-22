@@ -164,7 +164,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
-    public void WaitingForInterfaceAction_NeverTimesOutOrSkips_UntilCommitted()
+    public void WaitingForAck_TimesOutAndDefersWithoutHalting_ThenCompletesOnRetry()
     {
         var now = DateTimeOffset.UtcNow;
         var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
@@ -177,6 +177,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             {
                 EnableAutomatedMode = true,
                 OperationCooldown = TimeSpan.FromMilliseconds(50),
+                AckTimeout = TimeSpan.FromSeconds(5),
             });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
@@ -184,17 +185,23 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
         Assert.Single(driver.IssuedMoves);
 
-        // Do NOT commit pending move; advance far beyond the old timeout -> must keep waiting.
-        machine.Tick(now.AddMinutes(5));
+        // Before timeout -> still waiting for verification.
+        machine.Tick(now.AddSeconds(2));
         Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
-        Assert.Equal(0, machine.SkippedCount);
-        Assert.Equal(OperationJournalStatus.Executed, machine.ActiveRun!.Entries[0].Status);
 
-        // Interface action completes -> verified without any server ack requirement.
-        driver.CommitPendingMove();
-        machine.Tick(now.AddMinutes(5).AddMilliseconds(100));
+        // Past AckTimeout -> never hangs or pauses; defers and stays Running so automation continues.
+        machine.Tick(now.AddSeconds(6));
         Assert.Equal(AutomatedExecutionState.Running, machine.State);
-        Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun.Entries[0].Status);
+        Assert.Equal(1, machine.DeferredCount);
+
+        // Subsequent ticks promote and retry op_0001, then verify once committed.
+        machine.Tick(now.AddSeconds(7));
+        machine.Tick(now.AddSeconds(7).AddMilliseconds(100));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        driver.CommitPendingMove();
+        machine.Tick(now.AddSeconds(7).AddMilliseconds(200));
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun!.Entries[0].Status);
     }
 
     [Fact]

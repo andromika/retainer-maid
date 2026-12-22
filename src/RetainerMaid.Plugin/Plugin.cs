@@ -53,6 +53,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IGameInventory _gameInventory;
     private readonly IObjectTable _objectTable;
     private readonly IFramework _framework;
+    private readonly IChatGui _chatGui;
     private readonly IPluginLog _pluginLog;
 
     private readonly SqliteSnapshotRepository _repository;
@@ -63,7 +64,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly MarketDataService _marketDataService;
     private readonly DispositionService _dispositionService;
     private readonly LayoutOptimizationService _layoutOptimizer = new();
-    private readonly MoveGraphService _moveGraphService = new();
     private readonly PlanValidationService _planValidator = new();
     private readonly DesiredLayoutService _desiredLayout;
     private readonly ExecutionCoordinator _executionCoordinator;
@@ -124,6 +124,10 @@ public sealed class Plugin : IDalamudPlugin
     private bool _isPlanLockedForExecution;
     private ExecutionRunRecord? _activeGuidedRun;
     private GuidedExecutionSession? _guidedSession;
+    private RetainerMaid.Core.ExecutionPlanner.ExecutionPlan? _activeAtomicExecutionPlan;
+    private readonly HashSet<string> _sessionLiveSyncedContainerIds = new(StringComparer.Ordinal);
+    private ulong? _lastObservedLiveRetainerId;
+    private bool _lastObservedSaddlebagLive;
     private bool _guidedHighlightEnabled = true;
     private bool _autoHighlightEnabled = true;
     private bool _guidedInventoryDirty;
@@ -167,6 +171,7 @@ public sealed class Plugin : IDalamudPlugin
         _gameInventory = gameInventory;
         _objectTable = objectTable;
         _framework = framework;
+        _chatGui = chatGui;
         _pluginLog = pluginLog;
 
         var dbPath = Path.Combine(_pluginInterface.ConfigDirectory.FullName, "retainer-maid.db");
@@ -184,7 +189,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _metadataService = new LuminaMetadataService(dataManager);
         var identityService = new InventoryIdentityService();
-        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, identityService, _metadataService);
+        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, _gameInventory, identityService, _metadataService);
         _snapshotService = new InventorySnapshotService(_discoveryAdapter, _repository, _freshnessSettings, logSink);
 
         var ownershipProbe = new DalamudOwnershipProbe();
@@ -201,7 +206,7 @@ public sealed class Plugin : IDalamudPlugin
         _dispositionService = new DispositionService(classificationService);
         _desiredLayout = new DesiredLayoutService(_layoutOptimizer, _repository);
         _executionCoordinator = new ExecutionCoordinator(_repository, logSink);
-        _executionPlanManager = new ExecutionPlanManager(_moveGraphService, _planValidator);
+        _executionPlanManager = new ExecutionPlanManager(planValidator: _planValidator);
 
         _movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, dataManager, _discoveryAdapter, logSink);
         _automatedStateMachine = new AutomatedExecutionStateMachine(
@@ -269,8 +274,6 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerResetToProposal,
             HandleOrganizerRecalculateProposal,
             () => NavigateToSection(MaidNavSection.Execution),
-            CalculateExecutionPlan,
-            _executionPlanStepsWindow,
             TriggerScanOnFrameworkThread,
             _originalInventoryWindow,
             OpenOrganizationPreferences,
@@ -285,7 +288,8 @@ public sealed class Plugin : IDalamudPlugin
             _inventoryHeuristics,
             _planningSettings,
             PersistAllSettings,
-            SaveRetainerRolesAndRecompute);
+            SaveRetainerRolesAndRecompute,
+            ApplyRetainerTemplatePreset);
 
         _advisorView = new AdvisorWindow(
             _themeManager,
@@ -647,6 +651,24 @@ public sealed class Plugin : IDalamudPlugin
         TickPendingGuidedOperation(now);
         TickGuidedExecution(now);
 
+        // Keep inventories continuously fresh: immediately trigger a live scan whenever the user
+        // opens a Retainer at the Summoning Bell or opens the Chocobo Saddlebag.
+        if (!_isPlanLockedForExecution && _discoveryAdapter.IsCharacterLoaded)
+        {
+            var liveRetainerId = _discoveryAdapter.GetLiveLoadedRetainerId();
+            var saddlebagLive = _discoveryAdapter.IsSaddlebagLiveLoaded();
+            if (liveRetainerId != _lastObservedLiveRetainerId || (saddlebagLive && !_lastObservedSaddlebagLive))
+            {
+                _lastObservedLiveRetainerId = liveRetainerId;
+                _lastObservedSaddlebagLive = saddlebagLive;
+                _scanDebouncer.Debounce();
+            }
+            else if (!saddlebagLive && _lastObservedSaddlebagLive)
+            {
+                _lastObservedSaddlebagLive = false;
+            }
+        }
+
         if (_automatedStateMachine.IsActive)
         {
             var prevState = _automatedStateMachine.State;
@@ -657,6 +679,17 @@ public sealed class Plugin : IDalamudPlugin
             if (prevState != _automatedStateMachine.State
                 && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
             {
+                if (_automatedStateMachine.State == AutomatedExecutionState.Completed)
+                {
+                    PublishCompletionReport(
+                        ExecutionMode.Automated,
+                        _automatedStateMachine.ActiveRun,
+                        _automatedStateMachine.DeferredCount,
+                        _automatedStateMachine.CurrentPass,
+                        _automatedStateMachine.RecalculationCount,
+                        now);
+                }
+
                 _stepHighlightService.Clear();
                 UnlockPlanAndRecalculateExecution(now);
             }
@@ -694,6 +727,9 @@ public sealed class Plugin : IDalamudPlugin
         // Clear session state when the player logs out; persisted settings and overrides remain intact.
         _isPlanLockedForExecution = false;
         _executionPlanManager.Clear();
+        _sessionLiveSyncedContainerIds.Clear();
+        _lastObservedLiveRetainerId = null;
+        _lastObservedSaddlebagLive = false;
         _automatedStateMachine.Reset();
         _executionView.SetPlanLocked(false);
         PublishExecutionPlanToViews();
@@ -1105,6 +1141,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         _executionView.UpdatePlanContext(_latestState, _latestPlan);
+        UpdateLiveRefreshPrompt();
         PublishExecutionPlanToViews();
         _sellingView.UpdateMarketContext(_latestState, _latestPlan, _latestPrices, _latestDispositions);
         _settingsView.UpdateContext(_latestState, _latestPlan, _latestOverrides, _desiredLayout.Overrides, _latestUsageProfiles, _latestDispositions);
@@ -1527,6 +1564,8 @@ public sealed class Plugin : IDalamudPlugin
         var now = DateTimeOffset.UtcNow;
         if (_automatedStateMachine.Start(calc.InventoryState, calc.Plan, _latestDispositions, now))
         {
+            _activeAtomicExecutionPlan = calc.AtomicExecutionPlan;
+            _executionView.SetCompletionReport(null);
             _latestExecutionLiveState = calc.InventoryState;
             _isPlanLockedForExecution = true;
             _executionView.SetPlanLocked(true);
@@ -1698,6 +1737,8 @@ public sealed class Plugin : IDalamudPlugin
             }
         }
 
+        _activeAtomicExecutionPlan = calc.AtomicExecutionPlan;
+        _executionView.SetCompletionReport(null);
         _latestExecutionLiveState = initialExecState;
         _isPlanLockedForExecution = true;
         _executionView.SetPlanLocked(true);
@@ -1992,6 +2033,13 @@ public sealed class Plugin : IDalamudPlugin
 
             if (_guidedSession.Phase == GuidedSessionPhase.Completed)
             {
+                PublishCompletionReport(
+                    ExecutionMode.Guided,
+                    _activeGuidedRun,
+                    deferredCount: 0,
+                    passesRun: 1,
+                    recalculationCount: 0,
+                    now);
                 UnlockPlanAndRecalculateExecution(now);
             }
         }
@@ -2131,6 +2179,80 @@ public sealed class Plugin : IDalamudPlugin
         UnlockPlanAndRecalculateExecution(now);
         _executionView.SetGuidedFeedback("Guided Mode aborted. Plan unlocked and execution steps recalculated.", isError: true);
         _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+    }
+
+    private void UpdateLiveRefreshPrompt()
+    {
+        if (_latestState is null || _latestState.CharacterContentId == 0)
+        {
+            _executionView.UpdateRefreshPrompt([]);
+            return;
+        }
+
+        foreach (var entry in _latestState.Containers)
+        {
+            if (entry.Snapshot.IsLiveCapture)
+            {
+                _sessionLiveSyncedContainerIds.Add(entry.Snapshot.ContainerId);
+            }
+        }
+
+        var needsRefresh = new List<string>();
+        foreach (var entry in _latestState.Containers)
+        {
+            var snap = entry.Snapshot;
+            if (!snap.IsAvailable)
+            {
+                continue;
+            }
+
+            if (snap.Type is not (
+                ContainerType.PlayerInventory or
+                ContainerType.Saddlebag or
+                ContainerType.PremiumSaddlebag or
+                ContainerType.Retainer))
+            {
+                continue;
+            }
+
+            if (!_sessionLiveSyncedContainerIds.Contains(snap.ContainerId))
+            {
+                needsRefresh.Add(snap.DisplayName);
+            }
+        }
+
+        _executionView.UpdateRefreshPrompt(needsRefresh);
+    }
+
+    private void PublishCompletionReport(
+        ExecutionMode mode,
+        ExecutionRunRecord? run,
+        int deferredCount,
+        int passesRun,
+        int recalculationCount,
+        DateTimeOffset completedAtUtc)
+    {
+        var report = ExecutionCompletionReportBuilder.Build(
+            mode,
+            run,
+            _latestExecutionLiveState ?? _latestState,
+            _metadataService,
+            _activeAtomicExecutionPlan,
+            deferredCount,
+            passesRun,
+            recalculationCount,
+            completedAtUtc);
+
+        _activeAtomicExecutionPlan = null;
+        _executionView.SetCompletionReport(report);
+
+        _chatGui.Print($"[RetainerMaid] {report.SummaryLine}");
+        if (report.ItemsNotMoved.Count > 0)
+        {
+            var preview = string.Join(", ", report.ItemsNotMoved.Take(5).Select(i => $"{i.ItemName} ({i.Category})"));
+            var more = report.ItemsNotMoved.Count > 5 ? $" +{report.ItemsNotMoved.Count - 5} more" : string.Empty;
+            _chatGui.Print($"[RetainerMaid] Items not moved: {preview}{more}. See Execution window for full report.");
+        }
     }
 
     private void UnlockPlanAndRecalculateExecution(DateTimeOffset nowUtc)
