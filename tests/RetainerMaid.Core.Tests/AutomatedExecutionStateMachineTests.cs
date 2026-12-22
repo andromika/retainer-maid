@@ -1218,6 +1218,91 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
+    public void DesiredLayoutService_LockForExecution_KeepsPlanImmutableDuringIntermediateScans_AndRecalculatesExecutionOnAbort()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Market Item A", StackSize = 999 },
+            [11] = new() { ItemId = 11, Name = "Market Item B", StackSize = 999 },
+        });
+
+        var itemA = new ItemStack { ContainerId = "retainer:1", SubContainerKey = "RetainerPage1", SlotIndex = 0, ItemId = 10, Quantity = 5, IdentityKey = "stack:10:0", CapturedAtUtc = now };
+        var itemB = new ItemStack { ContainerId = "retainer:1", SubContainerKey = "RetainerPage1", SlotIndex = 1, ItemId = 11, Quantity = 3, IdentityKey = "stack:11:0", CapturedAtUtc = now };
+
+        var originState = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, []),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now, [itemA, itemB], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, true, now, [], retainerId: 2),
+            ],
+        };
+
+        var dispositions = new Dictionary<string, DispositionDecision>();
+        var itemOverrides = new Dictionary<uint, UserItemOverride>();
+        var settings = new PlanningSettings { PlayerInventoryFreeSlotReserve = 5, DefaultMaxUtilization = 1.0 };
+
+        var service = new DesiredLayoutService(new LayoutOptimizationService(), new MoveGraphService(), new PlanValidationService(), _repository);
+        service.SynchronizeState(originState, metadata, dispositions, itemOverrides, settings, now);
+
+        // User plans destination: both items -> Retainer 2 (4 execution ops: 2 stage + 2 deposit)
+        var moveRes = service.TryMoveStacks(["retainer:1|RetainerPage1|0", "retainer:1|RetainerPage1|1"], "retainer:2", null, now);
+        Assert.True(moveRes.Accepted);
+        var lockedPlan = service.CurrentPlan!;
+        Assert.Equal(4, lockedPlan.MoveGraph.Operations.Count);
+
+        // Execution starts -> LOCK plan!
+        service.LockForExecution();
+        Assert.True(service.IsLocked);
+        Assert.False(service.CanUndo);
+
+        // Simulate mid-execution state where Item A has been staged into Player Inventory!
+        var stagedA = new ItemStack { ContainerId = "player:inventory", SubContainerKey = "Inventory1", SlotIndex = 0, ItemId = 10, Quantity = 5, IdentityKey = "stack:10:0", CapturedAtUtc = now.AddSeconds(2) };
+        var midExecutionState = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now.AddSeconds(2),
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now.AddSeconds(2), [stagedA]),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now.AddSeconds(2), [itemB], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, true, now.AddSeconds(2), [], retainerId: 2),
+            ],
+        };
+
+        // 1. Background SynchronizeState during execution MUST NOT modify the locked plan at all!
+        var afterSync = service.SynchronizeState(midExecutionState, metadata, dispositions, itemOverrides, settings, now.AddSeconds(2));
+        Assert.Same(lockedPlan, afterSync);
+        Assert.Same(lockedPlan, service.CurrentPlan);
+
+        // 2. Edits, recalculations, resets, and undos MUST all be rejected while locked!
+        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.TryMoveStacks(["retainer:1|RetainerPage1|1"], "player:inventory", null, now.AddSeconds(2)).RejectionCode);
+        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.RecalculateProposal(now.AddSeconds(2)).RejectionCode);
+        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.ResetToCurrentInventory(now.AddSeconds(2)).RejectionCode);
+        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.Undo(now.AddSeconds(2)).RejectionCode);
+
+        // 3. User ABORTS execution -> unlock and recalculate execution steps against midExecutionState while preserving destination!
+        var postAbortPlan = service.UnlockAndRecalculateExecution(midExecutionState, metadata, dispositions, itemOverrides, settings, now.AddSeconds(3));
+        Assert.False(service.IsLocked);
+        Assert.Equal(0, service.AmbiguousOverrideCount);
+
+        // Destination preserved: both Item A (currently in Player Inventory) and Item B (in Retainer 1) still target Retainer 2!
+        Assert.All(postAbortPlan.Layout.Placements, p => Assert.Equal("retainer:2", p.TargetContainerId));
+
+        // Execution steps freshly recalculated from midExecutionState: 3 ops (Player->Ret2 for A, Ret1->Player->Ret2 for B)!
+        Assert.True(postAbortPlan.MoveGraph.IsFeasible, postAbortPlan.MoveGraph.InfeasibilityReason);
+        Assert.Equal(3, postAbortPlan.MoveGraph.Operations.Count);
+    }
+
+    [Fact]
     public void PlayerAndSaddlebagMove_WaitsForBothContainerWindowsToOpen_BeforeIssuingMove()
     {
         var now = DateTimeOffset.UtcNow;
@@ -1316,6 +1401,111 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         machine.Tick(now.AddSeconds(5)); // complete
         Assert.Equal(AutomatedExecutionState.Completed, machine.State);
         Assert.Equal(new[] { "player:saddlebag", "player:inventory" }, driver.SortedContainers);
+    }
+
+    [Fact]
+    public void Enforces300msDelayBetweenNavigationFailedMoveAndSubsequentActions()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var settings = new AutomatedExecutionSettings
+        {
+            EnableAutomatedMode = true,
+            OperationCooldown = TimeSpan.FromMilliseconds(300),
+        };
+
+        var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
+        var driver = new FakeLiveMovementDriver(state)
+        {
+            ActiveRetainerId = null,
+            FailFirstMoveAttempts = 1,
+        };
+        var machine = new AutomatedExecutionStateMachine(driver, _repository, metadata, settings);
+
+        Assert.True(machine.Start(state, plan, dispositions, now));
+
+        // 1. Navigation InProgress at t=0 sets 300ms cooldown before next action.
+        machine.Tick(now);
+        Assert.Equal(AutomatedExecutionState.WaitingForRetainer, machine.State);
+        Assert.Empty(driver.IssuedMoves);
+
+        // Before 300ms elapses, no move is issued even though retainer is now open.
+        machine.Tick(now.AddMilliseconds(299));
+        Assert.Empty(driver.IssuedMoves);
+
+        // 2. At t=300ms, first move attempt runs and fails -> defers op_1 and sets 300ms cooldown.
+        machine.Tick(now.AddMilliseconds(300));
+        Assert.Empty(driver.IssuedMoves);
+        Assert.Equal(0, driver.FailFirstMoveAttempts);
+        Assert.Equal(1, machine.DeferredCount);
+
+        // Before 300ms elapses after failure, no tick work runs.
+        machine.Tick(now.AddMilliseconds(599));
+        Assert.Empty(driver.IssuedMoves);
+        Assert.Equal(1, machine.DeferredCount);
+
+        // 3. At t=600ms, op_2 defers behind its dependency op_1 (promoting op_1 back to front), then retry succeeds.
+        machine.Tick(now.AddMilliseconds(600));
+        machine.Tick(now.AddMilliseconds(601));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        Assert.Single(driver.IssuedMoves);
+
+        // 4. Ack verified at t=650ms -> sets 300ms cooldown before sorting/next action.
+        driver.CommitPendingMove();
+        machine.Tick(now.AddMilliseconds(650));
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Empty(driver.SortedContainers);
+
+        // Before 300ms elapses (t=949ms), exit sort does NOT fire.
+        machine.Tick(now.AddMilliseconds(949));
+        Assert.Empty(driver.SortedContainers);
+
+        // At t=950ms, exit sort fires.
+        machine.Tick(now.AddMilliseconds(950));
+        Assert.Equal(new[] { "retainer:1" }, driver.SortedContainers);
+    }
+
+    [Fact]
+    public void ServerAckDetection_WaitsForPendingServerOperationsBeforeVerifyingOrIssuingNextMove()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
+        var driver = new FakeLiveMovementDriver(state)
+        {
+            ActiveRetainerId = 1,
+            PendingServerOperations = true,
+        };
+        var machine = new AutomatedExecutionStateMachine(
+            driver,
+            _repository,
+            metadata,
+            new AutomatedExecutionSettings { EnableAutomatedMode = true });
+
+        Assert.True(machine.Start(state, plan, dispositions, now));
+
+        // 1. While a prior server transaction is still pending, no move is issued.
+        machine.Tick(now);
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Empty(driver.IssuedMoves);
+
+        // 2. Prior server transaction clears -> move 1 is issued and enters WaitingForAck.
+        driver.PendingServerOperations = false;
+        machine.Tick(now.AddMilliseconds(50));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        Assert.Single(driver.IssuedMoves);
+
+        // 3. Even if local slots already reflect the move, pending server ACK keeps us in WaitingForAck.
+        driver.PendingServerOperations = true;
+        driver.CommitPendingMove();
+        machine.Tick(now.AddMilliseconds(100));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        Assert.Equal(OperationJournalStatus.Executed, machine.ActiveRun!.Entries[0].Status);
+
+        // 4. Server ACK arrives (PendingServerOperations clears) -> move is now verified!
+        driver.PendingServerOperations = false;
+        machine.Tick(now.AddMilliseconds(150));
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun.Entries[0].Status);
+        Assert.Contains("Server ACK verified", machine.ActiveRun.Entries[0].AfterState);
     }
 
     private static (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)
@@ -1436,6 +1626,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         public ulong? ActiveRetainerId { get; set; }
         public bool BellInRange { get; set; } = true;
         public bool SimulateFullLivePlayerBag { get; set; }
+        public bool PendingServerOperations { get; set; }
         public int FailFirstMoveAttempts { get; set; }
         public Dictionary<string, bool> OpenWindowOverrides { get; set; } = new(StringComparer.Ordinal);
         public List<MovementCommand> IssuedMoves { get; } = [];
@@ -1449,6 +1640,8 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         }
 
         public ExecutionPreconditionResult CheckPreconditions() => Preconditions;
+
+        public bool HasPendingServerOperations() => PendingServerOperations;
 
         public ulong? GetActiveRetainerId() => ActiveRetainerId;
 

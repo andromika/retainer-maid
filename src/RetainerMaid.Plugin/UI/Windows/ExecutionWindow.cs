@@ -31,6 +31,9 @@ public sealed class ExecutionWindow
     private readonly IMetadataService _metadataService;
     private readonly AutomatedExecutionSettings _automatedSettings;
 
+    // Execution plan calculation callback
+    private readonly Action _onCalculateExecutionPlan;
+
     // Dry-run callbacks
     private readonly Action _onLoadDryRun;
 
@@ -51,8 +54,12 @@ public sealed class ExecutionWindow
 
     private ExecutionWorkOrderMode _selectedMode = ExecutionWorkOrderMode.DryRun;
     private bool _showExecutionStepsPane;
+    private bool _isPlanLocked;
     private CharacterInventoryState? _state;
     private ReorganizationPlan? _plan;
+    private ExecutionPlanStatus _executionPlanStatus = ExecutionPlanStatus.NotCalculated;
+    private CalculatedExecutionPlan? _calculatedPlan;
+    private string? _invalidationReason;
 
     // Dry-run state
     private DryRunSimulationSession? _dryRunSession;
@@ -79,6 +86,7 @@ public sealed class ExecutionWindow
         MaidAssetProvider assets,
         IMetadataService metadataService,
         AutomatedExecutionSettings automatedSettings,
+        Action onCalculateExecutionPlan,
         Action onLoadDryRun,
         Action onStartGuided,
         Action onRefreshLiveScan,
@@ -96,6 +104,7 @@ public sealed class ExecutionWindow
         _assets = assets;
         _metadataService = metadataService;
         _automatedSettings = automatedSettings;
+        _onCalculateExecutionPlan = onCalculateExecutionPlan;
         _onLoadDryRun = onLoadDryRun;
         _onStartGuided = onStartGuided;
         _onRefreshLiveScan = onRefreshLiveScan;
@@ -120,11 +129,30 @@ public sealed class ExecutionWindow
         or AutomatedExecutionState.WaitingForRetainer
         or AutomatedExecutionState.WaitingForAck;
 
+    public void SetPlanLocked(bool isLocked)
+    {
+        _isPlanLocked = isLocked;
+    }
+
     public void UpdatePlanContext(CharacterInventoryState? state, ReorganizationPlan? plan)
     {
         _state = state;
         _plan = plan;
     }
+
+    public void UpdateExecutionPlanState(
+        ExecutionPlanStatus status,
+        CalculatedExecutionPlan? freshPlan,
+        string? invalidationReason)
+    {
+        _executionPlanStatus = status;
+        _calculatedPlan = status == ExecutionPlanStatus.Fresh ? freshPlan : null;
+        _invalidationReason = invalidationReason;
+    }
+
+    private bool HasFreshExecutionPlan => _executionPlanStatus == ExecutionPlanStatus.Fresh && _calculatedPlan is not null;
+    private ReorganizationPlan? ActiveExecutionPlan => HasFreshExecutionPlan ? _calculatedPlan!.Plan : null;
+    private CharacterInventoryState? ActiveExecutionState => HasFreshExecutionPlan ? _calculatedPlan!.InventoryState : null;
 
     public void SetDryRunSession(DryRunSimulationSession? session)
     {
@@ -216,7 +244,15 @@ public sealed class ExecutionWindow
                 }
 
                 ImGui.TableNextColumn();
-                _executionPlanSteps.DrawPane(splitHeight, () => _showExecutionStepsPane = false);
+                _executionPlanSteps.DrawPane(
+                    splitHeight,
+                    () => _showExecutionStepsPane = false,
+                    overrideState: ActiveExecutionState,
+                    overridePlan: ActiveExecutionPlan,
+                    useOverridePlan: true,
+                    unavailableMessage: _executionPlanStatus == ExecutionPlanStatus.Invalidated
+                        ? (_invalidationReason ?? "Execution plan invalidated. Click 'Calculate Execution Plan' to recalculate from scratch.")
+                        : "No execution plan calculated yet. Click 'Calculate Execution Plan' above.");
 
                 ImGui.EndTable();
             }
@@ -267,8 +303,8 @@ public sealed class ExecutionWindow
             _selectedMode = ExecutionWorkOrderMode.Automated;
         }
 
-        // Prominent Emergency Stop always visible in header
-        var stopLabel = "EMERGENCY STOP";
+        // Prominent Abort / Emergency Stop always visible in header
+        var stopLabel = _isPlanLocked ? "ABORT & UNLOCK PLAN" : "EMERGENCY STOP";
         var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
         if (avail > stopW + 10f)
@@ -310,31 +346,77 @@ public sealed class ExecutionWindow
     private void DrawPreconditionsSummary(MaidTheme theme)
     {
         var p = theme.Palette;
-        var plan = _plan;
-        if (plan is null || _state is null || _state.CharacterContentId == 0)
+        var s = theme.Style;
+        var plannerPlan = _plan;
+        if (plannerPlan is null || _state is null || _state.CharacterContentId == 0)
         {
             ImGui.TextColored(p.TextMuted, "No reorganization plan loaded. Scan containers and inspect the Organizer first.");
             return;
         }
 
-        if (plan.HasUnresolvedLimbo)
+        if (plannerPlan.HasUnresolvedLimbo)
         {
             ImGui.TextColored(MaidColors.StatusReview,
-                $"Decision Limbo Area · {plan.DecisionLimboSlotKeys.Count} leftover stack(s) must be resolved in the Planner before execution.");
+                $"Decision Limbo Area · {plannerPlan.DecisionLimboSlotKeys.Count} leftover stack(s) must be resolved in the Planner before calculating an execution plan.");
             return;
         }
 
-        if (!plan.IsComplete)
+        if (!plannerPlan.IsComplete)
         {
-            ImGui.TextColored(p.TextSecondary, $"Planner draft · {plan.UnassignedStackCount} stacks left to assign.");
+            ImGui.TextColored(p.TextSecondary, $"Planner draft · {plannerPlan.UnassignedStackCount} stacks left to assign.");
             return;
         }
 
+        var isGuidedRunning = _guidedSession is not null && !_guidedSession.IsFinished;
+        var canCalculate = !IsAutomatedRunning && !isGuidedRunning && !_isPlanLocked;
+        var calcLabel = _executionPlanStatus switch
+        {
+            ExecutionPlanStatus.Invalidated => "Recalculate Execution Plan",
+            ExecutionPlanStatus.Fresh => "Recalculate Execution Plan",
+            _ => "Calculate Execution Plan",
+        };
+
+        using (ImRaii.Disabled(!canCalculate))
+        {
+            var clicked = _executionPlanStatus == ExecutionPlanStatus.Fresh
+                ? MaidButton.Secondary(FontAwesomeIcon.Calculator, calcLabel, theme, id: "calcExecPlan")
+                : MaidButton.Primary(FontAwesomeIcon.Calculator, calcLabel, theme, id: "calcExecPlan");
+            if (clicked)
+            {
+                _onCalculateExecutionPlan();
+            }
+        }
+
+        ImGui.SameLine(0, 8f * s.Scale);
+
+        if (!HasFreshExecutionPlan)
+        {
+            var isInvalidated = _executionPlanStatus == ExecutionPlanStatus.Invalidated;
+            StatusIndicator.DrawBadge(
+                isInvalidated ? MaidSemanticStatus.Error : MaidSemanticStatus.RequiresReview,
+                theme,
+                isInvalidated ? "PLAN INVALIDATED" : "NOT CALCULATED");
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(
+                isInvalidated ? MaidColors.StatusError : MaidColors.StatusReview,
+                isInvalidated
+                    ? (_invalidationReason ?? "Planner changed. Recalculate the execution plan from scratch before running any mode.")
+                    : "Click 'Calculate Execution Plan' to build an execution plan from the current planner state.");
+            return;
+        }
+
+        var plan = ActiveExecutionPlan!;
         var isValid = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
         StatusIndicator.DrawBadge(
             isValid ? MaidSemanticStatus.Successful : MaidSemanticStatus.Error,
             theme,
             isValid ? "PLAN VALIDATED" : "EXECUTION BLOCKED");
+
+        if (_isPlanLocked)
+        {
+            ImGui.SameLine();
+            MaidBadge.Draw(FontAwesomeIcon.Lock, "PLAN LOCKED (IMMUTABLE)", MaidColors.StatusReview, theme);
+        }
 
         ImGui.SameLine();
         ImGui.TextColored(
@@ -364,7 +446,8 @@ public sealed class ExecutionWindow
         var p = theme.Palette;
         ImGui.TextColored(p.AccentSecondary, "DRY RUN WORK ORDER — Simulates every wave in memory on a cloned snapshot with SimulationInvariantChecker. Zero in-game items are touched.");
 
-        var canLoad = _plan is { IsComplete: true } && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible;
+        var execPlan = ActiveExecutionPlan;
+        var canLoad = HasFreshExecutionPlan && execPlan is { IsComplete: true } && execPlan.Validation.IsValid && execPlan.MoveGraph.IsFeasible;
         using (ImRaii.Disabled(!canLoad))
         {
             if (MaidButton.Secondary("Load Current Plan into Dry Run", theme))
@@ -447,7 +530,8 @@ public sealed class ExecutionWindow
             p.AccentSecondary,
             "GUIDED MODE — Follows the Execution Plan Steps with the in-game highlighter. Starts at Step 1, waits for you to open each inventory, and advances automatically as you grab and deposit items.");
 
-        var canStart = _plan is { IsComplete: true } && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible && _plan.MoveGraph.Operations.Count > 0;
+        var execPlan = ActiveExecutionPlan;
+        var canStart = HasFreshExecutionPlan && execPlan is { IsComplete: true } && execPlan.Validation.IsValid && execPlan.MoveGraph.IsFeasible && execPlan.MoveGraph.Operations.Count > 0;
         var isRunning = _guidedSession is not null && !_guidedSession.IsFinished;
         using (ImRaii.Disabled(!canStart))
         {
@@ -487,7 +571,7 @@ public sealed class ExecutionWindow
             }
 
             ImGui.SameLine();
-            if (MaidButton.Danger(FontAwesomeIcon.Stop, "Stop Guided Mode", theme, id: "guidedStop"))
+            if (MaidButton.Danger(FontAwesomeIcon.Stop, "Abort Guided Mode & Unlock Plan", theme, id: "guidedStop"))
             {
                 _onCancelGuided();
             }
@@ -732,20 +816,32 @@ public sealed class ExecutionWindow
     {
         var p = theme.Palette;
         var s = theme.Style;
-        if (_plan is null || _plan.MoveGraph.Operations.Count == 0 || _state is null)
+        if (!HasFreshExecutionPlan)
         {
-            ImGui.TextColored(p.TextMuted, "No pending move operations in the current plan.");
+            ImGui.TextColored(
+                _executionPlanStatus == ExecutionPlanStatus.Invalidated ? MaidColors.StatusError : p.TextMuted,
+                _executionPlanStatus == ExecutionPlanStatus.Invalidated
+                    ? "Execution plan invalidated because the planner changed. Click 'Recalculate Execution Plan' above."
+                    : "Click 'Calculate Execution Plan' above to calculate the execution steps from the current planner state.");
             return;
         }
 
-        var steps = ExecutionPlanMacroStepsService.BuildSteps(_state, _plan.MoveGraph);
-        var containerNames = _state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
-        var playerId = _state.Containers
+        var execPlan = ActiveExecutionPlan!;
+        var execState = ActiveExecutionState!;
+        if (execPlan.MoveGraph.Operations.Count == 0)
+        {
+            ImGui.TextColored(p.TextMuted, "No pending move operations in the calculated execution plan.");
+            return;
+        }
+
+        var steps = _calculatedPlan!.MacroSteps;
+        var containerNames = execState.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
+        var playerId = execState.Containers
             .Select(c => c.Snapshot)
             .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
             ?.ContainerId ?? "player:inventory";
 
-        ImGui.TextColored(p.TextSecondary, $"Execution Plan Steps Preview ({steps.Count} step(s), {_plan.MoveGraph.Operations.Count} item op(s)):");
+        ImGui.TextColored(p.TextSecondary, $"Execution Plan Steps Preview ({steps.Count} step(s), {execPlan.MoveGraph.Operations.Count} item op(s)):");
         ImGui.Spacing();
 
         using var scroll = ImRaii.Child("##GuidedPreviewStepsScroll", new Vector2(0, -1), false);
@@ -827,12 +923,14 @@ public sealed class ExecutionWindow
             _automatedSettings.EnableAutomatedMode = optIn;
         }
 
+        var execPlan = ActiveExecutionPlan;
         var canStart = _automatedSettings.EnableAutomatedMode
             && !IsAutomatedRunning
-            && _plan is { IsComplete: true }
-            && _plan.Validation.IsValid
-            && _plan.MoveGraph.IsFeasible
-            && _plan.MoveGraph.Operations.Count > 0;
+            && HasFreshExecutionPlan
+            && execPlan is { IsComplete: true }
+            && execPlan.Validation.IsValid
+            && execPlan.MoveGraph.IsFeasible
+            && execPlan.MoveGraph.Operations.Count > 0;
 
         using (ImRaii.Disabled(!canStart))
         {
@@ -1012,14 +1110,26 @@ public sealed class ExecutionWindow
 
     private void DrawPreviewMoveGraphIfAvailable(MaidTheme theme)
     {
-        if (_plan is null || _plan.MoveGraph.Operations.Count == 0 || _state is null)
+        if (!HasFreshExecutionPlan)
         {
-            ImGui.TextColored(theme.Palette.TextMuted, "No pending move operations in the current plan.");
+            ImGui.TextColored(
+                _executionPlanStatus == ExecutionPlanStatus.Invalidated ? MaidColors.StatusError : theme.Palette.TextMuted,
+                _executionPlanStatus == ExecutionPlanStatus.Invalidated
+                    ? "Execution plan invalidated because the planner changed. Click 'Recalculate Execution Plan' above."
+                    : "Click 'Calculate Execution Plan' above to calculate the move graph from the current planner state.");
             return;
         }
 
-        var names = _state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
-        var previewEntries = _plan.MoveGraph.Operations.Select((op, idx) => new ExecutionJournalEntry
+        var execPlan = ActiveExecutionPlan!;
+        var execState = ActiveExecutionState!;
+        if (execPlan.MoveGraph.Operations.Count == 0)
+        {
+            ImGui.TextColored(theme.Palette.TextMuted, "No pending move operations in the calculated execution plan.");
+            return;
+        }
+
+        var names = execState.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
+        var previewEntries = execPlan.MoveGraph.Operations.Select((op, idx) => new ExecutionJournalEntry
         {
             ExecutionId = "preview",
             OperationId = op.OperationId,

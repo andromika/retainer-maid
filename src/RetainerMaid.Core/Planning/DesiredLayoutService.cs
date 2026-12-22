@@ -37,6 +37,8 @@ public sealed class DesiredLayoutService
     private readonly HashSet<string> _limboSlotKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _nonMainContainerIds = new(StringComparer.Ordinal);
     private ReorganizationPlan? _currentPlan;
+    private ReorganizationPlan? _lockedPlan;
+    private bool _isLocked;
 
     public DesiredLayoutService(
         ILayoutOptimizationService? layoutOptimizer = null,
@@ -50,10 +52,11 @@ public sealed class DesiredLayoutService
         _repository = repository;
     }
 
-    public ReorganizationPlan? CurrentPlan => _currentPlan;
+    public ReorganizationPlan? CurrentPlan => _isLocked ? (_lockedPlan ?? _currentPlan) : _currentPlan;
+    public bool IsLocked => _isLocked;
     public IReadOnlyDictionary<string, StackLayoutOverride> Overrides => _activeOverrides;
-    public bool CanUndo => _undoStack.Count > 0;
-    public bool CanRedo => _redoStack.Count > 0;
+    public bool CanUndo => !_isLocked && _undoStack.Count > 0;
+    public bool CanRedo => !_isLocked && _redoStack.Count > 0;
     public int UndoCount => _undoStack.Count;
     public int RedoCount => _redoStack.Count;
     public int AmbiguousOverrideCount => _activeOverrides.Values.Count(o => o.IsAmbiguous);
@@ -73,12 +76,228 @@ public sealed class DesiredLayoutService
            && (container.CapturedAtUtc.HasValue || container.Type == ContainerType.PlayerInventory)
            && settings.RetainerRoles.GetValueOrDefault(container.ContainerId)?.ExcludedFromPlanning != true;
 
+    /// <summary>
+    /// Locks the current destination plan as immutable for the duration of an execution session.
+    /// While locked, no background scan, price refresh, or user edit can modify the plan.
+    /// </summary>
+    public void LockForExecution()
+    {
+        if (_currentPlan is null)
+        {
+            return;
+        }
+
+        _lockedPlan = _currentPlan;
+        _isLocked = true;
+    }
+
+    /// <summary>
+    /// Unlocks the plan without recalculating (used on character logout/reset).
+    /// </summary>
+    public void UnlockExecution()
+    {
+        _isLocked = false;
+        _lockedPlan = null;
+    }
+
+    /// <summary>
+    /// Unlocks the plan after execution is aborted or completed, preserves the locked destination
+    /// container targets by item contents against <paramref name="postExecutionState"/>, and
+    /// recalculates the execution steps (MoveGraph) required to reach that destination.
+    /// </summary>
+    public ReorganizationPlan UnlockAndRecalculateExecution(
+        CharacterInventoryState postExecutionState,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
+        PlanningSettings planningSettings,
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
+        OwnershipAnalysisResult? ownership = null)
+    {
+        ArgumentNullException.ThrowIfNull(postExecutionState);
+        ArgumentNullException.ThrowIfNull(metadataService);
+        ArgumentNullException.ThrowIfNull(dispositions);
+        ArgumentNullException.ThrowIfNull(itemOverrides);
+        ArgumentNullException.ThrowIfNull(planningSettings);
+
+        var destinationPlan = _lockedPlan ?? _currentPlan;
+        _isLocked = false;
+        _lockedPlan = null;
+
+        _state = postExecutionState;
+        _metadataService = metadataService;
+        _dispositions = dispositions;
+        _itemOverrides = itemOverrides;
+        _planningSettings = planningSettings;
+        _usageProfiles = usageProfiles;
+        _gearsetLockedKeys = BuildGearsetLockedKeys(postExecutionState, ownership);
+
+        if (destinationPlan is null || destinationPlan.Layout.Placements.Count == 0)
+        {
+            return SynchronizeState(
+                postExecutionState,
+                metadataService,
+                dispositions,
+                itemOverrides,
+                planningSettings,
+                nowUtc,
+                usageProfiles,
+                ownership: ownership);
+        }
+
+        // Preserve the destination as a fixed destination layout (decoupled from optimizer regeneration)
+        // and remap each current physical stack to its planned destination container by item identity/contents.
+        _intelligentOrganizationEnabled = false;
+        _limboSlotKeys.Clear();
+        _manualOrder.Clear();
+
+        var desiredQuotas = new Dictionary<(string TargetContainerId, uint ItemId, string IdentityKey), int>();
+        var protectedOriginKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in destinationPlan.Layout.Placements)
+        {
+            var meta = metadataService.GetItemMetadata(p.OriginalStack.ItemId);
+            var idKey = ComputeCanonicalIdentity(p.OriginalStack, meta);
+            var quotaKey = (p.TargetContainerId, p.OriginalStack.ItemId, idKey);
+            desiredQuotas[quotaKey] = desiredQuotas.GetValueOrDefault(quotaKey) + p.PlannedQuantity;
+
+            if (p.IsProtected)
+            {
+                protectedOriginKeys.Add(OwnershipAssessment.MakeSlotKey(
+                    p.OriginalStack.ContainerId,
+                    p.OriginalStack.SubContainerKey,
+                    p.OriginalStack.SlotIndex));
+            }
+        }
+
+        var oldMarksByKey = _activeOverrides
+            .Where(kvp => kvp.Value.HasAnyMark)
+            .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal);
+
+        _activeOverrides.Clear();
+
+        var plannerContainerIds = postExecutionState.Containers
+            .Select(c => c.Snapshot)
+            .Where(c => IsPlannerInventory(c, planningSettings))
+            .Select(c => c.ContainerId)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var unmatchedStacks = new List<(ContainerSnapshot Container, ItemStack Stack, string SlotKey, string IdentityKey)>();
+
+        // Pass 1: Stacks already sitting in a container that wants that (ItemId, IdentityKey) stay put first
+        // (minimizes remaining execution steps — items already in their destination never move again).
+        foreach (var c in postExecutionState.Containers)
+        {
+            var snap = c.Snapshot;
+            if (!plannerContainerIds.Contains(snap.ContainerId))
+            {
+                continue;
+            }
+
+            foreach (var stack in snap.Items)
+            {
+                if (snap.Type == ContainerType.ArmouryChest && IsArmourySoulCrystalKey(stack.SubContainerKey))
+                {
+                    continue;
+                }
+
+                var slotKey = OwnershipAssessment.MakeSlotKey(snap.ContainerId, stack.SubContainerKey, stack.SlotIndex);
+                var meta = metadataService.GetItemMetadata(stack.ItemId);
+                var idKey = ComputeCanonicalIdentity(stack, meta);
+                var isProtected = protectedOriginKeys.Contains(slotKey);
+                var selfKey = (snap.ContainerId, stack.ItemId, idKey);
+                var selfQuota = desiredQuotas.GetValueOrDefault(selfKey);
+
+                if (isProtected || selfQuota >= stack.Quantity)
+                {
+                    if (selfQuota >= stack.Quantity)
+                    {
+                        desiredQuotas[selfKey] = selfQuota - stack.Quantity;
+                    }
+
+                    oldMarksByKey.TryGetValue(slotKey, out var prevMark);
+                    if (isProtected || prevMark is not null)
+                    {
+                        _activeOverrides[slotKey] = new StackLayoutOverride
+                        {
+                            OriginSlotKey = slotKey,
+                            IdentityKey = idKey,
+                            ItemId = stack.ItemId,
+                            IsHq = stack.IsHq,
+                            LastKnownQuantity = stack.Quantity,
+                            TargetContainerId = snap.ContainerId,
+                            IsProtectedOverride = isProtected ? true : null,
+                            MarkedForGcTurnIn = prevMark?.MarkedForGcTurnIn == true,
+                            MarkedForNpcSale = prevMark?.MarkedForNpcSale == true,
+                            MarkedForDesynth = prevMark?.MarkedForDesynth == true,
+                            UpdatedAtUtc = nowUtc,
+                        };
+                    }
+                }
+                else
+                {
+                    unmatchedStacks.Add((snap, stack, slotKey, idKey));
+                }
+            }
+        }
+
+        // Pass 2: Assign remaining stacks (including items staged in Player Inventory during an aborted run)
+        // to their planned destination containers that still have unfulfilled quota.
+        foreach (var item in unmatchedStacks)
+        {
+            string targetContainerId = item.Container.ContainerId;
+            foreach (var kvp in desiredQuotas.ToList())
+            {
+                if (kvp.Value >= item.Stack.Quantity
+                    && kvp.Key.ItemId == item.Stack.ItemId
+                    && string.Equals(kvp.Key.IdentityKey, item.IdentityKey, StringComparison.Ordinal)
+                    && plannerContainerIds.Contains(kvp.Key.TargetContainerId))
+                {
+                    targetContainerId = kvp.Key.TargetContainerId;
+                    desiredQuotas[kvp.Key] = kvp.Value - item.Stack.Quantity;
+                    break;
+                }
+            }
+
+            oldMarksByKey.TryGetValue(item.SlotKey, out var prevMark);
+            if (!string.Equals(targetContainerId, item.Container.ContainerId, StringComparison.Ordinal) || prevMark is not null)
+            {
+                _activeOverrides[item.SlotKey] = new StackLayoutOverride
+                {
+                    OriginSlotKey = item.SlotKey,
+                    IdentityKey = item.IdentityKey,
+                    ItemId = item.Stack.ItemId,
+                    IsHq = item.Stack.IsHq,
+                    LastKnownQuantity = item.Stack.Quantity,
+                    TargetContainerId = targetContainerId,
+                    MarkedForGcTurnIn = prevMark?.MarkedForGcTurnIn == true,
+                    MarkedForNpcSale = prevMark?.MarkedForNpcSale == true,
+                    MarkedForDesynth = prevMark?.MarkedForDesynth == true,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
+
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        return RecomputePlan(nowUtc, sortPlacements: false);
+    }
+
+    private DesiredLayoutEditResult? RejectIfLocked()
+        => _isLocked
+            ? DesiredLayoutEditResult.Rejected(
+                DesiredLayoutRejectionCode.PlanLockedForExecution,
+                "Plan is locked and immutable while execution is active. Abort execution first to unlock.")
+            : null;
+
     /// <summary>Replaces the draft with explicit assignments after validating the whole selection.</summary>
     public DesiredLayoutEditResult ApplyPlannerAssignments(IReadOnlyDictionary<string, string> destinations, DateTimeOffset nowUtc,
         IReadOnlyDictionary<string, int>? preferredSlots = null,
         IReadOnlyCollection<string>? limboSlotKeys = null,
         IReadOnlyCollection<string>? nonMainContainerIds = null)
     {
+        if (RejectIfLocked() is { } lockedApply)
+            return lockedApply;
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
 
@@ -192,6 +411,8 @@ public sealed class DesiredLayoutService
 
     public DesiredLayoutEditResult KeepRemainingInPlace(DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedKeep)
+            return lockedKeep;
         if (_state is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
         var eligible = _state.Containers.Where(c => IsPlannerInventory(c.Snapshot, _planningSettings))
@@ -233,6 +454,12 @@ public sealed class DesiredLayoutService
         ArgumentNullException.ThrowIfNull(dispositions);
         ArgumentNullException.ThrowIfNull(itemOverrides);
         ArgumentNullException.ThrowIfNull(planningSettings);
+
+        // Once execution starts, the destination plan is LOCKED and IMMUTABLE until unlocked.
+        if (_isLocked && (_lockedPlan ?? _currentPlan) is { } frozenPlan)
+        {
+            return frozenPlan;
+        }
 
         var characterChanged = _state is not null && _state.CharacterContentId != state.CharacterContentId;
         if (characterChanged)
@@ -291,6 +518,10 @@ public sealed class DesiredLayoutService
         int? preferredTargetLinearSlot,
         DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedMove)
+        {
+            return lockedMove;
+        }
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -939,6 +1170,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult SetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected, DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedProtect)
+        {
+            return lockedProtect;
+        }
         if (_state is null || _metadataService is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1006,6 +1241,10 @@ public sealed class DesiredLayoutService
         bool marked,
         DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedMark)
+        {
+            return lockedMark;
+        }
         if (_state is null || _metadataService is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1076,6 +1315,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult RevertStacks(IReadOnlyList<string> slotKeys, DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedRevert)
+        {
+            return lockedRevert;
+        }
         if (_state is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1122,6 +1365,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ResolveAmbiguousOverride(string ambiguousOriginKey, string? newSlotKey, DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedResolve)
+        {
+            return lockedResolve;
+        }
         if (_state is null || _metadataService is null || !_activeOverrides.TryGetValue(ambiguousOriginKey, out var existing))
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "Ambiguous override not found.");
@@ -1166,6 +1413,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult Undo(DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedUndo)
+        {
+            return lockedUndo;
+        }
         if (!CanUndo)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to undo.");
@@ -1185,6 +1436,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult Redo(DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedRedo)
+        {
+            return lockedRedo;
+        }
         if (!CanRedo)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to redo.");
@@ -1205,6 +1460,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ResetToCurrentInventory(DateTimeOffset nowUtc, bool clearProtectionLocks = false)
     {
+        if (RejectIfLocked() is { } lockedReset)
+        {
+            return lockedReset;
+        }
         var hasChanges = clearProtectionLocks
             ? _activeOverrides.Count > 0 || _manualOrder.Count > 0 || _limboSlotKeys.Count > 0
             : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous)
@@ -1232,6 +1491,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult RecalculateProposal(DateTimeOffset nowUtc, Action<OrganizationPassSummary>? onPassProgress = null)
     {
+        if (RejectIfLocked() is { } lockedRecalc)
+        {
+            return lockedRecalc;
+        }
         CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
         ClearManualOverrides(clearProtectionLocks: false, nowUtc);
@@ -1248,6 +1511,10 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ReSort(DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedResort)
+        {
+            return lockedResort;
+        }
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1302,6 +1569,8 @@ public sealed class DesiredLayoutService
 
     public DesiredLayoutEditResult SortContainerByGameOrder(string containerId, DateTimeOffset nowUtc)
     {
+        if (RejectIfLocked() is { } lockedSort)
+            return lockedSort;
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
 

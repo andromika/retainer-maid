@@ -84,6 +84,7 @@ public enum DesiredLayoutRejectionCode
     DestinationCapacityExceeded = 8,
     UniqueItemConflict = 9,
     InvalidSlotIndex = 10,
+    PlanLockedForExecution = 11,
 }
 
 public sealed class DesiredLayoutEditResult

@@ -61,7 +61,13 @@ public sealed class ExecutionPlanStepsWindow : Window
         }
     }
 
-    public void DrawPane(float height, Action onClose)
+    public void DrawPane(
+        float height,
+        Action onClose,
+        CharacterInventoryState? overrideState = null,
+        ReorganizationPlan? overridePlan = null,
+        bool useOverridePlan = false,
+        string? unavailableMessage = null)
     {
         var theme = _theme.Current;
         var p = theme.Palette;
@@ -100,20 +106,26 @@ public sealed class ExecutionPlanStepsWindow : Window
         }
 
         MaidPanel.DrawLaceSeparator(theme);
-        DrawContent(theme, isSidebarPane: true);
+        DrawContent(theme, isSidebarPane: true, overrideState, overridePlan, useOverridePlan, unavailableMessage);
     }
 
-    private void DrawContent(MaidTheme theme, bool isSidebarPane)
+    private void DrawContent(
+        MaidTheme theme,
+        bool isSidebarPane,
+        CharacterInventoryState? overrideState = null,
+        ReorganizationPlan? overridePlan = null,
+        bool useOverridePlan = false,
+        string? unavailableMessage = null)
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var state = _organizerState.InventoryState;
-        var plan = _organizerState.Plan;
+        var state = useOverridePlan ? overrideState : _organizerState.InventoryState;
+        var plan = useOverridePlan ? overridePlan : _organizerState.Plan;
 
         if (state is null || state.CharacterContentId == 0 || plan is null)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
-            ImGui.TextWrapped("No reorganization plan loaded. Scan containers and create a plan first.");
+            ImGui.TextWrapped(unavailableMessage ?? "No reorganization plan loaded. Scan containers and create a plan first.");
             ImGui.PopStyleColor();
             return;
         }

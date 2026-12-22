@@ -48,4 +48,5 @@ public interface ILiveMovementDriver
         int maxStackSize);
     bool TryIssueMove(MovementCommand command, out string? errorMessage);
     bool TrySortContainer(string containerId, out string? errorMessage);
+    bool HasPendingServerOperations() => false;
 }

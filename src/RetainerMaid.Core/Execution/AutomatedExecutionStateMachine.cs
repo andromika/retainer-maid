@@ -25,7 +25,7 @@ public enum AutomatedExecutionState
 public sealed class AutomatedExecutionSettings
 {
     public bool EnableAutomatedMode { get; set; }
-    public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(300);
+    public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(520);
     public TimeSpan AckTimeout { get; set; } = TimeSpan.FromSeconds(5);
     public TimeSpan RetainerSwitchTimeout { get; set; } = TimeSpan.FromSeconds(20);
 }
@@ -281,6 +281,13 @@ public sealed class AutomatedExecutionStateMachine
             return;
         }
 
+        // 2b. Ensure the game server has acknowledged any in-flight inventory transaction before issuing another action.
+        if (_driver.HasPendingServerOperations())
+        {
+            StatusMessage = "Awaiting game server acknowledgement of pending inventory transaction...";
+            return;
+        }
+
         // 3. Check player/game state preconditions before every operation.
         var pre = _driver.CheckPreconditions();
         if (!pre.CanExecute)
@@ -500,6 +507,7 @@ public sealed class AutomatedExecutionStateMachine
             next.ErrorMessage = err;
             next.TimestampUtc = nowUtc;
             _journalRepository.UpsertJournalEntry(next);
+            _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
             DeferOrSkipOperation(next, err ?? $"Driver rejected move for {next.OperationId}.", nowUtc);
             return;
         }
@@ -520,12 +528,13 @@ public sealed class AutomatedExecutionStateMachine
         var entry = _inFlightEntry!;
         var cmd = _inFlightCommand!;
 
+        var serverAcked = !_driver.HasPendingServerOperations();
         var liveSource = ReadAndCacheLiveContainer(cmd.SourceContainerId, nowUtc);
         var liveDest = string.Equals(cmd.SourceContainerId, cmd.DestinationContainerId, StringComparison.Ordinal)
             ? liveSource
             : ReadAndCacheLiveContainer(cmd.DestinationContainerId, nowUtc);
 
-        if (liveSource is not null && liveDest is not null)
+        if (serverAcked && liveSource is not null && liveDest is not null)
         {
             var currentSourceItem = liveSource.Items.FirstOrDefault(i =>
                 string.Equals(i.SubContainerKey, cmd.SourceSubContainerKey, StringComparison.Ordinal)
@@ -546,7 +555,7 @@ public sealed class AutomatedExecutionStateMachine
 
             if (sourceMoved && destVerified)
             {
-                entry.AfterState = $"Verified at {nowUtc:HH:mm:ss} UTC";
+                entry.AfterState = $"Server ACK verified at {nowUtc:HH:mm:ss} UTC";
                 entry.Status = OperationJournalStatus.VerifiedAfter;
                 entry.ErrorMessage = null;
                 entry.TimestampUtc = nowUtc;
@@ -561,6 +570,10 @@ public sealed class AutomatedExecutionStateMachine
                 StatusMessage = $"Verified {entry.OperationId}.";
                 return;
             }
+        }
+        else if (!serverAcked)
+        {
+            StatusMessage = $"Issued {entry.OperationId}; awaiting server ACK...";
         }
 
         if (nowUtc >= _ackDeadlineUtc)
@@ -606,11 +619,13 @@ public sealed class AutomatedExecutionStateMachine
             {
                 _retainerWaitDeadlineUtc = null;
                 WaitingForRetainerId = null;
+                _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
                 State = AutomatedExecutionState.Running;
                 DeferOrSkipOperation(next, $"Timed out {actionDescription}: {nav.Message}", nowUtc);
                 return false;
             }
 
+            _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
             WaitingForRetainerId = retainerId;
             State = AutomatedExecutionState.WaitingForRetainer;
             StatusMessage = nav.Message;

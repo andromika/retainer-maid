@@ -8,11 +8,13 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Client.UI.Shell;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Excel;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Logging;
 using RetainerMaid.Core.Planning;
 using FFXIVGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using AddonSheet = Lumina.Excel.Sheets.Addon;
 
 namespace RetainerMaid.Plugin.Services;
 
@@ -24,6 +26,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 {
     private const uint SummoningBellDataId = 2000401;
     private const float MaxBellDistanceYalms = 6.5f;
+    private static readonly TimeSpan ActionDelay = TimeSpan.FromMilliseconds(300);
     private static readonly TimeSpan UiActionThrottle = TimeSpan.FromMilliseconds(450);
 
     private static readonly (ConditionFlag Flag, string Reason)[] BlockingConditions =
@@ -95,16 +98,21 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
     private readonly IPlayerState _playerState;
     private readonly IGameGui _gameGui;
     private readonly IObjectTable _objectTable;
+    private readonly ExcelSheet<AddonSheet>? _addonSheet;
     private readonly DalamudInventoryAdapter _inventoryAdapter;
     private readonly ILogSink _log;
 
     private DateTimeOffset _nextUiActionUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextActionUtc = DateTimeOffset.MinValue;
+    private uint? _inFlightMoveContextId;
+    private bool _sawInventoryEventSinceMove;
 
     public DalamudMovementAdapter(
         ICondition condition,
         IPlayerState playerState,
         IGameGui gameGui,
         IObjectTable objectTable,
+        IDataManager dataManager,
         DalamudInventoryAdapter inventoryAdapter,
         ILogSink? log = null)
     {
@@ -112,6 +120,8 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         _playerState = playerState ?? throw new ArgumentNullException(nameof(playerState));
         _gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
         _objectTable = objectTable ?? throw new ArgumentNullException(nameof(objectTable));
+        ArgumentNullException.ThrowIfNull(dataManager);
+        _addonSheet = dataManager.GetExcelSheet<AddonSheet>();
         _inventoryAdapter = inventoryAdapter ?? throw new ArgumentNullException(nameof(inventoryAdapter));
         _log = log ?? NullLogSink.Instance;
     }
@@ -170,10 +180,15 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
         if (activeId == retainerId && AreRetainerPagesLoaded(invManager) && invRetainer != null && talk == null)
         {
+            if (nowUtc < _nextActionUtc)
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for action cooldown...");
+            }
+
             return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Retainer inventory is open and loaded.");
         }
 
-        if (nowUtc < _nextUiActionUtc)
+        if (nowUtc < _nextUiActionUtc || nowUtc < _nextActionUtc)
         {
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, $"Switching to Retainer {retainerId}...");
         }
@@ -183,7 +198,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             _log.Info($"[Nav] Retainer {retainerId}: advancing Talk dialog.");
             talk->FireCallbackInt(0);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Advancing retainer dialogue...");
         }
 
@@ -193,7 +208,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             _log.Info($"[Nav] Retainer {retainerId}: selecting 'Entrust or withdraw items' from SelectString.");
             selectString->FireCallbackInt(0);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening retainer inventory menu...");
         }
 
@@ -208,7 +223,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             _log.Info($"[Nav] Closing previous retainer inventory (active={activeId}, target={retainerId}).");
             invRetainer->Close(true);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing previous retainer inventory...");
         }
 
@@ -217,7 +232,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             _log.Info($"[Nav] Exiting previous retainer SelectString (active={activeId}, target={retainerId}).");
             selectString->FireCallbackInt(-1);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Returning to Retainer List...");
         }
 
@@ -241,7 +256,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             vals[0].SetInt(2);
             vals[1].SetInt(sortedIndex);
             retainerList->FireCallback(2, vals, true);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, $"Opening '{retainerName}'...");
         }
 
@@ -251,7 +266,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             _log.Info("[Nav] Closing Chocobo Saddlebag before interacting with Summoning Bell.");
             openSaddlebag->Close(true);
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing Chocobo Saddlebag...");
         }
 
@@ -303,7 +318,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
         _log.Info($"[Nav] Interacting with Summoning Bell (DataId={bell.BaseId}) to open Retainer {retainerId}.");
         targetSystem->InteractWithObject((FFXIVGameObject*)bell.Address, false);
-        _nextUiActionUtc = nowUtc + UiActionThrottle;
+        RecordUiAction(nowUtc);
         return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Interacting with Summoning Bell...");
     }
 
@@ -338,10 +353,15 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         {
             if (IsPlayerInventoryWindowOpen())
             {
+                if (nowUtc < _nextActionUtc)
+                {
+                    return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for action cooldown...");
+                }
+
                 return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Player Inventory window is open.");
             }
 
-            if (nowUtc < _nextUiActionUtc)
+            if (nowUtc < _nextUiActionUtc || nowUtc < _nextActionUtc)
             {
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Player Inventory...");
             }
@@ -355,7 +375,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
             _log.Info("[Nav] Opening Player Inventory window.");
             invAgent->Show();
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Player Inventory...");
         }
 
@@ -368,10 +388,15 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
             if (GetOpenSaddlebagAddon() != null && AreBagsLoaded(invManager, bags))
             {
+                if (nowUtc < _nextActionUtc)
+                {
+                    return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for action cooldown...");
+                }
+
                 return new RetainerNavigationResult(RetainerNavigationStatus.Ready, "Chocobo Saddlebag window is open.");
             }
 
-            if (nowUtc < _nextUiActionUtc)
+            if (nowUtc < _nextUiActionUtc || nowUtc < _nextActionUtc)
             {
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Chocobo Saddlebag...");
             }
@@ -382,7 +407,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             {
                 _log.Info("[Nav] Advancing retainer Talk dialog before opening Chocobo Saddlebag.");
                 talk->FireCallbackInt(0);
-                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                RecordUiAction(nowUtc);
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer dialogue...");
             }
 
@@ -395,7 +420,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             {
                 _log.Info("[Nav] Closing Retainer Inventory before opening Chocobo Saddlebag.");
                 invRetainer->Close(true);
-                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                RecordUiAction(nowUtc);
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer inventory...");
             }
 
@@ -404,7 +429,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             {
                 _log.Info("[Nav] Exiting SelectString before opening Chocobo Saddlebag.");
                 selectString->FireCallbackInt(-1);
-                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                RecordUiAction(nowUtc);
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Exiting retainer menu...");
             }
 
@@ -413,7 +438,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             {
                 _log.Info("[Nav] Closing RetainerList before opening Chocobo Saddlebag.");
                 retainerList->Close(true);
-                _nextUiActionUtc = nowUtc + UiActionThrottle;
+                RecordUiAction(nowUtc);
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer list...");
             }
 
@@ -431,7 +456,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
             _log.Info("[Nav] Opening Chocobo Saddlebag window.");
             buddyAgent->Show();
-            _nextUiActionUtc = nowUtc + UiActionThrottle;
+            RecordUiAction(nowUtc);
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Opening Chocobo Saddlebag...");
         }
 
@@ -559,6 +584,13 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
+        if (HasPendingServerOperations())
+        {
+            errorMessage = "Game server still has a pending inventory operation awaiting acknowledgement.";
+            _log.Debug($"[Ack] Delaying move #{command.ExpectedItemId}: {errorMessage}");
+            return false;
+        }
+
         var srcContainer = invManager->GetInventoryContainer(srcType);
         var dstContainer = invManager->GetInventoryContainer(dstType);
         if (srcContainer == null || !srcContainer->IsLoaded || dstContainer == null || !dstContainer->IsLoaded)
@@ -595,31 +627,98 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return false;
         }
 
-        if ((IsInBags(srcType, PlayerBags) || IsInBags(dstType, PlayerBags)) && !IsPlayerInventoryWindowOpen())
+        var playerInvAddon = GetOpenPlayerInventoryAddon();
+        var saddlebagAddon = GetOpenSaddlebagAddon();
+        var retainerInvAddon = GetOpenRetainerInventoryAddon();
+
+        var srcIsPlayer = IsInBags(srcType, PlayerBags);
+        var dstIsPlayer = IsInBags(dstType, PlayerBags);
+        var srcIsSaddlebag = IsInBags(srcType, SaddlebagBags) || IsInBags(srcType, PremiumSaddlebagBags);
+        var dstIsSaddlebag = IsInBags(dstType, SaddlebagBags) || IsInBags(dstType, PremiumSaddlebagBags);
+        var srcIsRetainer = IsInBags(srcType, RetainerBags);
+        var dstIsRetainer = IsInBags(dstType, RetainerBags);
+
+        if ((srcIsPlayer || dstIsPlayer) && playerInvAddon == null)
         {
             errorMessage = "Player Inventory window must be open to move items.";
             _log.Warning(errorMessage);
             return false;
         }
 
-        if ((IsInBags(srcType, SaddlebagBags) || IsInBags(dstType, SaddlebagBags)
-             || IsInBags(srcType, PremiumSaddlebagBags) || IsInBags(dstType, PremiumSaddlebagBags))
-            && GetOpenSaddlebagAddon() == null)
+        if ((srcIsSaddlebag || dstIsSaddlebag) && saddlebagAddon == null)
         {
             errorMessage = "Chocobo Saddlebag window must be open to move items.";
             _log.Warning(errorMessage);
             return false;
         }
 
-        if ((IsInBags(srcType, RetainerBags) || IsInBags(dstType, RetainerBags))
-            && GetReadyVisibleAddon("InventoryRetainer") == null
-            && GetReadyVisibleAddon("InventoryRetainerLarge") == null)
+        if ((srcIsRetainer || dstIsRetainer) && retainerInvAddon == null)
         {
             errorMessage = "Retainer Inventory window must be open to move items.";
             _log.Warning(errorMessage);
             return false;
         }
 
+        var contextIdBefore = invManager->NextContextId;
+        _inFlightMoveContextId = null;
+        _sawInventoryEventSinceMove = false;
+
+        // Cross-container transfers (Player <-> Retainer, Player <-> Saddlebag) MUST invoke the native
+        // AgentInventoryContext handler ("Entrust to Retainer", "Retrieve", "Add to Saddlebag") so the
+        // game client dispatches a real server transaction packet instead of only mutating local slots.
+        if (srcIsPlayer && dstIsRetainer)
+        {
+            return TryInvokeContextTransfer(
+                invManager,
+                srcType,
+                command.SourceSlotIndex,
+                playerInvAddon->Id,
+                command,
+                TransferDirection.EntrustToRetainer,
+                contextIdBefore,
+                out errorMessage);
+        }
+
+        if (srcIsRetainer && dstIsPlayer)
+        {
+            return TryInvokeContextTransfer(
+                invManager,
+                srcType,
+                command.SourceSlotIndex,
+                retainerInvAddon->Id,
+                command,
+                TransferDirection.RetrieveFromRetainer,
+                contextIdBefore,
+                out errorMessage);
+        }
+
+        if (srcIsPlayer && dstIsSaddlebag)
+        {
+            return TryInvokeContextTransfer(
+                invManager,
+                srcType,
+                command.SourceSlotIndex,
+                playerInvAddon->Id,
+                command,
+                TransferDirection.AddToSaddlebag,
+                contextIdBefore,
+                out errorMessage);
+        }
+
+        if (srcIsSaddlebag && dstIsPlayer)
+        {
+            return TryInvokeContextTransfer(
+                invManager,
+                srcType,
+                command.SourceSlotIndex,
+                saddlebagAddon->Id,
+                command,
+                TransferDirection.RetrieveFromSaddlebag,
+                contextIdBefore,
+                out errorMessage);
+        }
+
+        // Same-container move / stack merge
         var result = invManager->MoveItemSlot(
             srcType,
             (ushort)command.SourceSlotIndex,
@@ -627,7 +726,21 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             (ushort)command.DestinationSlotIndex,
             false);
 
-        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result}.");
+        RecordAction(DateTimeOffset.UtcNow);
+        if (result == 0)
+        {
+            var contextIdAfter = invManager->NextContextId;
+            _inFlightMoveContextId = FindTrackedContextId(
+                invManager,
+                srcType,
+                command.SourceSlotIndex,
+                dstType,
+                command.DestinationSlotIndex,
+                contextIdBefore,
+                contextIdAfter);
+        }
+
+        _log.Info($"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}, item=#{command.ExpectedItemId} x{command.ExpectedQuantity}, merge={command.IsMerge}) returned {result} (ctx={_inFlightMoveContextId?.ToString() ?? "none"}).");
         if (result != 0)
         {
             errorMessage = $"MoveItemSlot({srcType}:{command.SourceSlotIndex} -> {dstType}:{command.DestinationSlotIndex}) failed with code {result}.";
@@ -637,6 +750,180 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
         errorMessage = null;
         return true;
+    }
+
+    private enum TransferDirection
+    {
+        EntrustToRetainer,
+        RetrieveFromRetainer,
+        AddToSaddlebag,
+        RetrieveFromSaddlebag,
+    }
+
+    private bool TryInvokeContextTransfer(
+        InventoryManager* invManager,
+        InventoryType srcType,
+        int srcSlotIndex,
+        uint ownerAddonId,
+        MovementCommand command,
+        TransferDirection direction,
+        uint contextIdBefore,
+        out string? errorMessage)
+    {
+        var ctxAgent = AgentInventoryContext.Instance();
+        if (ctxAgent == null)
+        {
+            errorMessage = "AgentInventoryContext unavailable.";
+            return false;
+        }
+
+        ctxAgent->OpenForItemSlot(srcType, srcSlotIndex, 0, ownerAddonId);
+
+        var count = ctxAgent->ContextItemCount;
+        var infos = ctxAgent->ContextCallbackInfos;
+        if (infos == null || count <= 0)
+        {
+            CloseContextMenuIfVisible();
+            errorMessage = $"Inventory context menu returned no actions for {srcType}:{srcSlotIndex} ({direction}).";
+            _log.Warning($"[Transfer] {errorMessage}");
+            return false;
+        }
+
+        var matchedIndex = -1;
+        var matchedLabel = string.Empty;
+        var availableLabels = new List<string>(count);
+
+        for (var i = 0; i < count; i++)
+        {
+            var info = infos[i];
+            var disabled = ctxAgent->IsContextItemDisabled(i);
+            var labelText = ResolveAddonText(info.LabelId);
+            availableLabels.Add($"[{i}] id={info.LabelId} '{labelText}' custom={info.IsCustomItemContextMenu} disabled={disabled} param={info.CallbackParam}");
+
+            if (!info.IsCustomItemContextMenu || info.Handler == null || disabled)
+            {
+                continue;
+            }
+
+            if (MatchesTransferLabel(direction, labelText))
+            {
+                matchedIndex = i;
+                matchedLabel = labelText;
+                break;
+            }
+        }
+
+        if (matchedIndex < 0)
+        {
+            CloseContextMenuIfVisible();
+            errorMessage = $"No matching '{direction}' context action found for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity}). Entries: {string.Join("; ", availableLabels)}";
+            _log.Warning($"[Transfer] {errorMessage}");
+            return false;
+        }
+
+        var chosen = infos[matchedIndex];
+        chosen.Handler->HandleCallback((uint)srcSlotIndex, srcType, (InventoryContextFlag)0, chosen.CallbackParam);
+        CloseContextMenuIfVisible();
+        RecordAction(DateTimeOffset.UtcNow);
+
+        var contextIdAfter = invManager->NextContextId;
+        _inFlightMoveContextId = FindTrackedContextIdBySource(invManager, srcType, srcSlotIndex, contextIdBefore, contextIdAfter);
+        _log.Info($"[Transfer] Invoked '{matchedLabel}' (labelId={chosen.LabelId}, param={chosen.CallbackParam}, ctx={_inFlightMoveContextId?.ToString() ?? "none"}) for {srcType}:{srcSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity} -> {command.DestinationContainerId}).");
+
+        errorMessage = null;
+        return true;
+    }
+
+    private string ResolveAddonText(uint labelId)
+    {
+        if (_addonSheet is null || labelId == 0)
+        {
+            return string.Empty;
+        }
+
+        var row = _addonSheet.GetRowOrDefault(labelId);
+        return row.HasValue ? row.Value.Text.ExtractText() : string.Empty;
+    }
+
+    private static bool MatchesTransferLabel(TransferDirection direction, string labelText)
+    {
+        if (string.IsNullOrWhiteSpace(labelText))
+        {
+            return false;
+        }
+
+        // Never invoke destructive, market-listing, or partial-quantity split actions.
+        if (labelText.Contains("Quantity", StringComparison.OrdinalIgnoreCase)
+            || labelText.Contains("Discard", StringComparison.OrdinalIgnoreCase)
+            || labelText.Contains("Sell", StringComparison.OrdinalIgnoreCase)
+            || labelText.Contains("Put Up", StringComparison.OrdinalIgnoreCase)
+            || labelText.Contains("Lower", StringComparison.OrdinalIgnoreCase)
+            || labelText.Contains("Desynth", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return direction switch
+        {
+            TransferDirection.EntrustToRetainer =>
+                string.Equals(labelText, "Entrust to Retainer", StringComparison.OrdinalIgnoreCase)
+                || labelText.Contains("Entrust", StringComparison.OrdinalIgnoreCase),
+            TransferDirection.RetrieveFromRetainer =>
+                string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
+                || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
+            TransferDirection.AddToSaddlebag =>
+                labelText.Contains("Saddlebag", StringComparison.OrdinalIgnoreCase),
+            TransferDirection.RetrieveFromSaddlebag =>
+                string.Equals(labelText, "Retrieve", StringComparison.OrdinalIgnoreCase)
+                || labelText.StartsWith("Retrieve", StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        };
+    }
+
+    private static uint? FindTrackedContextIdBySource(
+        InventoryManager* invManager,
+        InventoryType srcType,
+        int srcSlot,
+        uint contextIdBefore,
+        uint contextIdAfter)
+    {
+        var ops = invManager->PendingOperations;
+        for (var i = 0; i < ops.Length; i++)
+        {
+            ref readonly var op = ref ops[i];
+            if (op.IsEmpty)
+            {
+                continue;
+            }
+
+            if (op.SourceInventoryType == srcType && op.SourceInventorySlot == srcSlot)
+            {
+                return op.ContextId;
+            }
+        }
+
+        if (contextIdAfter != contextIdBefore)
+        {
+            for (var i = 0; i < ops.Length; i++)
+            {
+                ref readonly var op = ref ops[i];
+                if (!op.IsEmpty && (op.ContextId == contextIdBefore || op.ContextId == contextIdAfter))
+                {
+                    return op.ContextId;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void CloseContextMenuIfVisible()
+    {
+        var menu = GetReadyVisibleAddon("ContextMenu");
+        if (menu != null)
+        {
+            menu->Close(true);
+        }
     }
 
     public bool TrySortContainer(string containerId, out string? errorMessage)
@@ -722,6 +1009,7 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
                 }
             }
 
+            RecordAction(DateTimeOffset.UtcNow);
             _log.Info($"[Sort] Executed native /isort sequence for '{sortTarget}' (container '{containerId}').");
             errorMessage = null;
             return true;
@@ -732,6 +1020,104 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             _log.Warning(errorMessage);
             return false;
         }
+    }
+
+    public void NotifyInventoryChanged()
+    {
+        _sawInventoryEventSinceMove = true;
+    }
+
+    public bool HasPendingServerOperations()
+    {
+        var invManager = InventoryManager.Instance();
+        if (invManager == null)
+        {
+            return false;
+        }
+
+        var ops = invManager->PendingOperations;
+        var anyPending = false;
+        var trackedStillPending = false;
+
+        for (var i = 0; i < ops.Length; i++)
+        {
+            ref readonly var op = ref ops[i];
+            if (op.IsEmpty)
+            {
+                continue;
+            }
+
+            anyPending = true;
+            if (_inFlightMoveContextId.HasValue && op.ContextId == _inFlightMoveContextId.Value)
+            {
+                trackedStillPending = true;
+            }
+        }
+
+        if (_inFlightMoveContextId.HasValue && !trackedStillPending)
+        {
+            _log.Debug($"[Ack] Server acknowledged inventory operation ctx={_inFlightMoveContextId.Value} (inventoryEvent={_sawInventoryEventSinceMove}).");
+            _inFlightMoveContextId = null;
+        }
+
+        return anyPending;
+    }
+
+    private static uint? FindTrackedContextId(
+        InventoryManager* invManager,
+        InventoryType srcType,
+        int srcSlot,
+        InventoryType dstType,
+        int dstSlot,
+        uint contextIdBefore,
+        uint contextIdAfter)
+    {
+        var ops = invManager->PendingOperations;
+        for (var i = 0; i < ops.Length; i++)
+        {
+            ref readonly var op = ref ops[i];
+            if (op.IsEmpty)
+            {
+                continue;
+            }
+
+            if (op.SourceInventoryType == srcType
+                && op.SourceInventorySlot == srcSlot
+                && op.DestinationInventoryType == dstType
+                && op.DestinationInventorySlot == dstSlot)
+            {
+                return op.ContextId;
+            }
+        }
+
+        if (contextIdAfter != contextIdBefore)
+        {
+            for (var i = 0; i < ops.Length; i++)
+            {
+                ref readonly var op = ref ops[i];
+                if (!op.IsEmpty && (op.ContextId == contextIdBefore || op.ContextId == contextIdAfter))
+                {
+                    return op.ContextId;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void RecordAction(DateTimeOffset nowUtc)
+    {
+        var next = nowUtc + ActionDelay;
+        if (next > _nextActionUtc)
+        {
+            _nextActionUtc = next;
+        }
+    }
+
+    private void RecordUiAction(DateTimeOffset nowUtc)
+    {
+        _nextUiActionUtc = nowUtc + UiActionThrottle;
+        RecordAction(nowUtc);
     }
 
     private AtkUnitBase* GetReadyVisibleAddon(string name)
@@ -745,10 +1131,32 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         return addon;
     }
 
+    private AtkUnitBase* GetOpenPlayerInventoryAddon()
+    {
+        var addon = GetReadyVisibleAddon("Inventory");
+        if (addon == null)
+        {
+            addon = GetReadyVisibleAddon("InventoryExpansion");
+        }
+        if (addon == null)
+        {
+            addon = GetReadyVisibleAddon("InventoryLarge");
+        }
+        return addon;
+    }
+
     private bool IsPlayerInventoryWindowOpen()
-        => GetReadyVisibleAddon("Inventory") != null
-           || GetReadyVisibleAddon("InventoryExpansion") != null
-           || GetReadyVisibleAddon("InventoryLarge") != null;
+        => GetOpenPlayerInventoryAddon() != null;
+
+    private AtkUnitBase* GetOpenRetainerInventoryAddon()
+    {
+        var addon = GetReadyVisibleAddon("InventoryRetainer");
+        if (addon == null)
+        {
+            addon = GetReadyVisibleAddon("InventoryRetainerLarge");
+        }
+        return addon;
+    }
 
     private AtkUnitBase* GetOpenSaddlebagAddon()
     {

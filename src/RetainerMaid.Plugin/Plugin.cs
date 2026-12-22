@@ -67,6 +67,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PlanValidationService _planValidator = new();
     private readonly DesiredLayoutService _desiredLayout;
     private readonly ExecutionCoordinator _executionCoordinator;
+    private readonly ExecutionPlanManager _executionPlanManager;
     private readonly FreshnessSettings _freshnessSettings = new();
     private readonly MarketDataSettings _marketSettings = new();
     private readonly AutomatedExecutionSettings _automatedSettings = new();
@@ -110,6 +111,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly CancellationTokenSource _disposeCts = new();
 
     private CharacterInventoryState? _latestState;
+    private CharacterInventoryState? _latestExecutionLiveState;
     private OwnershipAnalysisResult? _latestOwnership;
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
     private IReadOnlyDictionary<string, DispositionDecision> _latestDispositions = new Dictionary<string, DispositionDecision>();
@@ -125,6 +127,9 @@ public sealed class Plugin : IDalamudPlugin
     private bool _guidedInventoryDirty;
     private DateTimeOffset _lastGuidedTickUtc = DateTimeOffset.MinValue;
     private static readonly TimeSpan GuidedPollInterval = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan PendingSortDelay = TimeSpan.FromMilliseconds(300);
+    private readonly Queue<string> _pendingSortContainers = new();
+    private DateTimeOffset _nextPendingSortUtc = DateTimeOffset.MinValue;
     private NpcSaleSession? _npcSaleSession;
     private int _priceFetchRunning;
     private static readonly TimeSpan AutoPriceCheckInterval = TimeSpan.FromSeconds(30);
@@ -191,8 +196,9 @@ public sealed class Plugin : IDalamudPlugin
         _dispositionService = new DispositionService(classificationService);
         _desiredLayout = new DesiredLayoutService(_layoutOptimizer, _moveGraphService, _planValidator, _repository);
         _executionCoordinator = new ExecutionCoordinator(_repository, logSink);
+        _executionPlanManager = new ExecutionPlanManager(_moveGraphService, _planValidator);
 
-        _movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, _discoveryAdapter, logSink);
+        _movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, dataManager, _discoveryAdapter, logSink);
         _automatedStateMachine = new AutomatedExecutionStateMachine(
             _movementAdapter,
             _repository,
@@ -286,6 +292,7 @@ public sealed class Plugin : IDalamudPlugin
             _assetProvider,
             _metadataService,
             _automatedSettings,
+            CalculateExecutionPlan,
             LoadDryRunSession,
             StartGuidedMode,
             TriggerScanOnFrameworkThread,
@@ -391,6 +398,7 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         _disposeCts.Cancel();
+        _pendingSortContainers.Clear();
         _automatedStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
         _npcSaleStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
 
@@ -603,6 +611,7 @@ public sealed class Plugin : IDalamudPlugin
     private void EmergencyStopAllActiveTasks()
     {
         var now = DateTimeOffset.UtcNow;
+        _pendingSortContainers.Clear();
         if (_automatedStateMachine.IsActive || _automatedStateMachine.State == AutomatedExecutionState.Paused)
         {
             _automatedStateMachine.EmergencyStop(now);
@@ -625,6 +634,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         var now = DateTimeOffset.UtcNow;
 
+        DrainPendingSorts(now);
         TickGuidedExecution(now);
 
         if (_automatedStateMachine.IsActive)
@@ -636,7 +646,7 @@ public sealed class Plugin : IDalamudPlugin
             if (prevState != _automatedStateMachine.State
                 && _automatedStateMachine.State is AutomatedExecutionState.Completed or AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError)
             {
-                _scanDebouncer.Debounce();
+                UnlockPlanAndRecalculateExecution(now);
             }
         }
 
@@ -670,7 +680,12 @@ public sealed class Plugin : IDalamudPlugin
         EmergencyStopAllActiveTasks();
 
         // Clear session state when the player logs out; persisted settings and overrides remain intact.
+        _desiredLayout.UnlockExecution();
+        _executionPlanManager.Clear();
+        _executionView.SetPlanLocked(false);
+        _executionView.UpdateExecutionPlanState(_executionPlanManager.Status, _executionPlanManager.FreshPlan, _executionPlanManager.InvalidationReason);
         _latestState = null;
+        _latestExecutionLiveState = null;
         _latestPlan = null;
         _latestOwnership = null;
         _latestDispositions = new Dictionary<string, DispositionDecision>();
@@ -684,6 +699,7 @@ public sealed class Plugin : IDalamudPlugin
         _activeGuidedRun = null;
         _guidedSession = null;
         _guidedInventoryDirty = false;
+        _pendingSortContainers.Clear();
         _stepHighlightService.Clear();
         _npcSaleSession = null;
         _executionView.SetGuidedFeedback(string.Empty, isError: false);
@@ -698,11 +714,18 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (events.Count > 0)
         {
+            _movementAdapter.NotifyInventoryChanged();
             if (_guidedSession is not null && !_guidedSession.IsFinished)
             {
                 _guidedInventoryDirty = true;
             }
-            _scanDebouncer.Debounce();
+
+            // While execution is active, the destination plan is locked and immutable:
+            // never trigger background plan scans/recomputations from intermediate item movements.
+            if (!_desiredLayout.IsLocked)
+            {
+                _scanDebouncer.Debounce();
+            }
         }
     }
 
@@ -870,6 +893,16 @@ public sealed class Plugin : IDalamudPlugin
 
     private void PublishStateAndIntelligence(CharacterInventoryState state, DateTimeOffset nowUtc)
     {
+        // Once execution starts, the plan is LOCKED and IMMUTABLE.
+        // Live scans only feed execution tracking and never touch the planner or recompute the plan.
+        if (_desiredLayout.IsLocked)
+        {
+            _latestExecutionLiveState = state;
+            _executionView.UpdateGuidedSession(_latestExecutionLiveState, _guidedSession, _guidedHighlightEnabled);
+            RefreshAutomatedWindowView();
+            return;
+        }
+
         _planningSettings.Curated.ConfirmedExpiredInvitations.Clear();
         var previousState = _latestState;
         _latestState = state;
@@ -935,7 +968,7 @@ public sealed class Plugin : IDalamudPlugin
         IReadOnlyDictionary<string, StackLayoutOverride>? loadedStackOverrides = null,
         IReadOnlyDictionary<string, List<string>>? loadedLayoutOrder = null)
     {
-        if (_latestState is null)
+        if (_latestState is null || _desiredLayout.IsLocked)
         {
             return;
         }
@@ -1049,7 +1082,20 @@ public sealed class Plugin : IDalamudPlugin
             _latestDispositions,
             _latestAdvisories);
 
+        if (!_desiredLayout.IsLocked)
+        {
+            var invalidated = _executionPlanManager.NotifyPlannerState(_latestState, _latestPlan);
+            if (invalidated)
+            {
+                _executionView.SetDryRunSession(null);
+            }
+        }
+
         _executionView.UpdatePlanContext(_latestState, _latestPlan);
+        _executionView.UpdateExecutionPlanState(
+            _executionPlanManager.Status,
+            _executionPlanManager.FreshPlan,
+            _executionPlanManager.InvalidationReason);
         _sellingView.UpdateMarketContext(_latestState, _latestPlan, _latestPrices, _latestDispositions);
         _settingsView.UpdateContext(_latestState, _latestPlan, _latestOverrides, _desiredLayout.Overrides, _latestUsageProfiles, _latestDispositions);
         RefreshAutomatedWindowView();
@@ -1400,14 +1446,46 @@ public sealed class Plugin : IDalamudPlugin
             audit);
     }
 
-    private void StartAutomatedExecution()
+    private void CalculateExecutionPlan()
     {
-        if (_latestState is null || _latestPlan is not { IsComplete: true })
+        if (_desiredLayout.IsLocked
+            || _automatedStateMachine.IsActive
+            || (_guidedSession is not null && !_guidedSession.IsFinished))
         {
             return;
         }
 
-        _automatedStateMachine.Start(_latestState, _latestPlan, _latestDispositions, DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        _executionPlanManager.CalculateFromScratch(
+            _latestState,
+            _latestPlan,
+            _latestDispositions,
+            _metadataService,
+            now);
+
+        _executionView.SetDryRunSession(null);
+        _executionView.UpdateExecutionPlanState(
+            _executionPlanManager.Status,
+            _executionPlanManager.FreshPlan,
+            _executionPlanManager.InvalidationReason);
+        RefreshAutomatedWindowView();
+    }
+
+    private void StartAutomatedExecution()
+    {
+        var calc = _executionPlanManager.FreshPlan;
+        if (calc is null || calc.Plan is not { IsComplete: true })
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (_automatedStateMachine.Start(calc.InventoryState, calc.Plan, _latestDispositions, now))
+        {
+            _latestExecutionLiveState = calc.InventoryState;
+            _desiredLayout.LockForExecution();
+            _executionView.SetPlanLocked(true);
+        }
         RefreshAutomatedWindowView();
     }
 
@@ -1419,7 +1497,9 @@ public sealed class Plugin : IDalamudPlugin
 
     private void EmergencyStopAutomatedExecution()
     {
-        _automatedStateMachine.EmergencyStop(DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        _automatedStateMachine.EmergencyStop(now);
+        UnlockPlanAndRecalculateExecution(now);
         RefreshAutomatedWindowView();
     }
 
@@ -1466,16 +1546,12 @@ public sealed class Plugin : IDalamudPlugin
 
     private void LoadDryRunSession()
     {
-        if (_latestState is null && _discoveryAdapter.IsCharacterLoaded)
-        {
-            TriggerScanOnFrameworkThread();
-        }
-
-        if (_latestState is not null && _latestPlan is { IsComplete: true } && _latestPlan.Validation.IsValid && _latestPlan.MoveGraph.IsFeasible)
+        var calc = _executionPlanManager.FreshPlan;
+        if (calc is not null && calc.Plan is { IsComplete: true } && calc.Plan.Validation.IsValid && calc.Plan.MoveGraph.IsFeasible)
         {
             var session = new DryRunSimulationSession(
-                _latestState,
-                _latestPlan,
+                calc.InventoryState,
+                calc.Plan,
                 _metadataService,
                 _latestDispositions,
                 DateTimeOffset.UtcNow);
@@ -1489,23 +1565,26 @@ public sealed class Plugin : IDalamudPlugin
 
     private void StartGuidedMode()
     {
-        if (_latestState is null || _latestPlan is not { IsComplete: true })
+        var calc = _executionPlanManager.FreshPlan;
+        if (calc is null || calc.Plan is not { IsComplete: true })
         {
+            _executionView.SetGuidedFeedback("Cannot start Guided Mode: calculate a fresh execution plan first.", isError: true);
             return;
         }
 
-        if (!_latestPlan.Validation.IsValid || !_latestPlan.MoveGraph.IsFeasible || _latestPlan.MoveGraph.Operations.Count == 0)
+        if (!calc.Plan.Validation.IsValid || !calc.Plan.MoveGraph.IsFeasible || calc.Plan.MoveGraph.Operations.Count == 0)
         {
-            _executionView.SetGuidedFeedback("Cannot start Guided Mode: current plan is invalid or has 0 operations.", isError: true);
+            _executionView.SetGuidedFeedback("Cannot start Guided Mode: calculated execution plan is invalid or has 0 operations.", isError: true);
             return;
         }
 
         var now = DateTimeOffset.UtcNow;
+        var initialExecState = calc.InventoryState;
         if (_discoveryAdapter.IsCharacterLoaded)
         {
             try
             {
-                _latestState = _snapshotService.ScanAndPersist(now);
+                initialExecState = _snapshotService.ScanAndPersist(now);
             }
             catch (Exception ex)
             {
@@ -1513,23 +1592,28 @@ public sealed class Plugin : IDalamudPlugin
             }
         }
 
-        _activeGuidedRun = _executionCoordinator.StartGuidedRun(_latestState, _latestPlan, now);
-        _guidedSession = new GuidedExecutionSession(_latestState, _latestPlan, _activeGuidedRun, _repository, _metadataService);
+        _latestExecutionLiveState = initialExecState;
+        _desiredLayout.LockForExecution();
+        _executionView.SetPlanLocked(true);
+
+        _activeGuidedRun = _executionCoordinator.StartGuidedRun(initialExecState, calc.Plan, now);
+        _guidedSession = new GuidedExecutionSession(initialExecState, calc.Plan, _activeGuidedRun, _repository, _metadataService);
         _guidedHighlightEnabled = true;
         _guidedInventoryDirty = false;
         _lastGuidedTickUtc = now;
 
         var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
-        _guidedSession.Evaluate(_latestState, uiState, now);
+        _guidedSession.Evaluate(initialExecState, uiState, now);
         SyncGuidedHighlight();
 
         _executionView.SetGuidedFeedback(_guidedSession.StatusMessage, isError: false);
-        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+        _executionView.UpdateGuidedSession(initialExecState, _guidedSession, _guidedHighlightEnabled);
     }
 
     private void TickGuidedExecution(DateTimeOffset now)
     {
-        if (_guidedSession is null || _guidedSession.IsFinished || _latestState is null)
+        var execState = _latestExecutionLiveState ?? _latestState;
+        if (_guidedSession is null || _guidedSession.IsFinished || execState is null)
         {
             return;
         }
@@ -1551,7 +1635,8 @@ public sealed class Plugin : IDalamudPlugin
             _guidedInventoryDirty = false;
             try
             {
-                _latestState = _snapshotService.ScanAndPersist(now);
+                execState = _snapshotService.ScanAndPersist(now);
+                _latestExecutionLiveState = execState;
             }
             catch (Exception ex)
             {
@@ -1560,14 +1645,14 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var prevStepContainerId = _guidedSession.CurrentStep?.Step.ContainerId;
-        var result = _guidedSession.Evaluate(_latestState, uiState, now);
+        var result = _guidedSession.Evaluate(execState, uiState, now);
         if (result.StepAdvanced && !string.IsNullOrEmpty(prevStepContainerId))
         {
-            SortContainerOnExit(prevStepContainerId);
+            EnqueueSortContainerOnExit(prevStepContainerId);
             if (_guidedSession.Phase == GuidedSessionPhase.Completed
                 && !string.Equals(prevStepContainerId, DalamudInventoryAdapter.PlayerInventoryId, StringComparison.Ordinal))
             {
-                _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerInventoryId, out _);
+                EnqueuePendingSort(DalamudInventoryAdapter.PlayerInventoryId);
             }
         }
 
@@ -1578,7 +1663,7 @@ public sealed class Plugin : IDalamudPlugin
 
         if (result.Changed)
         {
-            _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+            _executionView.UpdateGuidedSession(execState, _guidedSession, _guidedHighlightEnabled);
             if (result.StepAdvanced)
             {
                 _executionView.SetGuidedFeedback(result.StatusMessage, isError: false);
@@ -1586,7 +1671,7 @@ public sealed class Plugin : IDalamudPlugin
 
             if (_guidedSession.Phase == GuidedSessionPhase.Completed)
             {
-                _scanDebouncer.Debounce();
+                UnlockPlanAndRecalculateExecution(now);
             }
         }
     }
@@ -1610,32 +1695,55 @@ public sealed class Plugin : IDalamudPlugin
         };
     }
 
-    private void SortContainerOnExit(string containerId)
+    private void EnqueueSortContainerOnExit(string containerId)
     {
         if (string.Equals(containerId, "saddlebag:shared", StringComparison.Ordinal))
         {
-            _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerSaddlebagId, out _);
-            _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerPremiumSaddlebagId, out _);
+            EnqueuePendingSort(DalamudInventoryAdapter.PlayerSaddlebagId);
+            EnqueuePendingSort(DalamudInventoryAdapter.PlayerPremiumSaddlebagId);
             return;
         }
 
-        _movementAdapter.TrySortContainer(containerId, out _);
+        EnqueuePendingSort(containerId);
+    }
+
+    private void EnqueuePendingSort(string containerId)
+    {
+        if (!string.IsNullOrWhiteSpace(containerId) && !_pendingSortContainers.Contains(containerId))
+        {
+            _pendingSortContainers.Enqueue(containerId);
+        }
+    }
+
+    private void DrainPendingSorts(DateTimeOffset now)
+    {
+        if (_pendingSortContainers.Count == 0 || now < _nextPendingSortUtc)
+        {
+            return;
+        }
+
+        var containerId = _pendingSortContainers.Dequeue();
+        if (_movementAdapter.TrySortContainer(containerId, out _))
+        {
+            _nextPendingSortUtc = now + PendingSortDelay;
+        }
     }
 
     private void SyncGuidedHighlight()
     {
+        var execState = _latestExecutionLiveState ?? _latestState;
         if (_guidedSession is null
             || _guidedSession.IsFinished
             || _guidedSession.CurrentStep is null
             || !_guidedHighlightEnabled
-            || _latestState is null)
+            || execState is null)
         {
             _stepHighlightService.Clear();
             return;
         }
 
         var current = _guidedSession.CurrentStep;
-        var req = StepHighlightRequest.FromMacroStep(_latestState, current.Step, current.RemainingOperations);
+        var req = StepHighlightRequest.FromMacroStep(execState, current.Step, current.RemainingOperations);
         _stepHighlightService.Highlight(req);
     }
 
@@ -1650,11 +1758,11 @@ public sealed class Plugin : IDalamudPlugin
         var result = _guidedSession.CompleteCurrentStepManually(now);
         SyncGuidedHighlight();
         _executionView.SetGuidedFeedback(result.StatusMessage, isError: false);
-        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+        _executionView.UpdateGuidedSession(_latestExecutionLiveState ?? _latestState, _guidedSession, _guidedHighlightEnabled);
 
         if (_guidedSession.Phase == GuidedSessionPhase.Completed)
         {
-            _scanDebouncer.Debounce();
+            UnlockPlanAndRecalculateExecution(now);
         }
     }
 
@@ -1670,11 +1778,11 @@ public sealed class Plugin : IDalamudPlugin
         var result = _guidedSession.SkipCurrentStep("Skipped by user.", now);
         SyncGuidedHighlight();
         _executionView.SetGuidedFeedback($"Skipped Step {stepNum}. {result.StatusMessage}", isError: false);
-        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+        _executionView.UpdateGuidedSession(_latestExecutionLiveState ?? _latestState, _guidedSession, _guidedHighlightEnabled);
 
         if (_guidedSession.Phase == GuidedSessionPhase.Completed)
         {
-            _scanDebouncer.Debounce();
+            UnlockPlanAndRecalculateExecution(now);
         }
     }
 
@@ -1682,7 +1790,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         _guidedHighlightEnabled = !_guidedHighlightEnabled;
         SyncGuidedHighlight();
-        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+        _executionView.UpdateGuidedSession(_latestExecutionLiveState ?? _latestState, _guidedSession, _guidedHighlightEnabled);
     }
 
     private void CancelGuidedRun()
@@ -1692,11 +1800,89 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        _guidedSession.Cancel(DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        _guidedSession.Cancel(now);
         _guidedInventoryDirty = false;
         _stepHighlightService.Clear();
-        _executionView.SetGuidedFeedback("Guided Mode stopped.", isError: true);
+        UnlockPlanAndRecalculateExecution(now);
+        _executionView.SetGuidedFeedback("Guided Mode aborted. Plan unlocked and execution steps recalculated.", isError: true);
         _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+    }
+
+    private void UnlockPlanAndRecalculateExecution(DateTimeOffset nowUtc)
+    {
+        if (!_desiredLayout.IsLocked)
+        {
+            return;
+        }
+
+        var postState = _latestExecutionLiveState ?? _latestState;
+        if (_discoveryAdapter.IsCharacterLoaded)
+        {
+            try
+            {
+                postState = _snapshotService.ScanAndPersist(nowUtc);
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Warning(ex, "[Unlock] Live scan failed on execution unlock; using latest observed snapshot.");
+            }
+        }
+
+        _latestExecutionLiveState = null;
+        _executionView.SetPlanLocked(false);
+        _executionPlanManager.Invalidate("Inventory changed after execution. Recalculate the execution plan before running again.");
+        _executionView.SetDryRunSession(null);
+
+        if (postState is null)
+        {
+            _desiredLayout.UnlockExecution();
+            return;
+        }
+
+        _latestState = postState;
+        _latestOwnership = _ownershipService.AnalyzeInventory(postState, _metadataService, nowUtc);
+        var overrides = _repository.LoadOverrides(postState.CharacterContentId);
+        var dispositions = _dispositionService.EvaluateInventory(
+            postState,
+            _metadataService,
+            _latestPrices,
+            _latestOwnership,
+            overrides,
+            _ruleSettings,
+            _latestUsageProfiles,
+            _planningSettings.StorageGroups);
+
+        var recalculatedPlan = _desiredLayout.UnlockAndRecalculateExecution(
+            postState,
+            _metadataService,
+            dispositions,
+            overrides,
+            _planningSettings,
+            nowUtc,
+            _latestUsageProfiles,
+            _latestOwnership);
+
+        _latestPlan = recalculatedPlan;
+        _latestDispositions = dispositions;
+        _latestOverrides = overrides;
+        _latestAdvisories = _advisoryService.GenerateAdvisories(
+            _latestState,
+            _metadataService,
+            _latestPrices,
+            dispositions,
+            _latestOwnership,
+            new AdvisoryContext
+            {
+                Plan = _latestPlan,
+                PlanningSettings = _planningSettings,
+                StorageGroups = _planningSettings.StorageGroups,
+                Reacquisition = _ruleSettings.Reacquisition,
+                Rules = _ruleSettings,
+                StackOverrides = _desiredLayout.Overrides,
+            });
+
+        PublishPlanToAllViews();
     }
 
     private void ToggleOffLimits(uint itemId, bool isOffLimits)
@@ -1856,7 +2042,10 @@ public sealed class Plugin : IDalamudPlugin
 
                     _nextAutoPriceAllowedUtc = DateTimeOffset.MinValue;
                     _latestPrices = prices;
-                    RecomputeDispositionsAndPlan(now);
+                    if (!_desiredLayout.IsLocked)
+                    {
+                        RecomputeDispositionsAndPlan(now);
+                    }
                     _dashboardView.SetFetchingStatus(false, $"Updated {now:HH:mm:ss} UTC (30m cache)");
                 }).ConfigureAwait(false);
             }

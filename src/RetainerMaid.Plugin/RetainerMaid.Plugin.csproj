@@ -21,4 +21,12 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <!-- Ensure Dalamud's dev plugin watcher detects RetainerMaid.Core-only rebuilds -->
+  <Target Name="TouchPluginDllOnCoreChange"
+          AfterTargets="Build"
+          Inputs="$(OutputPath)RetainerMaid.Core.dll"
+          Outputs="$(TargetPath)">
+    <Touch Files="$(TargetPath)" />
+  </Target>
 </Project>

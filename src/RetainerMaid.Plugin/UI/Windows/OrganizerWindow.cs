@@ -166,6 +166,16 @@ public sealed class OrganizerWindow
         }
 
         // 2. Status / Ambiguity / Validation Banners
+        if (_desiredLayout.IsLocked)
+        {
+            using var lockBorder = ImRaii.PushColor(ImGuiCol.Border, MaidColors.StatusReview);
+            using var lockPanel = MaidPanel.BeginSubtlePanel("##PlanLockedBanner", theme, Vector2.Zero, border: true);
+            MaidBadge.Draw(FontAwesomeIcon.Lock, "PLAN LOCKED", MaidColors.StatusReview, theme);
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(
+                p.TextPrimary,
+                "Destination plan is immutable while execution is active. Abort execution on the Execution screen to unlock and recalculate.");
+        }
         DrawValidationAndFeedbackBanners(plan, theme);
         DrawPlanningProcessSummary(plan, theme);
 
@@ -1227,7 +1237,7 @@ public sealed class OrganizerWindow
 
         ImGui.SameLine(0, 6f * s.Scale);
         var ctrlHeld = ImGui.GetIO().KeyCtrl;
-        using (ImRaii.Disabled(!ctrlHeld))
+        using (ImRaii.Disabled(!ctrlHeld || _desiredLayout.IsLocked))
         {
             if (MaidButton.Icon(
                     FontAwesomeIcon.Trash,
@@ -1242,7 +1252,10 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        DrawSmartPlannerSplitButton(theme);
+        using (ImRaii.Disabled(_desiredLayout.IsLocked))
+        {
+            DrawSmartPlannerSplitButton(theme);
+        }
 
         ImGui.SameLine(0, 6f * s.Scale);
         using (ImRaii.Disabled(!plan.IsComplete))
