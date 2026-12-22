@@ -35,6 +35,8 @@ public sealed class MainWindow : Window
     private int _advisoryCount;
     private int _saleCandidateCount;
     private IDisposable? _activeThemeScope;
+    private Vector2 _lastWindowPos;
+    private Vector2 _lastWindowSize;
 
     public MainWindow(
         ThemeManager themeManager,
@@ -78,13 +80,28 @@ public sealed class MainWindow : Window
     public MaidNavSection ActiveSection
     {
         get => _activeSection;
-        set => _activeSection = value;
+        set => SetActiveSection(value);
     }
 
     public void NavigateTo(MaidNavSection section)
     {
-        _activeSection = section;
+        SetActiveSection(section);
         IsOpen = true;
+    }
+
+    public override void OnClose()
+    {
+        _organizerView.OnLeavingPlanner();
+    }
+
+    private void SetActiveSection(MaidNavSection section)
+    {
+        if (_activeSection == MaidNavSection.Organizer && section != MaidNavSection.Organizer)
+        {
+            _organizerView.OnLeavingPlanner();
+        }
+
+        _activeSection = section;
     }
 
     public void UpdateSummary(
@@ -102,6 +119,27 @@ public sealed class MainWindow : Window
     public override void PreDraw()
     {
         _activeThemeScope = _themeManager.PushWindowThemeScope();
+
+        // On the organizer tab, prevent content-area drags (area select / item drag) from
+        // moving the window. Title bar dragging remains available.
+        var onOrganizer = _activeSection == MaidNavSection.Organizer;
+        var mouse = ImGui.GetMousePos();
+        var inTitleBar = _lastWindowSize.X > 0f
+            && mouse.Y >= _lastWindowPos.Y
+            && mouse.Y < (_lastWindowPos.Y + ImGui.GetFrameHeight() + (ImGui.GetStyle().WindowPadding.Y * 0.5f))
+            && mouse.X >= _lastWindowPos.X
+            && mouse.X <= (_lastWindowPos.X + _lastWindowSize.X);
+        var gestureActive = _organizerState.IsBoxSelectCandidate
+            || _organizerState.IsBoxSelecting
+            || _organizerState.IsDragActive
+            || _organizerState.DragCandidateSlotKey != null;
+
+        var lockWindowMove = onOrganizer && !inTitleBar && (gestureActive || ImGui.IsMouseDown(ImGuiMouseButton.Left));
+
+        if (lockWindowMove)
+            Flags |= ImGuiWindowFlags.NoMove;
+        else
+            Flags &= ~ImGuiWindowFlags.NoMove;
     }
 
     public override void PostDraw()
@@ -115,6 +153,8 @@ public sealed class MainWindow : Window
         _themeManager.ApplyCurrentWindowFontScale();
         try
         {
+            _lastWindowPos = ImGui.GetWindowPos();
+            _lastWindowSize = ImGui.GetWindowSize();
             var theme = _themeManager.Current;
             var s = theme.Style;
 
@@ -224,37 +264,37 @@ public sealed class MainWindow : Window
 
         if (MaidButton.NavItem("dashboard", FontAwesomeIcon.Gauge, "DASHBOARD", _activeSection == MaidNavSection.Dashboard, isCollapsed, theme))
         {
-            _activeSection = MaidNavSection.Dashboard;
+            SetActiveSection(MaidNavSection.Dashboard);
         }
 
         if (MaidButton.NavItem("organizer", FontAwesomeIcon.ThLarge, "PLANNER", _activeSection == MaidNavSection.Organizer, isCollapsed, theme, orgMoves > 0 ? orgMoves.ToString() : null))
         {
-            _activeSection = MaidNavSection.Organizer;
+            SetActiveSection(MaidNavSection.Organizer);
         }
 
         if (MaidButton.NavItem("assignments", FontAwesomeIcon.Tasks, "ASSIGNMENTS", _activeSection == MaidNavSection.Assignments, isCollapsed, theme))
         {
-            _activeSection = MaidNavSection.Assignments;
+            SetActiveSection(MaidNavSection.Assignments);
         }
 
         if (MaidButton.NavItem("advisor", FontAwesomeIcon.BookOpen, "ADVISOR", _activeSection == MaidNavSection.Advisor, isCollapsed, theme, _advisoryCount > 0 ? _advisoryCount.ToString() : null))
         {
-            _activeSection = MaidNavSection.Advisor;
+            SetActiveSection(MaidNavSection.Advisor);
         }
 
         if (MaidButton.NavItem("execution", FontAwesomeIcon.Cog, "EXECUTION", _activeSection == MaidNavSection.Execution, isCollapsed, theme, execOps > 0 ? execOps.ToString() : null))
         {
-            _activeSection = MaidNavSection.Execution;
+            SetActiveSection(MaidNavSection.Execution);
         }
 
         if (MaidButton.NavItem("selling", FontAwesomeIcon.Coins, "SELLING", _activeSection == MaidNavSection.Selling, isCollapsed, theme, _saleCandidateCount > 0 ? _saleCandidateCount.ToString() : null))
         {
-            _activeSection = MaidNavSection.Selling;
+            SetActiveSection(MaidNavSection.Selling);
         }
 
         if (MaidButton.NavItem("settings", FontAwesomeIcon.SlidersH, "SETTINGS", _activeSection == MaidNavSection.Settings, isCollapsed, theme))
         {
-            _activeSection = MaidNavSection.Settings;
+            SetActiveSection(MaidNavSection.Settings);
         }
 
         if (!autoCollapse)

@@ -112,7 +112,14 @@ public static class MaidButton
     /// <summary>
     /// Icon-only button using Dalamud's FontAwesome icon font (never a default-font emoji glyph).
     /// </summary>
-    public static bool Icon(FontAwesomeIcon icon, MaidTheme theme, string id, string? tooltip = null, bool active = false, Vector2? framePadding = null)
+    public static bool Icon(
+        FontAwesomeIcon icon,
+        MaidTheme theme,
+        string id,
+        string? tooltip = null,
+        bool active = false,
+        Vector2? framePadding = null,
+        bool danger = false)
     {
         bool clicked;
         var s = theme.Style.Scale;
@@ -123,14 +130,14 @@ public static class MaidButton
             var glyph = MaidIcon.Glyph(icon);
             var glyphSize = ImGui.CalcTextSize(glyph);
             var side = MathF.Max(MinButtonHeight * s, MathF.Max(glyphSize.X + (padding.X * 2f), glyphSize.Y + (padding.Y * 2f)));
-            clicked = SmallSized($"{glyph}##{id}", theme, new Vector2(side, side), active, padding);
+            clicked = SmallSized($"{glyph}##{id}", theme, new Vector2(side, side), active, padding, danger);
         }
         finally
         {
             ImGui.PopFont();
         }
 
-        if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered())
+        if (!string.IsNullOrWhiteSpace(tooltip) && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
             using var tip = ImRaii.Tooltip();
             if (tip.Alive)
@@ -210,12 +217,22 @@ public static class MaidButton
         return clicked;
     }
 
-    private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active, Vector2? framePadding = null)
+    private static bool SmallSized(string id, MaidTheme theme, Vector2 size, bool active, Vector2? framePadding = null, bool danger = false)
     {
         var s = theme.Style.Scale;
         var padding = framePadding ?? new Vector2(8f * s, 4f * s);
         using var paddingScope = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, padding);
-        
+
+        if (danger)
+        {
+            var dp = theme.Palette;
+            using var d1 = ImRaii.PushColor(ImGuiCol.Button, dp.DangerBg);
+            using var d2 = ImRaii.PushColor(ImGuiCol.ButtonHovered, dp.DangerHovered);
+            using var d3 = ImRaii.PushColor(ImGuiCol.ButtonActive, dp.DangerActive);
+            using var d4 = ImRaii.PushColor(ImGuiCol.Text, MaidColors.Apron);
+            return ImGui.Button(id, size);
+        }
+
         if (!active)
         {
             return ImGui.Button(id, size);

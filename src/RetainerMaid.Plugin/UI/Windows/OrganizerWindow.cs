@@ -49,9 +49,10 @@ public sealed class OrganizerWindow
     private readonly Action _onNavigateToExecution;
     private readonly Action _onShowExecutionSteps;
     private readonly Action _onScanRequested;
-    private readonly Action _openOriginals;
+    private readonly OriginalInventoryWindow _originalInventoryWindow;
+    private readonly Action _onOpenOrganizationPreferences;
     private readonly Action _publishDraft;
-    private readonly Action _openWizard;
+    private readonly PlannerWizardPanel _smartPlanner = new();
     private bool _splitView;
 
     private bool _showFilterDrawer;
@@ -70,8 +71,8 @@ public sealed class OrganizerWindow
         Action onNavigateToExecution,
         Action onShowExecutionSteps,
         Action onScanRequested,
-        Action openOriginals,
-        Action openWizard,
+        OriginalInventoryWindow originalInventoryWindow,
+        Action onOpenOrganizationPreferences,
         Action publishDraft)
     {
         _themeManager = themeManager;
@@ -87,9 +88,27 @@ public sealed class OrganizerWindow
         _onNavigateToExecution = onNavigateToExecution;
         _onShowExecutionSteps = onShowExecutionSteps;
         _onScanRequested = onScanRequested;
-        _openOriginals = openOriginals;
-        _openWizard = openWizard;
+        _originalInventoryWindow = originalInventoryWindow;
+        _onOpenOrganizationPreferences = onOpenOrganizationPreferences;
         _publishDraft = publishDraft;
+    }
+
+    public void OnLeavingPlanner() => _smartPlanner.OnLeavingPlanner(_organizerState);
+
+    public void DockOriginalsToPane()
+    {
+        _originalInventoryWindow.IsOpen = false;
+        _splitView = true;
+    }
+
+    public void KeepRemainingInPlace()
+    {
+        var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
+        _organizerState.SetFeedback(result.Message, !result.Accepted);
+        if (result.Accepted)
+        {
+            _publishDraft();
+        }
     }
 
     public void Draw()
@@ -102,6 +121,7 @@ public sealed class OrganizerWindow
 
         if (state is null || state.CharacterContentId == 0 || plan is null)
         {
+            _organizerState.SetWizardNonMainContainers(null);
             MaidPanel.DrawMascotCallout(
                 "##OrgEmptyState",
                 theme,
@@ -117,28 +137,19 @@ public sealed class OrganizerWindow
             return;
         }
 
+        // Never show both the popped-out Original Inventories window and the left split pane.
+        if (_originalInventoryWindow.IsOpen)
+        {
+            _splitView = false;
+        }
+
         // Keyboard shortcuts for Undo (Ctrl+Z) / Redo (Ctrl+Y) when no text input is active
         HandleKeyboardShortcuts();
         _organizerState.TickNavigationHighlight();
 
         ImGui.TextColored(p.TextPrimary, "Planner");
-        ImGui.SameLine();
-        if (MaidButton.Secondary("Original Inventories", theme)) _openOriginals();
-        ImGui.SameLine();
-        ImGui.Checkbox("Split view", ref _splitView);
-        ImGui.SameLine();
-        if (MaidButton.Secondary("Planning Wizard", theme)) _openWizard();
-        ImGui.SameLine();
-        if (MaidButton.Small("Keep remaining in place", theme))
-        {
-            var result = _desiredLayout.KeepRemainingInPlace(DateTimeOffset.UtcNow);
-            _organizerState.SetFeedback(result.Message, !result.Accepted);
-            if (result.Accepted)
-            {
-                _publishDraft();
-            }
-        }
-        // 1. Top Bar: View switcher (ORIGINAL / PLANNED / DIFF) + Global Search + Filter Drawer Toggle
+
+        // 1. Top Bar: View switcher (Original Inventories / Resulting Plan / DIFF) + Global Search + Filter Icon
         DrawTopViewAndSearchStrip(plan, theme);
 
         if (_showFilterDrawer)
@@ -160,35 +171,59 @@ public sealed class OrganizerWindow
         // 3. Scrollable Cabinet Compartments (reserving space at bottom for persistent summary toolbar)
         // The toolbar is fixed below the flexible cabinet. Reserve its measured row
         // components (divider, summary, and actions) so the main window never needs to scroll.
+        var toolbarButtonHeight = MathF.Max(
+            MaidButton.MinButtonHeight * s.Scale,
+            ImGui.GetFrameHeight());
+        // Reserve: lace separator + status line + action buttons row.
         var footerReserve = (theme.ShowDecorations ? 10f : 4f) * s.Scale
-            + (2f * s.ItemSpacing.Y)
             + ImGui.GetTextLineHeightWithSpacing()
-            + ImGui.GetFrameHeightWithSpacing()
-            + (4f * s.Scale);
-        var splitHeight = MathF.Max(100f * s.Scale, ImGui.GetContentRegionAvail().Y - footerReserve);
-        var splitTable = _splitView && ImGui.BeginTable("##PlannerSplit", 2,
-            ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.Resizable | ImGuiTableFlags.BordersInnerV);
+            + toolbarButtonHeight
+            + (3f * s.ItemSpacing.Y)
+            + (8f * s.Scale);
+        var availRegion = ImGui.GetContentRegionAvail();
+        var splitHeight = MathF.Max(100f * s.Scale, availRegion.Y - footerReserve);
+
+        var hasLeftPane = _splitView;
+        var hasRightPane = _smartPlanner.IsOpen;
+        var colCount = 1 + (hasLeftPane ? 1 : 0) + (hasRightPane ? 1 : 0);
+
+        _organizerState.BeginBoxSelectFrame();
+
+        var splitTable = colCount > 1 && ImGui.BeginTable(
+            $"##PlannerColumns_{hasLeftPane}_{hasRightPane}",
+            colCount,
+            ImGuiTableFlags.Resizable | ImGuiTableFlags.BordersInnerV);
         if (splitTable)
         {
-            ImGui.TableNextColumn();
-            using (var sources = ImRaii.Child("##PlannerSplitSources", new Vector2(0, splitHeight), true))
+            if (hasLeftPane)
             {
-                if (sources)
-                {
-                    ImGui.TextColored(p.TextPrimary, "Original inventories");
-                    OriginalInventoryWindow.DrawSources(_organizerState, theme, _assets, _gridCallbacks);
-                }
+                ImGui.TableSetupColumn("##ColOriginals", ImGuiTableColumnFlags.WidthStretch, hasRightPane ? 0.78f : 0.85f);
             }
+
+            ImGui.TableSetupColumn("##ColCabinet", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+
+            if (hasRightPane)
+            {
+                var rightWidth = MathF.Min(
+                    340f * s.Scale,
+                    MathF.Max(220f * s.Scale, availRegion.X * (hasLeftPane ? 0.32f : 0.45f)));
+                ImGui.TableSetupColumn("##ColSmartPlanner", ImGuiTableColumnFlags.WidthFixed, rightWidth);
+            }
+
+            if (hasLeftPane)
+            {
+                ImGui.TableNextColumn();
+                DrawLeftOriginalsPane(splitHeight, theme);
+            }
+
             ImGui.TableNextColumn();
-            ImGui.TextColored(p.TextPrimary, "Planner draft");
         }
-        var cabinetChildSize = splitTable ? new Vector2(0, MathF.Max(60f * s.Scale, splitHeight - ImGui.GetTextLineHeightWithSpacing()))
-            : new Vector2(0, -footerReserve);
+
+        var cabinetChildSize = splitTable ? new Vector2(0, splitHeight) : new Vector2(0, -footerReserve);
         using (var cabinetScroll = ImRaii.Child("##OrganizerCabinetScroll", cabinetChildSize, splitTable))
         {
             if (cabinetScroll)
             {
-                _organizerState.BeginBoxSelectFrame();
                 // Auto-scroll cabinet smoothly when dragging near top or bottom edge
                 if (_organizerState.IsDragActive)
                 {
@@ -285,7 +320,27 @@ public sealed class OrganizerWindow
                     18f * s.Scale);
             }
         }
-        if (splitTable) ImGui.EndTable();
+        if (splitTable)
+        {
+            if (hasRightPane)
+            {
+                ImGui.TableNextColumn();
+                _smartPlanner.DrawPane(
+                    splitHeight,
+                    _desiredLayout,
+                    _organizerState,
+                    theme,
+                    _onRecalculatePlan,
+                    _onOpenOrganizationPreferences,
+                    _publishDraft);
+            }
+
+            ImGui.EndTable();
+        }
+        else if (!hasRightPane)
+        {
+            _organizerState.SetWizardNonMainContainers(null);
+        }
 
         // 4. Persistent Summary Toolbar (Section 7.4)
         DrawSummaryToolbar(plan, theme);
@@ -312,13 +367,90 @@ public sealed class OrganizerWindow
         }
     }
 
+    private void DrawLeftOriginalsPane(float height, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var sources = ImRaii.Child(
+            "##PlannerSplitSources",
+            new Vector2(0, height),
+            true,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!sources)
+        {
+            return;
+        }
+
+        var rightEdge = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(p.TextPrimary, "Original Inventories");
+
+        var popIconSize = MaidIcon.CalcSize(FontAwesomeIcon.ExternalLinkAlt);
+        var popTextSize = ImGui.CalcTextSize("Pop Out");
+        var popBtnWidth = popIconSize.X + (4f * s.Scale) + popTextSize.X + (16f * s.Scale);
+        ImGui.SameLine();
+        var popX = rightEdge - popBtnWidth;
+        if (popX > ImGui.GetCursorPosX())
+        {
+            ImGui.SetCursorPosX(popX);
+        }
+
+        if (MaidButton.Small(FontAwesomeIcon.ExternalLinkAlt, "Pop Out", theme, id: "popOutOriginals"))
+        {
+            _splitView = false;
+            _originalInventoryWindow.IsOpen = true;
+            _originalInventoryWindow.BringToFront();
+            return;
+        }
+
+        MaidPanel.DrawLaceSeparator(theme);
+
+        using var scroll = ImRaii.Child("##PlannerSplitSourcesScroll", Vector2.Zero, false);
+        if (scroll)
+        {
+            OriginalInventoryWindow.DrawSources(_organizerState, theme, _assets, _gridCallbacks, KeepRemainingInPlace);
+        }
+    }
+
     private void DrawTopViewAndSearchStrip(ReorganizationPlan plan, MaidTheme theme)
     {
         var p = theme.Palette;
         var s = theme.Style;
         var mode = _organizerState.ViewMode;
 
-        if (DrawModeTab("PLANNED", mode == OrganizerViewMode.Planned, theme, "Interactive desired-layout cabinet (drag stacks to reorganize)"))
+        var isOriginalsPoppedOut = _originalInventoryWindow.IsOpen;
+        var isOriginalsActive = _splitView || isOriginalsPoppedOut;
+        var originalsClicked = isOriginalsActive
+            ? MaidButton.Secondary("Original Inventories", theme)
+            : MaidButton.Neutral("Original Inventories", theme);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted(isOriginalsPoppedOut
+                    ? "Focus the popped-out Original Inventories window"
+                    : _splitView
+                        ? "Hide the Original Inventories split pane"
+                        : "Show the Original Inventories split pane");
+            }
+        }
+        if (originalsClicked)
+        {
+            if (isOriginalsPoppedOut)
+            {
+                _splitView = false;
+                _originalInventoryWindow.BringToFront();
+            }
+            else
+            {
+                _splitView = !_splitView;
+            }
+        }
+        ImGui.SameLine(0, 6f * s.Scale);
+
+        if (DrawModeTab("Resulting Plan", mode == OrganizerViewMode.Planned, theme, "Interactive desired-layout cabinet (drag stacks to reorganize)"))
         {
             _organizerState.ViewMode = OrganizerViewMode.Planned;
         }
@@ -334,33 +466,28 @@ public sealed class OrganizerWindow
         ImGui.SameLine(0, 14f * s.Scale);
         var query = _organizerState.Filters.SearchQuery;
         ImGui.SetNextItemWidth(220f * s.Scale);
-        if (ImGui.InputTextWithHint("##OrgGlobalSearch", "Search items, category, tag, #ID...", ref query, 128))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10f * s.Scale, 8f * s.Scale)))
         {
-            _organizerState.Filters.SearchQuery = query;
-            _organizerState.Filters.ExactSearch = null;
-            _organizerState.MarkDirty();
+            if (ImGui.InputTextWithHint("##OrgGlobalSearch", "Search items, category, tag, #ID...", ref query, 128))
+            {
+                _organizerState.Filters.SearchQuery = query;
+                _organizerState.Filters.ExactSearch = null;
+                _organizerState.MarkDirty();
+            }
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
         var activeFilters = _organizerState.Filters.ActiveFilterCount;
-        var filterBtnLabel = activeFilters > 0 ? $"Filters ({activeFilters})" : "Filters";
-        if (MaidButton.Small($"{filterBtnLabel}##toggleFilters", theme, active: _showFilterDrawer || activeFilters > 0))
+        var filterIconPad = new Vector2(7f * s.Scale, 7f * s.Scale);
+        if (MaidButton.Icon(
+                FontAwesomeIcon.Filter,
+                theme,
+                "toggleFilters",
+                $"Filters ({activeFilters})",
+                active: _showFilterDrawer || activeFilters > 0,
+                framePadding: filterIconPad))
         {
             _showFilterDrawer = !_showFilterDrawer;
-        }
-
-        ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Small("Expand All", theme))
-        {
-            _organizerState.CollapsedContainerIds.Clear();
-        }
-        ImGui.SameLine(0, 4f * s.Scale);
-        if (MaidButton.Small("Collapse All", theme))
-        {
-            foreach (var c in _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer))
-            {
-                _organizerState.CollapsedContainerIds.Add(c.ContainerId);
-            }
         }
 
         if (_organizerState.SelectedSlotKeys.Count > 1)
@@ -380,7 +507,7 @@ public sealed class OrganizerWindow
         var clicked = active
             ? MaidButton.Primary(label, theme)
             : MaidButton.Neutral(label, theme);
-        if (ImGui.IsItemHovered())
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {
             using var tip = ImRaii.Tooltip();
             if (tip.Alive)
@@ -763,11 +890,42 @@ public sealed class OrganizerWindow
         }
     }
 
-    private static void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
+    private void DrawExpandCollapseControls(MaidTheme theme)
+    {
+        var s = theme.Style;
+        if (MaidButton.Small("Expand All", theme))
+        {
+            _organizerState.CollapsedContainerIds.Clear();
+        }
+        ImGui.SameLine(0, 4f * s.Scale);
+        if (MaidButton.Small("Collapse All", theme))
+        {
+            foreach (var c in _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer))
+            {
+                _organizerState.CollapsedContainerIds.Add(c.ContainerId);
+            }
+        }
+    }
+
+    private static float CalcExpandCollapseWidth(MaidTheme theme)
+    {
+        var s = theme.Style.Scale;
+        var padX = 16f * s;
+        var gap = 4f * s;
+        return ImGui.CalcTextSize("Expand All").X + padX + gap + ImGui.CalcTextSize("Collapse All").X + padX;
+    }
+
+    private void DrawPlanningProcessSummary(ReorganizationPlan plan, MaidTheme theme)
     {
         var p = theme.Palette;
+        var rightEdge = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        var controlsWidth = CalcExpandCollapseWidth(theme);
+
         if (plan.HasUnresolvedLimbo)
         {
+            ImGui.SetCursorPosX(MathF.Max(ImGui.GetCursorPosX(), rightEdge - controlsWidth));
+            DrawExpandCollapseControls(theme);
+
             using var limboPanel = MaidPanel.BeginSubtlePanel("##LimboSummaryBanner", theme, Vector2.Zero, border: true);
             MaidIcon.DrawInline(
                 FontAwesomeIcon.ExclamationTriangle,
@@ -777,9 +935,16 @@ public sealed class OrganizerWindow
         }
         if (!plan.IsComplete)
         {
-            ImGui.TextColored(p.TextSecondary, $"Draft · {plan.UnassignedStackCount} stacks left to assign");
+            // Status text is shown in the bottom toolbar (same place as "Plan ready").
+            // Keep only expand/collapse controls here to avoid duplicate text and extra height.
+            ImGui.SetCursorPosX(MathF.Max(ImGui.GetCursorPosX(), rightEdge - controlsWidth));
+            DrawExpandCollapseControls(theme);
             return;
         }
+
+        ImGui.SetCursorPosX(MathF.Max(ImGui.GetCursorPosX(), rightEdge - controlsWidth));
+        DrawExpandCollapseControls(theme);
+
         var ready = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
         using var panel = MaidPanel.BeginSubtlePanel("##PlanAnalysisSummary", theme, Vector2.Zero, border: true);
         MaidIcon.DrawInline(
@@ -798,6 +963,7 @@ public sealed class OrganizerWindow
     {
         var p = theme.Palette;
         var s = theme.Style;
+        var toolbarIconPad = new Vector2(7f * s.Scale, 7f * s.Scale);
 
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -812,19 +978,24 @@ public sealed class OrganizerWindow
             .Distinct()
             .Count();
         var statusPrefix = plan.HasUnresolvedLimbo
-            ? $"Decision Limbo · {plan.DecisionLimboSlotKeys.Count} stack(s) to resolve"
+            ? $"Decision Limbo - {plan.DecisionLimboSlotKeys.Count} stack(s) to resolve"
             : !plan.IsComplete
-                ? $"Draft · {plan.UnassignedStackCount} stacks remaining"
+                ? $"Draft - {plan.UnassignedStackCount} stacks remaining"
                 : plan.Validation.IsValid && plan.MoveGraph.IsFeasible
                     ? "Plan ready"
                     : "Review plan";
-        ImGui.TextColored(p.TextPrimary, $"{statusPrefix} · {groupedActions} grouped actions");
+        ImGui.TextColored(p.TextPrimary, $"{statusPrefix} - {groupedActions} grouped actions");
         ImGui.SameLine();
         if (plan.IsComplete) ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
 
         using (ImRaii.Disabled(!_desiredLayout.CanUndo))
         {
-            if (MaidButton.Neutral($"Undo ({_desiredLayout.UndoCount})", theme))
+            if (MaidButton.Icon(
+                    FontAwesomeIcon.Undo,
+                    theme,
+                    "undo",
+                    $"Undo ({_desiredLayout.UndoCount})",
+                    framePadding: toolbarIconPad))
             {
                 _onUndo();
             }
@@ -833,26 +1004,35 @@ public sealed class OrganizerWindow
         ImGui.SameLine(0, 6f * s.Scale);
         using (ImRaii.Disabled(!_desiredLayout.CanRedo))
         {
-            if (MaidButton.Neutral($"Redo ({_desiredLayout.RedoCount})", theme))
+            if (MaidButton.Icon(
+                    FontAwesomeIcon.Redo,
+                    theme,
+                    "redo",
+                    $"Redo ({_desiredLayout.RedoCount})",
+                    framePadding: toolbarIconPad))
             {
                 _onRedo();
             }
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        if (MaidButton.Secondary("Clear Draft", theme))
+        var ctrlHeld = ImGui.GetIO().KeyCtrl;
+        using (ImRaii.Disabled(!ctrlHeld))
         {
-            _onResetToProposal();
+            if (MaidButton.Icon(
+                    FontAwesomeIcon.Trash,
+                    theme,
+                    "clearDraft",
+                    "Clear Draft (hold Ctrl)",
+                    framePadding: toolbarIconPad,
+                    danger: true))
+            {
+                _onResetToProposal();
+            }
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        using (ImRaii.Disabled(_organizerState.IsOrganizing))
-        {
-            if (MaidButton.Neutral(FontAwesomeIcon.Sync, _organizerState.IsOrganizing ? "Organizing..." : "Organize Intelligently", theme, id: "recalculatePlan"))
-            {
-                _onRecalculatePlan();
-            }
-        }
+        DrawSmartPlannerSplitButton(theme);
 
         ImGui.SameLine(0, 6f * s.Scale);
         using (ImRaii.Disabled(!plan.IsComplete))
@@ -868,6 +1048,67 @@ public sealed class OrganizerWindow
         if (MaidButton.Primary(FontAwesomeIcon.ArrowRight, "Review Execution Plan", theme, id: "reviewPlan"))
         {
             _onNavigateToExecution();
+        }
+    }
+
+    private void DrawSmartPlannerSplitButton(MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style.Scale;
+        var modeLabel = PlannerWizardPanel.ModeDisplayName(_smartPlanner.Mode);
+        var mainLabel = $"Smart Planner ({modeLabel})##smartPlannerToggle";
+
+        var mainClicked = _smartPlanner.IsOpen
+            ? MaidButton.Secondary(mainLabel, theme)
+            : MaidButton.Neutral(mainLabel, theme);
+        var mainHeight = ImGui.GetItemRectSize().Y;
+        if (mainClicked)
+        {
+            _smartPlanner.Toggle(_organizerState);
+        }
+
+        ImGui.SameLine(0, 2f * s);
+        var arrowSize = new Vector2(MathF.Max(24f * s, mainHeight * 0.85f), mainHeight);
+        var arrowClicked = _smartPlanner.IsOpen
+            ? MaidButton.Secondary("##smartPlannerDropdown", theme, arrowSize)
+            : MaidButton.Neutral("##smartPlannerDropdown", theme, arrowSize);
+        var min = ImGui.GetItemRectMin();
+        var max = ImGui.GetItemRectMax();
+        var caretSize = MaidIcon.CalcSize(FontAwesomeIcon.CaretDown);
+        MaidIcon.DrawAt(
+            ImGui.GetWindowDrawList(),
+            new Vector2(
+                min.X + ((max.X - min.X - caretSize.X) * 0.5f),
+                min.Y + ((max.Y - min.Y - caretSize.Y) * 0.5f)),
+            FontAwesomeIcon.CaretDown,
+            p.TextPrimary);
+
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted("Select Smart Planner mode");
+            }
+        }
+
+        if (arrowClicked)
+        {
+            ImGui.OpenPopup("##SmartPlannerModePopup");
+        }
+
+        using var popup = ImRaii.Popup("##SmartPlannerModePopup");
+        if (popup)
+        {
+            if (ImGui.Selectable("Organizer", _smartPlanner.Mode == SmartPlannerMode.Organizer))
+            {
+                _smartPlanner.SelectModeAndOpen(SmartPlannerMode.Organizer, _organizerState);
+            }
+
+            if (ImGui.Selectable("Reduce Retainers", _smartPlanner.Mode == SmartPlannerMode.ReduceRetainers))
+            {
+                _smartPlanner.SelectModeAndOpen(SmartPlannerMode.ReduceRetainers, _organizerState);
+            }
         }
     }
 }

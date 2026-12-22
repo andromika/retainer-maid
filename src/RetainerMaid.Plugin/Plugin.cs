@@ -100,7 +100,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly MainWindow _mainWindow;
     private readonly Dictionary<string, ContainerWindow> _popOutWindows = new(StringComparer.Ordinal);
     private readonly OriginalInventoryWindow _originalInventoryWindow;
-    private readonly PlannerWizardWindow _plannerWizardWindow;
     private readonly ExecutionPlanStepsWindow _executionPlanStepsWindow;
     private readonly InventoryGridCallbacks _gridCallbacks;
 
@@ -208,8 +207,13 @@ public sealed class Plugin : IDalamudPlugin
         };
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
-        _originalInventoryWindow = new OriginalInventoryWindow(_themeManager, _organizerState, _assetProvider, _gridCallbacks);
-        _plannerWizardWindow = new PlannerWizardWindow(_themeManager, _desiredLayout, _organizerState, PublishPlannerDraft);
+        _originalInventoryWindow = new OriginalInventoryWindow(
+            _themeManager,
+            _organizerState,
+            _assetProvider,
+            _gridCallbacks,
+            HandleOrganizerKeepRemainingInPlace,
+            HandleDockOriginalInventories);
         _stepHighlightService = new GameUiStepHighlightService(gameGui, _metadataService, _pluginLog);
         _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
@@ -236,8 +240,8 @@ public sealed class Plugin : IDalamudPlugin
             () => NavigateToSection(MaidNavSection.Execution),
             _executionPlanStepsWindow.Open,
             TriggerScanOnFrameworkThread,
-            () => _originalInventoryWindow.IsOpen = true,
-            _plannerWizardWindow.Open,
+            _originalInventoryWindow,
+            OpenOrganizationPreferences,
             PublishPlannerDraft);
 
         _assignmentsView = new AssignmentsWindow(
@@ -325,7 +329,6 @@ public sealed class Plugin : IDalamudPlugin
 
         _windowSystem.AddWindow(_mainWindow);
         _windowSystem.AddWindow(_originalInventoryWindow);
-        _windowSystem.AddWindow(_plannerWizardWindow);
         _windowSystem.AddWindow(_executionPlanStepsWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
@@ -469,6 +472,24 @@ public sealed class Plugin : IDalamudPlugin
     private void OpenSettingsSection()
     {
         NavigateToSection(MaidNavSection.Settings);
+    }
+
+    private void OpenOrganizationPreferences()
+    {
+        _settingsView.OpenOrganizationDrawer();
+        NavigateToSection(MaidNavSection.Settings);
+    }
+
+    private void HandleOrganizerKeepRemainingInPlace()
+    {
+        _organizerView.KeepRemainingInPlace();
+    }
+
+    private void HandleDockOriginalInventories()
+    {
+        _organizerView.DockOriginalsToPane();
+        NavigateToSection(MaidNavSection.Organizer);
+        _mainWindow.BringToFront();
     }
 
     private void NavigateToSection(MaidNavSection section)

@@ -127,6 +127,11 @@ public sealed class SettingsWindow
         _onImportJson = onImportJson;
     }
 
+    public void OpenOrganizationDrawer()
+    {
+        _activeDrawer = SettingsDrawer.Organization;
+    }
+
     public void UpdateContext(
         CharacterInventoryState? state,
         ReorganizationPlan? plan,

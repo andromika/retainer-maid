@@ -20,6 +20,8 @@ public sealed class ContainerWindow : Window
     private readonly OrganizerState _organizerState;
     private readonly InventoryGridCallbacks _callbacks;
     private IDisposable? _activeThemeScope;
+    private Vector2 _lastWindowPos;
+    private Vector2 _lastWindowSize;
 
     public ContainerWindow(
         string containerId,
@@ -50,6 +52,26 @@ public sealed class ContainerWindow : Window
     public override void PreDraw()
     {
         _activeThemeScope = _themeManager.PushWindowThemeScope();
+
+        // Prevent content-area drags (area select / item drag) from moving the pop-out window.
+        // Title bar dragging remains available.
+        var mouse = ImGui.GetMousePos();
+        var inTitleBar = _lastWindowSize.X > 0f
+            && mouse.Y >= _lastWindowPos.Y
+            && mouse.Y < (_lastWindowPos.Y + ImGui.GetFrameHeight() + (ImGui.GetStyle().WindowPadding.Y * 0.5f))
+            && mouse.X >= _lastWindowPos.X
+            && mouse.X <= (_lastWindowPos.X + _lastWindowSize.X);
+        var gestureActive = _organizerState.IsBoxSelectCandidate
+            || _organizerState.IsBoxSelecting
+            || _organizerState.IsDragActive
+            || _organizerState.DragCandidateSlotKey != null;
+
+        var lockWindowMove = !inTitleBar && (gestureActive || ImGui.IsMouseDown(ImGuiMouseButton.Left));
+
+        if (lockWindowMove)
+            Flags |= ImGuiWindowFlags.NoMove;
+        else
+            Flags &= ~ImGuiWindowFlags.NoMove;
     }
 
     public override void PostDraw()
@@ -68,6 +90,8 @@ public sealed class ContainerWindow : Window
         _themeManager.ApplyCurrentWindowFontScale();
         try
         {
+            _lastWindowPos = ImGui.GetWindowPos();
+            _lastWindowSize = ImGui.GetWindowSize();
             var theme = _themeManager.Current;
             var container = _organizerState.GetContainer(_containerId);
             if (container is null)
