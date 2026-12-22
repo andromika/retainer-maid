@@ -48,6 +48,7 @@ public sealed class ExecutionWindow
     // Automated callbacks
     private readonly Action _onStartAutomated;
     private readonly Action _onResumeAutomated;
+    private readonly Action _onToggleAutomatedHighlight;
     private readonly Action _onEmergencyStopAutomated;
     private readonly Action _onReconcileAutomated;
     private readonly ExecutionPlanStepsWindow _executionPlanSteps;
@@ -72,6 +73,7 @@ public sealed class ExecutionWindow
 
     // Automated state
     private AutomatedExecutionState _autoState = AutomatedExecutionState.Idle;
+    private bool _autoHighlightEnabled = true;
     private ExecutionRunRecord? _autoRun;
     private IReadOnlyList<ExecutionMacroStep> _autoMacroSteps = [];
     private string _autoStatusMessage = "Idle.";
@@ -96,6 +98,7 @@ public sealed class ExecutionWindow
         Action onCancelGuided,
         Action onStartAutomated,
         Action onResumeAutomated,
+        Action onToggleAutomatedHighlight,
         Action onEmergencyStopAutomated,
         Action onReconcileAutomated,
         ExecutionPlanStepsWindow executionPlanSteps)
@@ -114,6 +117,7 @@ public sealed class ExecutionWindow
         _onCancelGuided = onCancelGuided;
         _onStartAutomated = onStartAutomated;
         _onResumeAutomated = onResumeAutomated;
+        _onToggleAutomatedHighlight = onToggleAutomatedHighlight;
         _onEmergencyStopAutomated = onEmergencyStopAutomated;
         _onReconcileAutomated = onReconcileAutomated;
         _executionPlanSteps = executionPlanSteps;
@@ -186,11 +190,13 @@ public sealed class ExecutionWindow
         IReadOnlyList<ExecutionMacroStep>? macroSteps = null,
         int deferredCount = 0,
         int skippedCount = 0,
-        int currentPass = 1)
+        int currentPass = 1,
+        bool highlightEnabled = true)
     {
         _state = state;
         _plan = plan;
         _autoState = machineState;
+        _autoHighlightEnabled = highlightEnabled;
         _autoRun = run;
         _autoStatusMessage = statusMessage;
         _autoWaitingRetainerId = waitingRetainerId;
@@ -947,6 +953,16 @@ public sealed class ExecutionWindow
             {
                 _onResumeAutomated();
             }
+        }
+
+        ImGui.SameLine();
+        if (MaidButton.Secondary(
+            FontAwesomeIcon.Highlighter,
+            _autoHighlightEnabled ? "Highlighter: ON" : "Highlighter: OFF",
+            theme,
+            id: "autoToggleHighlight"))
+        {
+            _onToggleAutomatedHighlight();
         }
 
         if (_autoRun is not null && _autoState is AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError or AutomatedExecutionState.Paused)
