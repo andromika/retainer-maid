@@ -33,6 +33,7 @@ public sealed class AutomatedExecutionSettings
 public sealed class AutomatedExecutionStateMachine
 {
     private const int MaxDeferralsPerOperation = 3;
+    private const int MaxRecalculationsPerPass = 6;
     public const int MaxPasses = 2;
 
     private sealed record SourceOverride(
@@ -55,6 +56,8 @@ public sealed class AutomatedExecutionStateMachine
     private readonly List<ExecutionJournalEntry> _queue = [];
     private readonly Dictionary<string, int> _deferralCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceOverride> _sourceOverrides = new(StringComparer.Ordinal);
+    private readonly HashSet<(string ContainerId, uint ItemId, string IdentityKey)> _excludedInCurrentPass = new();
+    private int _recalcCountInPass;
 
     private ExecutionJournalEntry? _inFlightEntry;
     private MovementCommand? _inFlightCommand;
@@ -74,6 +77,7 @@ public sealed class AutomatedExecutionStateMachine
     public string StatusMessage { get; private set; } = "Idle.";
     public ulong? WaitingForRetainerId { get; private set; }
     public int CurrentPass { get; private set; } = 1;
+    public int RecalculationCount { get; private set; }
     public int DeferredCount { get; private set; }
     public int SkippedCount { get; private set; }
 
@@ -187,6 +191,9 @@ public sealed class AutomatedExecutionStateMachine
         _queue.AddRange(entries);
         _deferralCounts.Clear();
         _sourceOverrides.Clear();
+        _excludedInCurrentPass.Clear();
+        _recalcCountInPass = 0;
+        RecalculationCount = 0;
         DeferredCount = 0;
         SkippedCount = 0;
 
@@ -722,6 +729,15 @@ public sealed class AutomatedExecutionStateMachine
 
             if (GetDeferralCount(next.OperationId) < MaxDeferralsPerOperation)
             {
+                // Re-target and recalculate remaining plan from live state so visit order stays minimal.
+                if (TryRecalculateRemainingPlan(
+                    nowUtc,
+                    $"Item #{next.ItemId} missing from '{liveSource.DisplayName}'; found in '{found.Value.DisplayName}', recalculated remaining plan."))
+                {
+                    DeferredCount++;
+                    return;
+                }
+
                 _sourceOverrides[next.OperationId] = new SourceOverride(
                     found.Value.ContainerId,
                     found.Value.Stack.SubContainerKey,
@@ -931,9 +947,17 @@ public sealed class AutomatedExecutionStateMachine
         entry.TimestampUtc = nowUtc;
         _journalRepository.UpsertJournalEntry(entry);
 
+        _excludedInCurrentPass.Add((GetEffectiveSourceContainerId(entry), entry.ItemId, entry.IdentityKey));
         _queue.Remove(entry);
         StatusMessage = $"Skipped {entry.OperationId}: {reason}";
         _log.Warning($"[AutoSkip] {StatusMessage}");
+
+        // If other operations remain in this pass, recalculate the remaining plan from current live contents
+        // so downstream dependencies and retainer visit order stay optimal.
+        if (_queue.Any(e => e.Status == OperationJournalStatus.Pending))
+        {
+            TryRecalculateRemainingPlan(nowUtc, $"Recalculated remaining plan after skipping {entry.OperationId}.");
+        }
     }
 
     private ContainerSnapshot? ReadAndCacheLiveContainer(string containerId, DateTimeOffset nowUtc)
@@ -1015,11 +1039,130 @@ public sealed class AutomatedExecutionStateMachine
         };
     }
 
+    private bool TryRecalculateRemainingPlan(DateTimeOffset nowUtc, string message)
+    {
+        if (_recalcCountInPass >= MaxRecalculationsPerPass || _baselineState is null || ActiveRun is null)
+        {
+            return false;
+        }
+
+        var (currentState, graph) = BuildReconciliationMoveGraph(nowUtc, respectExclusions: true);
+        if (currentState is null || graph is null || !graph.IsFeasible || graph.Operations.Count == 0)
+        {
+            return false;
+        }
+
+        // Supersede remaining pending entries in the current queue with the newly recalculated minimal graph.
+        foreach (var oldPending in _queue.Where(e => e.Status == OperationJournalStatus.Pending).ToList())
+        {
+            oldPending.Status = OperationJournalStatus.Reconciled;
+            oldPending.AfterState = "Superseded by live plan recalculation.";
+            oldPending.TimestampUtc = nowUtc;
+            _journalRepository.UpsertJournalEntry(oldPending);
+        }
+
+        _queue.Clear();
+        _sourceOverrides.Clear();
+        _recalcCountInPass++;
+        RecalculationCount++;
+
+        var seqBase = ActiveRun.Entries.Count;
+        var prefix = $"r{RecalculationCount}_";
+        var newEntries = graph.Operations.Select((op, idx) => new ExecutionJournalEntry
+        {
+            ExecutionId = ActiveRun.ExecutionId,
+            OperationId = $"{prefix}{op.OperationId}",
+            SequenceOrder = seqBase + idx,
+            WaveIndex = op.WaveIndex,
+            Kind = op.Kind,
+            ItemId = op.ItemId,
+            IdentityKey = op.IdentityKey,
+            Quantity = op.Quantity,
+            SourceContainerId = op.SourceContainerId,
+            SourceSubContainerKey = op.SourceSubContainerKey,
+            SourceSlotIndex = op.SourceSlotIndex,
+            DestinationContainerId = op.DestinationContainerId,
+            RequiredRetainerId = op.RequiredRetainerId,
+            DependsOnOperationIds = op.DependsOnOperationIds.Select(d => $"{prefix}{d}").ToList(),
+            Status = OperationJournalStatus.Pending,
+            TimestampUtc = nowUtc,
+        }).ToList();
+
+        foreach (var entry in newEntries)
+        {
+            ActiveRun.Entries.Add(entry);
+            _queue.Add(entry);
+            _journalRepository.UpsertJournalEntry(entry);
+        }
+
+        MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(currentState, graph);
+        StatusMessage = message;
+        _log.Info($"[AutoRecalc #{RecalculationCount}] {message} ({newEntries.Count} op(s)).");
+        return true;
+    }
+
     private bool TryStartVerificationPass(DateTimeOffset nowUtc)
     {
         if (_baselineState is null || ActiveRun is null || _desiredQuantities.Count == 0)
         {
             return false;
+        }
+
+        var (currentState, pass2Graph) = BuildReconciliationMoveGraph(nowUtc, respectExclusions: false);
+        if (currentState is null || pass2Graph is null || !pass2Graph.IsFeasible || pass2Graph.Operations.Count == 0)
+        {
+            return false;
+        }
+
+        CurrentPass++;
+        _deferralCounts.Clear();
+        _sourceOverrides.Clear();
+        _excludedInCurrentPass.Clear();
+        _recalcCountInPass = 0;
+        _sortedPlayerOnFinalExit = false;
+
+        var seqBase = ActiveRun.Entries.Count;
+        var passPrefix = $"p{CurrentPass}_";
+        var pass2Entries = pass2Graph.Operations.Select((op, idx) => new ExecutionJournalEntry
+        {
+            ExecutionId = ActiveRun.ExecutionId,
+            OperationId = $"{passPrefix}{op.OperationId}",
+            SequenceOrder = seqBase + idx,
+            WaveIndex = op.WaveIndex,
+            Kind = op.Kind,
+            ItemId = op.ItemId,
+            IdentityKey = op.IdentityKey,
+            Quantity = op.Quantity,
+            SourceContainerId = op.SourceContainerId,
+            SourceSubContainerKey = op.SourceSubContainerKey,
+            SourceSlotIndex = op.SourceSlotIndex,
+            DestinationContainerId = op.DestinationContainerId,
+            RequiredRetainerId = op.RequiredRetainerId,
+            DependsOnOperationIds = op.DependsOnOperationIds.Select(d => $"{passPrefix}{d}").ToList(),
+            Status = OperationJournalStatus.Pending,
+            TimestampUtc = nowUtc,
+        }).ToList();
+
+        foreach (var entry in pass2Entries)
+        {
+            ActiveRun.Entries.Add(entry);
+            _queue.Add(entry);
+            _journalRepository.UpsertJournalEntry(entry);
+        }
+
+        MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(currentState, pass2Graph);
+        StatusMessage = $"Pass {CurrentPass} verification: moving {pass2Entries.Count} misplaced item(s) to their planned containers.";
+        _log.Info($"[AutoPass{CurrentPass}] {StatusMessage}");
+        return true;
+    }
+
+    private (CharacterInventoryState? State, MoveGraph? Graph) BuildReconciliationMoveGraph(
+        DateTimeOffset nowUtc,
+        bool respectExclusions)
+    {
+        if (_baselineState is null || _desiredQuantities.Count == 0)
+        {
+            return (null, null);
         }
 
         var currentState = BuildCurrentStateSnapshot(nowUtc);
@@ -1075,10 +1218,10 @@ public sealed class AutomatedExecutionStateMachine
 
         if (deficitsByItem.Count == 0)
         {
-            return false;
+            return (currentState, null);
         }
 
-        // Build Pass 2 placements by matching surplus stacks to deficit containers.
+        // Build placements by matching surplus stacks to deficit containers (contents matter, slot order does not).
         var placements = new List<PlannedItemPlacement>();
         var surplusRemaining = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
         foreach (var kvp in actualQuantities)
@@ -1100,11 +1243,13 @@ public sealed class AutomatedExecutionStateMachine
                 var containerItemKey = (cid, stack.ItemId, idKey);
                 var slotKey = OwnershipAssessment.MakeSlotKey(cid, stack.SubContainerKey, stack.SlotIndex);
                 var isProtected = _protectedSlotKeys.Contains(slotKey);
+                var isExcluded = respectExclusions && _excludedInCurrentPass.Contains(containerItemKey);
 
                 string targetCid = cid;
                 var moved = false;
 
                 if (!isProtected
+                    && !isExcluded
                     && movableContainerIds.Contains(cid)
                     && surplusRemaining.GetValueOrDefault(containerItemKey) >= stack.Quantity
                     && deficitsByItem.TryGetValue((stack.ItemId, idKey), out var deficits))
@@ -1140,17 +1285,17 @@ public sealed class AutomatedExecutionStateMachine
                     PlannedQuantity = stack.Quantity,
                     ChangeKind = moved ? PlannedChangeKind.Moved : (isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged),
                     IsProtected = isProtected,
-                    Reason = moved ? "Pass 2 verification: move misplaced item to planned container." : "Already in target container.",
+                    Reason = moved ? "Recalculated move to match planned container contents." : "Already in target container.",
                 });
             }
         }
 
         if (movedCount == 0)
         {
-            return false;
+            return (currentState, null);
         }
 
-        var pass2Layout = new ProposedLayout
+        var layout = new ProposedLayout
         {
             CharacterContentId = currentState.CharacterContentId,
             GeneratedAtUtc = nowUtc,
@@ -1158,51 +1303,8 @@ public sealed class AutomatedExecutionStateMachine
             PhysicalMoveCount = movedCount,
         };
 
-        var pass2Graph = new MoveGraphService().BuildMoveGraph(currentState, pass2Layout, _metadataService);
-        if (!pass2Graph.IsFeasible || pass2Graph.Operations.Count == 0)
-        {
-            _log.Warning($"[AutoPass2] Pass 2 move graph infeasible or empty: {pass2Graph.InfeasibilityReason}");
-            return false;
-        }
-
-        CurrentPass++;
-        _deferralCounts.Clear();
-        _sourceOverrides.Clear();
-        _sortedPlayerOnFinalExit = false;
-
-        var seqBase = ActiveRun.Entries.Count;
-        var passPrefix = $"p{CurrentPass}_";
-        var pass2Entries = pass2Graph.Operations.Select((op, idx) => new ExecutionJournalEntry
-        {
-            ExecutionId = ActiveRun.ExecutionId,
-            OperationId = $"{passPrefix}{op.OperationId}",
-            SequenceOrder = seqBase + idx,
-            WaveIndex = op.WaveIndex,
-            Kind = op.Kind,
-            ItemId = op.ItemId,
-            IdentityKey = op.IdentityKey,
-            Quantity = op.Quantity,
-            SourceContainerId = op.SourceContainerId,
-            SourceSubContainerKey = op.SourceSubContainerKey,
-            SourceSlotIndex = op.SourceSlotIndex,
-            DestinationContainerId = op.DestinationContainerId,
-            RequiredRetainerId = op.RequiredRetainerId,
-            DependsOnOperationIds = op.DependsOnOperationIds.Select(d => $"{passPrefix}{d}").ToList(),
-            Status = OperationJournalStatus.Pending,
-            TimestampUtc = nowUtc,
-        }).ToList();
-
-        foreach (var entry in pass2Entries)
-        {
-            ActiveRun.Entries.Add(entry);
-            _queue.Add(entry);
-            _journalRepository.UpsertJournalEntry(entry);
-        }
-
-        MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(currentState, pass2Graph);
-        StatusMessage = $"Pass {CurrentPass} verification: moving {pass2Entries.Count} misplaced item(s) to their planned containers.";
-        _log.Info($"[AutoPass{CurrentPass}] {StatusMessage}");
-        return true;
+        var graph = new MoveGraphService().BuildMoveGraph(currentState, layout, _metadataService);
+        return (currentState, graph);
     }
 
     private string GetStopContainerId(ExecutionJournalEntry entry)
