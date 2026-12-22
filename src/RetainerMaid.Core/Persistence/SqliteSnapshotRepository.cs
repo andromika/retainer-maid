@@ -12,7 +12,7 @@ namespace RetainerMaid.Core.Persistence;
 
 public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 12;
+    private const int CurrentSchemaVersion = 14;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -118,7 +118,53 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV12(conn);
             }
+
+            if (existingVersion < 13)
+            {
+                ApplyMigrationV13(conn);
+            }
+
+            if (existingVersion < 14)
+            {
+                ApplyMigrationV14(conn);
+            }
         }
+    }
+
+    private static void ApplyMigrationV14(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        TryAddColumn(conn, tx, "stack_layout_overrides", "marked_gc_turn_in", "INTEGER NOT NULL DEFAULT 0");
+        TryAddColumn(conn, tx, "stack_layout_overrides", "marked_for_npc_sale", "INTEGER NOT NULL DEFAULT 0");
+        TryAddColumn(conn, tx, "stack_layout_overrides", "marked_for_desynth", "INTEGER NOT NULL DEFAULT 0");
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 14);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
+    }
+
+    private static void ApplyMigrationV13(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        TryAddColumn(conn, tx, "item_overrides", "marked_gc_turn_in", "INTEGER NOT NULL DEFAULT 0");
+        TryAddColumn(conn, tx, "item_overrides", "marked_for_npc_sale", "INTEGER NOT NULL DEFAULT 0");
+        TryAddColumn(conn, tx, "item_overrides", "marked_for_desynth", "INTEGER NOT NULL DEFAULT 0");
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 13);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
     }
 
     private static void ApplyMigrationV12(SqliteConnection conn)
@@ -910,10 +956,12 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 cmd.CommandText = """
                     INSERT INTO item_overrides (
                         character_content_id, item_id, is_off_limits, forced_disposition,
-                        pinned_container_id, custom_tag, note, updated_at_utc
+                        pinned_container_id, custom_tag, note, updated_at_utc,
+                        marked_gc_turn_in, marked_for_npc_sale, marked_for_desynth
                     ) VALUES (
                         $charId, $itemId, $offLimits, $forcedDisp,
-                        $pinnedContainer, $customTag, $note, $updatedAt
+                        $pinnedContainer, $customTag, $note, $updatedAt,
+                        $markedGcTurnIn, $markedNpcSale, $markedDesynth
                     )
                     ON CONFLICT(character_content_id, item_id) DO UPDATE SET
                         is_off_limits = excluded.is_off_limits,
@@ -921,7 +969,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                         pinned_container_id = excluded.pinned_container_id,
                         custom_tag = excluded.custom_tag,
                         note = excluded.note,
-                        updated_at_utc = excluded.updated_at_utc;
+                        updated_at_utc = excluded.updated_at_utc,
+                        marked_gc_turn_in = excluded.marked_gc_turn_in,
+                        marked_for_npc_sale = excluded.marked_for_npc_sale,
+                        marked_for_desynth = excluded.marked_for_desynth;
                     """;
                 cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
                 cmd.Parameters.AddWithValue("$itemId", (long)itemOverride.ItemId);
@@ -931,6 +982,9 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 cmd.Parameters.AddWithValue("$customTag", (object?)itemOverride.CustomTag ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$note", (object?)itemOverride.Note ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$updatedAt", itemOverride.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$markedGcTurnIn", itemOverride.MarkedForGcTurnIn ? 1 : 0);
+                cmd.Parameters.AddWithValue("$markedNpcSale", itemOverride.MarkedForNpcSale ? 1 : 0);
+                cmd.Parameters.AddWithValue("$markedDesynth", itemOverride.MarkedForDesynth ? 1 : 0);
                 cmd.ExecuteNonQuery();
             }
 
@@ -977,7 +1031,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT item_id, is_off_limits, forced_disposition, pinned_container_id,
-                       custom_tag, note, updated_at_utc
+                       custom_tag, note, updated_at_utc,
+                       marked_gc_turn_in, marked_for_npc_sale, marked_for_desynth
                 FROM item_overrides
                 WHERE character_content_id = $charId;
                 """;
@@ -996,6 +1051,9 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     CustomTag = reader.IsDBNull(4) ? null : reader.GetString(4),
                     Note = reader.IsDBNull(5) ? null : reader.GetString(5),
                     UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    MarkedForGcTurnIn = reader.GetInt32(7) != 0,
+                    MarkedForNpcSale = reader.GetInt32(8) != 0,
+                    MarkedForDesynth = reader.GetInt32(9) != 0,
                 };
             }
 
@@ -2030,11 +2088,13 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     INSERT INTO stack_layout_overrides (
                         character_content_id, origin_slot_key, identity_key, item_id, is_hq,
                         last_known_qty, target_container_id, preferred_target_slot,
-                        is_protected_override, is_ambiguous, ambiguity_reason, updated_at_utc
+                        is_protected_override, is_ambiguous, ambiguity_reason, updated_at_utc,
+                        marked_gc_turn_in, marked_for_npc_sale, marked_for_desynth
                     ) VALUES (
                         $charId, $originKey, $identityKey, $itemId, $isHq,
                         $qty, $targetContainer, $prefSlot,
-                        $protOverride, $isAmbiguous, $ambReason, $updatedAt
+                        $protOverride, $isAmbiguous, $ambReason, $updatedAt,
+                        $markedGcTurnIn, $markedNpcSale, $markedDesynth
                     );
                     """;
                 cmd.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
@@ -2049,6 +2109,9 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 cmd.Parameters.AddWithValue("$isAmbiguous", ov.IsAmbiguous ? 1 : 0);
                 cmd.Parameters.AddWithValue("$ambReason", (object?)ov.AmbiguityReason ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$updatedAt", ov.UpdatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$markedGcTurnIn", ov.MarkedForGcTurnIn ? 1 : 0);
+                cmd.Parameters.AddWithValue("$markedNpcSale", ov.MarkedForNpcSale ? 1 : 0);
+                cmd.Parameters.AddWithValue("$markedDesynth", ov.MarkedForDesynth ? 1 : 0);
                 cmd.ExecuteNonQuery();
             }
 
@@ -2073,7 +2136,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             cmd.CommandText = """
                 SELECT origin_slot_key, identity_key, item_id, is_hq, last_known_qty,
                        target_container_id, preferred_target_slot, is_protected_override,
-                       is_ambiguous, ambiguity_reason, updated_at_utc
+                       is_ambiguous, ambiguity_reason, updated_at_utc,
+                       marked_gc_turn_in, marked_for_npc_sale, marked_for_desynth
                 FROM stack_layout_overrides
                 WHERE character_content_id = $charId;
                 """;
@@ -2096,6 +2160,9 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     IsAmbiguous = reader.GetInt32(8) != 0,
                     AmbiguityReason = reader.IsDBNull(9) ? null : reader.GetString(9),
                     UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    MarkedForGcTurnIn = reader.GetInt32(11) != 0,
+                    MarkedForNpcSale = reader.GetInt32(12) != 0,
+                    MarkedForDesynth = reader.GetInt32(13) != 0,
                 };
             }
         }

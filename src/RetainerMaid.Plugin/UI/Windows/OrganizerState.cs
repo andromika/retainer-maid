@@ -1,12 +1,14 @@
 using Dalamud.Bindings.ImGui;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Heuristics;
 using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
+using ItemMetadata = RetainerMaid.Core.Metadata.ItemMetadata;
 
 namespace RetainerMaid.Plugin.UI.Windows;
 
@@ -149,6 +151,7 @@ public sealed class InventoryCellViewModel
     public bool IsDraggable { get; init; }
     public bool MatchesActiveFilter { get; init; } = true;
     public bool IsSearchHighlight { get; init; }
+    public ItemSupercategory Supercategory { get; init; }
 }
 
 public sealed class ContainerSubBlockGeometry
@@ -479,6 +482,106 @@ public sealed class OrganizerState
         MarkDirty();
     }
 
+    public int SelectAllMatchingCells(Func<InventoryCellViewModel, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        SelectedSlotKeys.Clear();
+        PendingSingleSelectSlotKey = null;
+        IsBoxSelectCandidate = false;
+        IsBoxSelecting = false;
+        BoxSelectBaseKeys.Clear();
+
+        void CollectFromGrid(ContainerGridViewModel? grid)
+        {
+            if (grid is null)
+            {
+                return;
+            }
+
+            foreach (var cell in grid.Cells)
+            {
+                if (cell.VisualKind != InventoryCellVisualKind.Occupied
+                    || cell.Stack is null
+                    || string.IsNullOrWhiteSpace(cell.OriginSlotKey))
+                {
+                    continue;
+                }
+
+                if (predicate(cell))
+                {
+                    SelectedSlotKeys.Add(cell.OriginSlotKey);
+                }
+            }
+        }
+
+        foreach (var grid in GetContainers())
+        {
+            CollectFromGrid(grid);
+        }
+
+        if (_viewMode == OrganizerViewMode.Planned)
+        {
+            foreach (var grid in GetUnassignedContainers())
+            {
+                CollectFromGrid(grid);
+            }
+
+            CollectFromGrid(GetDecisionLimboContainer());
+        }
+
+        LastClickedSlotKey = SelectedSlotKeys.FirstOrDefault();
+        _navigation.OnSelectionChanged(LastClickedSlotKey);
+        return SelectedSlotKeys.Count;
+    }
+
+    public int SelectAllSameUiCategory(InventoryCellViewModel sourceCell)
+    {
+        ArgumentNullException.ThrowIfNull(sourceCell);
+        var categoryId = sourceCell.Metadata?.UiCategoryId ?? 0;
+        var categoryName = sourceCell.Metadata?.UiCategoryName ?? string.Empty;
+        if (categoryId == 0 && string.IsNullOrWhiteSpace(categoryName))
+        {
+            return 0;
+        }
+
+        return SelectAllMatchingCells(cell =>
+        {
+            var meta = cell.Metadata;
+            if (meta is null)
+            {
+                return false;
+            }
+
+            return categoryId != 0
+                ? meta.UiCategoryId == categoryId
+                : string.Equals(meta.UiCategoryName, categoryName, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    public int SelectAllSameSupercategory(InventoryCellViewModel sourceCell)
+    {
+        ArgumentNullException.ThrowIfNull(sourceCell);
+        var supercategory = sourceCell.Supercategory;
+        if (supercategory == ItemSupercategory.None)
+        {
+            return 0;
+        }
+
+        return SelectAllMatchingCells(cell => cell.Supercategory == supercategory);
+    }
+
+    public int SelectAllSameItemOccurrences(InventoryCellViewModel sourceCell)
+    {
+        ArgumentNullException.ThrowIfNull(sourceCell);
+        var itemId = sourceCell.Stack?.ItemId ?? 0;
+        if (itemId == 0)
+        {
+            return 0;
+        }
+
+        return SelectAllMatchingCells(cell => cell.Stack?.ItemId == itemId);
+    }
+
     /// <summary>
     /// Slot keys being dragged. Kept as a mutable list so every drag frame can refresh previews
     /// without losing multi-selection context between the source cell and drop targets.
@@ -762,6 +865,119 @@ public sealed class OrganizerState
         }
 
         return [cell.OriginSlotKey];
+    }
+
+    /// <summary>
+    /// Returns all movable (unprotected, unlocked, writable-source) slot keys for a context-menu
+    /// "Move to" action on <paramref name="cell"/>, respecting multi-selection across bags even
+    /// if some selected stacks are locked or protected.
+    /// </summary>
+    public IReadOnlyList<string> GetMovableBatchForCell(InventoryCellViewModel cell)
+    {
+        if (string.IsNullOrWhiteSpace(cell.OriginSlotKey) || cell.Stack is null)
+        {
+            return [];
+        }
+
+        bool CanMoveCell(ContainerGridViewModel container, InventoryCellViewModel candidate)
+            => !container.IsReadOnlyType
+                && container.IsAvailable
+                && candidate.VisualKind == InventoryCellVisualKind.Occupied
+                && candidate.Stack is not null
+                && !string.IsNullOrWhiteSpace(candidate.OriginSlotKey)
+                && !candidate.IsProtected
+                && !candidate.IsLocked;
+
+        if (SelectedSlotKeys.Contains(cell.OriginSlotKey) && SelectedSlotKeys.Count > 1)
+        {
+            EnsureRebuilt();
+            var allSources = _cachedContainers.Concat(GetUnassignedContainers());
+            var limbo = GetDecisionLimboContainer();
+            if (limbo is not null) allSources = allSources.Append(limbo);
+
+            var movableSelected = allSources
+                .SelectMany(container => container.Cells
+                    .Where(c => CanMoveCell(container, c) && SelectedSlotKeys.Contains(c.OriginSlotKey!))
+                    .Select(c => c.OriginSlotKey!))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (movableSelected.Count > 0)
+            {
+                return movableSelected;
+            }
+        }
+
+        if (!cell.IsProtected && !cell.IsLocked)
+        {
+            if (!_containerTypes.TryGetValue(cell.Stack.ContainerId, out var srcType)
+                || DesiredLayoutService.IsWritableStorageType(srcType))
+            {
+                return [cell.OriginSlotKey];
+            }
+        }
+
+        return [];
+    }
+
+    /// <summary>
+    /// Returns all planner-eligible writable destination compartments for context-menu "Move to",
+    /// independent of active container filters or view mode.
+    /// </summary>
+    public IReadOnlyList<ContainerGridViewModel> GetMoveTargets()
+    {
+        if (_state is null)
+        {
+            return [];
+        }
+
+        EnsureRebuilt();
+        var summariesById = _plan?.Layout.Containers.ToDictionary(c => c.ContainerId, c => c, StringComparer.Ordinal)
+            ?? new Dictionary<string, PlannedContainerSummary>(StringComparer.Ordinal);
+
+        var targets = new List<ContainerGridViewModel>();
+        foreach (var entry in ContainerOrdering.OrderContainerEntries(_state.Containers))
+        {
+            var snap = entry.Snapshot;
+            if (!DesiredLayoutService.IsPlannerInventory(snap, _planningSettings))
+            {
+                continue;
+            }
+
+            if (_cachedById.TryGetValue(snap.ContainerId, out var cached))
+            {
+                targets.Add(cached);
+                continue;
+            }
+
+            summariesById.TryGetValue(snap.ContainerId, out var summary);
+            _planningSettings.RetainerRoles.TryGetValue(snap.ContainerId, out var role);
+            targets.Add(new ContainerGridViewModel
+            {
+                ContainerId = snap.ContainerId,
+                DisplayName = snap.DisplayName,
+                Type = snap.Type,
+                Tier = summary?.Tier ?? default,
+                RoleName = role?.RoleName,
+                Freshness = entry.Freshness,
+                IsAvailable = snap.IsAvailable,
+                IsEditable = true,
+                IsReadOnlyType = false,
+                Capacity = snap.Capacity,
+                EffectiveCapacity = summary?.EffectiveCapacity ?? snap.Capacity,
+                OriginalOccupiedSlots = snap.Items.Count,
+                PlannedOccupiedSlots = summary?.PlannedOccupiedSlots ?? snap.Items.Count,
+                DisplayedOccupiedSlots = summary?.PlannedOccupiedSlots ?? snap.Items.Count,
+                IncomingCount = summary?.IncomingCount ?? 0,
+                OutgoingCount = summary?.OutgoingCount ?? 0,
+                MatchingItemCount = 0,
+                ProtectedItemCount = 0,
+                PreferredBlocksPerRow = 1,
+                Blocks = [],
+                Cells = [],
+            });
+        }
+
+        return targets;
     }
 
     /// <summary>
@@ -1289,8 +1505,8 @@ public sealed class OrganizerState
 
         var isInArmouryChest = _containerTypes.TryGetValue(stack.ContainerId, out var stackContainerType)
             && stackContainerType == ContainerType.ArmouryChest;
-        var isGearsetLocked = isInArmouryChest
-            && ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+        var inGearset = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+        var isGearsetLocked = isInArmouryChest && inGearset;
 
         // User protection is explicit stack protection. System safety classifications and gearset locks do not use the blue user-protection highlight.
         var isProtected = !isGearsetLocked
@@ -1365,6 +1581,7 @@ public sealed class OrganizerState
             IsDraggable = isEditableContainer && visualKind == InventoryCellVisualKind.Occupied && !isProtected && !isGearsetLocked,
             MatchesActiveFilter = matchesFilter,
             IsSearchHighlight = isSearchMatch,
+            Supercategory = ItemSupercategoryResolver.Resolve(stack, meta, _planningSettings.StorageGroups),
         };
     }
 

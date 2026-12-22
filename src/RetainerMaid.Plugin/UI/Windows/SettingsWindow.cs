@@ -940,19 +940,7 @@ public sealed class SettingsWindow
             _marketSettings.AllowDataCenterFallback = dcFallback;
         }
 
-        var hiTtlHours = (int)_marketSettings.HighVelocityCacheTtl.TotalHours;
-        ImGui.SetNextItemWidth(140f * s.Scale);
-        if (ImGui.InputInt("High-Velocity Cache Duration (hours)", ref hiTtlHours))
-        {
-            _marketSettings.HighVelocityCacheTtl = TimeSpan.FromHours(Math.Clamp(hiTtlHours, 1, 72));
-        }
-
-        var loTtlHours = (int)_marketSettings.LowVelocityCacheTtl.TotalHours;
-        ImGui.SetNextItemWidth(140f * s.Scale);
-        if (ImGui.InputInt("Low-Velocity Cache Duration (hours)", ref loTtlHours))
-        {
-            _marketSettings.LowVelocityCacheTtl = TimeSpan.FromHours(Math.Clamp(loTtlHours, 1, 168));
-        }
+        ImGui.TextColored(p.TextMuted, "Price Cache: 30 minutes (missing and expired prices re-fetch automatically in the background).");
 
         var batchSize = _marketSettings.MaxBatchSize;
         ImGui.SetNextItemWidth(140f * s.Scale);

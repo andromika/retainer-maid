@@ -447,74 +447,34 @@ public sealed class DesiredLayoutService
                 return occupiedDrop;
         }
 
-        // Check FFXIV Unique-item constraint within target container
-        var plannedItemsInTarget = _currentPlan.Layout.Placements
-            .Where(p => string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal))
-            .Where(p => !distinctKeys.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex)))
-            .Select(p => p.OriginalStack.ItemId)
-            .ToHashSet();
+        var distinctKeySet = distinctKeys.ToHashSet(StringComparer.Ordinal);
+        var assignedTargets = new Dictionary<string, string>(StringComparer.Ordinal);
+        var containerDisplayNames = _state.Containers.ToDictionary(
+            c => c.Snapshot.ContainerId,
+            c => c.Snapshot.DisplayName,
+            StringComparer.Ordinal);
 
-        var batchUniqueIds = new HashSet<uint>();
-        foreach (var m in movingStacks)
+        if (targetSnap.Type == ContainerType.ArmouryChest)
         {
-            if (m.Meta?.IsUnique == true)
+            // Check FFXIV Unique-item constraint within Armoury Chest
+            var plannedItemsInTarget = _currentPlan.Layout.Placements
+                .Where(p => string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal))
+                .Where(p => !distinctKeySet.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex)))
+                .Select(p => p.OriginalStack.ItemId)
+                .ToHashSet();
+
+            var batchUniqueIds = new HashSet<uint>();
+            foreach (var m in movingStacks)
             {
-                if (plannedItemsInTarget.Contains(m.Stack.ItemId) || !batchUniqueIds.Add(m.Stack.ItemId))
+                if (m.Meta?.IsUnique == true
+                    && (plannedItemsInTarget.Contains(m.Stack.ItemId) || !batchUniqueIds.Add(m.Stack.ItemId)))
                 {
                     return DesiredLayoutEditResult.Rejected(
                         DesiredLayoutRejectionCode.UniqueItemConflict,
                         $"Cannot place another copy of unique item '{m.Meta.Name}' into '{targetSnap.DisplayName}'.");
                 }
             }
-        }
 
-        // Immediate capacity validation (accounting for stacks already planned for targetContainerId and same-pin consolidations)
-        var targetSummary = _currentPlan.Layout.Containers.FirstOrDefault(c => string.Equals(c.ContainerId, targetContainerId, StringComparison.Ordinal));
-        var currentPlannedInTarget = targetSummary?.PlannedOccupiedSlots ?? targetSnap.Items.Count;
-        var additionalSlotsNeeded = 0;
-
-        foreach (var m in movingStacks)
-        {
-            if (placementsByKey.TryGetValue(m.SlotKey, out var existingPlacement)
-                && string.Equals(existingPlacement.TargetContainerId, targetContainerId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            additionalSlotsNeeded++;
-        }
-
-        // Account for consolidation among multiple partial stacks dropped together onto the same destination/auto-slot
-        if (!preferredTargetLinearSlot.HasValue && movingStacks.Count > 1)
-        {
-            foreach (var grp in movingStacks.GroupBy(m => m.Stack.IdentityKey, StringComparer.Ordinal))
-            {
-                var list = grp.ToList();
-                var maxStack = list[0].Meta?.StackSize ?? 1;
-                if (maxStack > 1 && list.Count > 1 && list[0].Stack.IdentityKey.StartsWith("stack:", StringComparison.Ordinal))
-                {
-                    var newlyEntering = list.Where(m =>
-                        !(placementsByKey.TryGetValue(m.SlotKey, out var ep)
-                          && string.Equals(ep.TargetContainerId, targetContainerId, StringComparison.Ordinal))).ToList();
-                    if (newlyEntering.Count > 1)
-                    {
-                        var totalQty = newlyEntering.Sum(x => x.Stack.Quantity);
-                        var mergedSlots = (totalQty + maxStack - 1) / maxStack;
-                        additionalSlotsNeeded -= Math.Max(0, newlyEntering.Count - mergedSlots);
-                    }
-                }
-            }
-        }
-
-        if (targetSnap.Capacity > 0 && currentPlannedInTarget + additionalSlotsNeeded > targetSnap.Capacity)
-        {
-            return DesiredLayoutEditResult.Rejected(
-                DesiredLayoutRejectionCode.DestinationCapacityExceeded,
-                $"Cannot move to '{targetSnap.DisplayName}': capacity exceeded ({currentPlannedInTarget + additionalSlotsNeeded} / {targetSnap.Capacity} slots).");
-        }
-
-        if (targetSnap.Type == ContainerType.ArmouryChest)
-        {
             foreach (var group in movingStacks.GroupBy(m => SlotLinearMapper.ArmourySubKeyForItem(m.Meta)!))
             {
                 var section = group.Key;
@@ -522,7 +482,7 @@ public sealed class DesiredLayoutService
                 var offset = SlotLinearMapper.ArmouryOffset(section);
                 var already = _currentPlan.Layout.Placements.Count(p =>
                     string.Equals(p.TargetContainerId, targetContainerId, StringComparison.Ordinal)
-                    && !distinctKeys.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex))
+                    && !distinctKeySet.Contains(OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex))
                     && string.Equals(ArmouryCategoryOfPlacement(p, targetSnap, offset, capacity), section, StringComparison.Ordinal));
                 var incoming = group.Count(m => !(placementsByKey.TryGetValue(m.SlotKey, out var existing)
                     && string.Equals(existing.TargetContainerId, targetContainerId, StringComparison.Ordinal)));
@@ -533,22 +493,191 @@ public sealed class DesiredLayoutService
                         $"Cannot move to '{targetSnap.DisplayName}': the {SlotLinearMapper.ArmouryDisplayName(section)} section is full ({already + incoming} / {capacity} slots).");
                 }
             }
+
+            foreach (var m in movingStacks)
+            {
+                assignedTargets[m.SlotKey] = targetContainerId;
+            }
+        }
+        else
+        {
+            // Spill order: PlayerInventory > Saddlebag > PremiumSaddlebag > Retainers (in registration order),
+            // starting at the dropped target container and continuing to the next containers in order.
+            var orderedContainers = ContainerOrdering.OrderContainers(
+                _state.Containers
+                    .Select(c => c.Snapshot)
+                    .Where(s => IsSpillEligibleContainer(s, _planningSettings)));
+
+            var spillSequence = new List<ContainerSnapshot>(orderedContainers.Count);
+            var targetIdx = -1;
+            for (var i = 0; i < orderedContainers.Count; i++)
+            {
+                if (string.Equals(orderedContainers[i].ContainerId, targetContainerId, StringComparison.Ordinal))
+                {
+                    targetIdx = i;
+                    break;
+                }
+            }
+
+            if (targetIdx >= 0)
+            {
+                for (var i = targetIdx; i < orderedContainers.Count; i++)
+                {
+                    spillSequence.Add(orderedContainers[i]);
+                }
+
+                for (var i = 0; i < targetIdx; i++)
+                {
+                    spillSequence.Add(orderedContainers[i]);
+                }
+            }
+            else
+            {
+                spillSequence.Add(targetSnap);
+            }
+
+            var usedSlotsByContainer = new Dictionary<string, int>(StringComparer.Ordinal);
+            var uniqueIdsByContainer = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
+            var partialRoomByContainer = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+            foreach (var c in spillSequence)
+            {
+                usedSlotsByContainer[c.ContainerId] = 0;
+                uniqueIdsByContainer[c.ContainerId] = [];
+                partialRoomByContainer[c.ContainerId] = new Dictionary<string, int>(StringComparer.Ordinal);
+            }
+
+            foreach (var p in _currentPlan.Layout.Placements)
+            {
+                if (!usedSlotsByContainer.ContainsKey(p.TargetContainerId))
+                {
+                    continue;
+                }
+
+                var key = OwnershipAssessment.MakeSlotKey(p.OriginalStack.ContainerId, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex);
+                if (distinctKeySet.Contains(key))
+                {
+                    continue;
+                }
+
+                if (p.ConsolidateIntoSlotKey is null)
+                {
+                    usedSlotsByContainer[p.TargetContainerId]++;
+                }
+
+                if (_metadataService.GetItemMetadata(p.OriginalStack.ItemId)?.IsUnique == true)
+                {
+                    uniqueIdsByContainer[p.TargetContainerId].Add(p.OriginalStack.ItemId);
+                }
+            }
+
+            // Keep stacks already targeting targetContainerId in place first so incoming stacks
+            // never displace them into a spill container.
+            var allocationOrder = movingStacks
+                .OrderBy(m => placementsByKey.TryGetValue(m.SlotKey, out var ep)
+                              && string.Equals(ep.TargetContainerId, targetContainerId, StringComparison.Ordinal)
+                    ? 0
+                    : 1)
+                .ToList();
+
+            var allowBatchConsolidation = !(preferredTargetLinearSlot.HasValue && movingStacks.Count == 1);
+            foreach (var m in allocationOrder)
+            {
+                var isUnique = m.Meta?.IsUnique == true;
+                var maxStack = m.Meta?.StackSize ?? 1;
+                var canConsolidate = allowBatchConsolidation
+                    && maxStack > 1
+                    && m.Stack.IdentityKey.StartsWith("stack:", StringComparison.Ordinal);
+
+                string? chosenContainerId = null;
+                var hadCapacityAnywhere = false;
+                var blockedByUnique = false;
+
+                foreach (var c in spillSequence)
+                {
+                    if (isUnique && uniqueIdsByContainer[c.ContainerId].Contains(m.Stack.ItemId))
+                    {
+                        blockedByUnique = true;
+                        continue;
+                    }
+
+                    if (canConsolidate
+                        && partialRoomByContainer[c.ContainerId].TryGetValue(m.Stack.IdentityKey, out var room)
+                        && room >= m.Stack.Quantity)
+                    {
+                        partialRoomByContainer[c.ContainerId][m.Stack.IdentityKey] = room - m.Stack.Quantity;
+                        chosenContainerId = c.ContainerId;
+                        break;
+                    }
+
+                    if (c.Capacity > 0 && usedSlotsByContainer[c.ContainerId] >= c.Capacity)
+                    {
+                        continue;
+                    }
+
+                    hadCapacityAnywhere = true;
+                    usedSlotsByContainer[c.ContainerId]++;
+                    if (isUnique)
+                    {
+                        uniqueIdsByContainer[c.ContainerId].Add(m.Stack.ItemId);
+                    }
+
+                    if (canConsolidate && m.Stack.Quantity < maxStack)
+                    {
+                        partialRoomByContainer[c.ContainerId].TryGetValue(m.Stack.IdentityKey, out var existingRoom);
+                        partialRoomByContainer[c.ContainerId][m.Stack.IdentityKey] = existingRoom + (maxStack - m.Stack.Quantity);
+                    }
+
+                    chosenContainerId = c.ContainerId;
+                    break;
+                }
+
+                if (chosenContainerId is null)
+                {
+                    if (blockedByUnique && !hadCapacityAnywhere && isUnique)
+                    {
+                        var name = m.Meta?.Name ?? $"Item #{m.Stack.ItemId}";
+                        return DesiredLayoutEditResult.Rejected(
+                            DesiredLayoutRejectionCode.UniqueItemConflict,
+                            $"Cannot place another copy of unique item '{name}' into '{targetSnap.DisplayName}' or any spillover container.");
+                    }
+
+                    return DesiredLayoutEditResult.Rejected(
+                        DesiredLayoutRejectionCode.DestinationCapacityExceeded,
+                        $"Cannot move all selected stacks: '{targetSnap.DisplayName}' and all spillover containers are full.");
+                }
+
+                assignedTargets[m.SlotKey] = chosenContainerId;
+            }
         }
 
         // Commit edit to desired layout with Undo recording. Preserve the current visual order
         // before the move so the recompute never sorts the layout.
         CaptureManualOrderFromPlan(previousSlots);
         RecordUndoSnapshot();
-        PinUnchangedPlacements(previousSlots, movingStacks.Select(m => m.SlotKey).ToHashSet(StringComparer.Ordinal), nowUtc);
-        UpdateManualOrderForMove(
-            movingStacks.Select(m => m.SlotKey).ToList(),
-            targetContainerId,
-            preferredTargetLinearSlot,
-            previousSlots);
+        PinUnchangedPlacements(previousSlots, distinctKeySet, nowUtc);
+
+        var assignedGroups = movingStacks
+            .GroupBy(m => assignedTargets[m.SlotKey], StringComparer.Ordinal)
+            .ToList();
+
+        foreach (var group in assignedGroups)
+        {
+            var destId = group.Key;
+            var destPreferredSlot = string.Equals(destId, targetContainerId, StringComparison.Ordinal)
+                ? preferredTargetLinearSlot
+                : null;
+            UpdateManualOrderForMove(
+                group.Select(m => m.SlotKey).ToList(),
+                destId,
+                destPreferredSlot,
+                previousSlots);
+        }
 
         // If dropping a single stack onto a specific linear slot already claimed by another stack's pin in this container,
         // swap or clear the other stack's slot pin so explicit slot placement always takes effect.
-        if (preferredTargetLinearSlot.HasValue && movingStacks.Count == 1)
+        if (preferredTargetLinearSlot.HasValue
+            && movingStacks.Count == 1
+            && string.Equals(assignedTargets[movingStacks[0].SlotKey], targetContainerId, StringComparison.Ordinal))
         {
             var movingKey = movingStacks[0].SlotKey;
             _activeOverrides.TryGetValue(movingKey, out var movingPrev);
@@ -571,13 +700,20 @@ public sealed class DesiredLayoutService
             }
         }
 
+        var usedPreferredSlot = false;
         for (var i = 0; i < movingStacks.Count; i++)
         {
             var m = movingStacks[i];
+            var destId = assignedTargets[m.SlotKey];
             _activeOverrides.TryGetValue(m.SlotKey, out var prev);
-            var assignedSlot = preferredTargetLinearSlot.HasValue
-                ? (i == 0 ? preferredTargetLinearSlot : null)
-                : null;
+            int? assignedSlot = null;
+            if (preferredTargetLinearSlot.HasValue
+                && !usedPreferredSlot
+                && string.Equals(destId, targetContainerId, StringComparison.Ordinal))
+            {
+                assignedSlot = preferredTargetLinearSlot;
+                usedPreferredSlot = true;
+            }
 
             _activeOverrides[m.SlotKey] = new StackLayoutOverride
             {
@@ -586,9 +722,12 @@ public sealed class DesiredLayoutService
                 ItemId = m.Stack.ItemId,
                 IsHq = m.Stack.IsHq,
                 LastKnownQuantity = m.Stack.Quantity,
-                TargetContainerId = targetContainerId,
+                TargetContainerId = destId,
                 PreferredTargetLinearSlot = assignedSlot,
                 IsProtectedOverride = prev?.IsProtectedOverride,
+                MarkedForGcTurnIn = prev?.MarkedForGcTurnIn == true,
+                MarkedForNpcSale = prev?.MarkedForNpcSale == true,
+                MarkedForDesynth = prev?.MarkedForDesynth == true,
                 IsAmbiguous = false,
                 AmbiguityReason = null,
                 UpdatedAtUtc = nowUtc,
@@ -602,8 +741,32 @@ public sealed class DesiredLayoutService
             ? (movingStacks[0].Meta?.Name ?? $"Item #{movingStacks[0].Stack.ItemId}")
             : $"{movingStacks.Count} stacks";
 
-        return DesiredLayoutEditResult.Ok($"Moved {countLabel} to {targetSnap.DisplayName}.", updatedPlan);
+        string message;
+        if (assignedGroups.Count == 1 && string.Equals(assignedGroups[0].Key, targetContainerId, StringComparison.Ordinal))
+        {
+            message = $"Moved {countLabel} to {targetSnap.DisplayName}.";
+        }
+        else if (assignedGroups.Count == 1)
+        {
+            var onlyDestName = containerDisplayNames.GetValueOrDefault(assignedGroups[0].Key, assignedGroups[0].Key);
+            message = $"'{targetSnap.DisplayName}' is full; spilled {countLabel} to {onlyDestName}.";
+        }
+        else
+        {
+            var summary = string.Join(", ", assignedGroups.Select(g =>
+                $"{containerDisplayNames.GetValueOrDefault(g.Key, g.Key)} ({g.Count()})"));
+            message = $"Moved {countLabel} across {summary}.";
+        }
+
+        return DesiredLayoutEditResult.Ok(message, updatedPlan);
     }
+
+    private static bool IsSpillEligibleContainer(ContainerSnapshot container, PlanningSettings settings)
+        => IsPlannerInventory(container, settings)
+            && container.Type is ContainerType.PlayerInventory
+                or ContainerType.Saddlebag
+                or ContainerType.PremiumSaddlebag
+                or ContainerType.Retainer;
 
     private DesiredLayoutEditResult? TryHandleOccupiedSlotDrop(
         string movingKey,
@@ -716,6 +879,9 @@ public sealed class DesiredLayoutService
             TargetContainerId = targetContainerId,
             PreferredTargetLinearSlot = targetSlot,
             IsProtectedOverride = previous?.IsProtectedOverride,
+            MarkedForGcTurnIn = previous?.MarkedForGcTurnIn == true,
+            MarkedForNpcSale = previous?.MarkedForNpcSale == true,
+            MarkedForDesynth = previous?.MarkedForDesynth == true,
             IsAmbiguous = false,
             AmbiguityReason = null,
             UpdatedAtUtc = nowUtc,
@@ -794,7 +960,7 @@ public sealed class DesiredLayoutService
             var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
             _activeOverrides.TryGetValue(key, out var prev);
 
-            if (!isProtected && string.IsNullOrWhiteSpace(prev?.TargetContainerId))
+            if (!isProtected && string.IsNullOrWhiteSpace(prev?.TargetContainerId) && prev?.HasAnyMark != true)
             {
                 _activeOverrides.Remove(key);
             }
@@ -812,6 +978,9 @@ public sealed class DesiredLayoutService
                         ? SlotLinearMapper.ToLinear(found.Container.Type, found.Stack.SubContainerKey, found.Stack.SlotIndex, 0, found.Container.Capacity)
                         : prev?.PreferredTargetLinearSlot,
                     IsProtectedOverride = isProtected ? true : null,
+                    MarkedForGcTurnIn = prev?.MarkedForGcTurnIn == true,
+                    MarkedForNpcSale = prev?.MarkedForNpcSale == true,
+                    MarkedForDesynth = prev?.MarkedForDesynth == true,
                     IsAmbiguous = false,
                     AmbiguityReason = null,
                     UpdatedAtUtc = nowUtc,
@@ -825,6 +994,81 @@ public sealed class DesiredLayoutService
         return DesiredLayoutEditResult.Ok(
             isProtected ? $"Protected {valid.Count} stack(s) from movement." : $"Removed protection from {valid.Count} stack(s).",
             plan);
+    }
+
+    /// <summary>
+    /// Marks or unmarks specific physical item stacks for GC turn-in, NPC sale, or desynthesis
+    /// (per-stack, never affecting other stacks of the same ItemId).
+    /// </summary>
+    public DesiredLayoutEditResult SetStacksMarked(
+        IReadOnlyList<string> slotKeys,
+        ItemMarkKind kind,
+        bool marked,
+        DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        var slotsByKey = BuildSlotLookup(_state);
+        var valid = slotKeys.Where(slotsByKey.ContainsKey).Distinct(StringComparer.Ordinal).ToList();
+        if (valid.Count == 0)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "No valid item stacks selected.");
+        }
+
+        foreach (var key in valid)
+        {
+            var found = slotsByKey[key];
+            var meta = _metadataService.GetItemMetadata(found.Stack.ItemId);
+            _activeOverrides.TryGetValue(key, out var prev);
+
+            if (prev is null)
+            {
+                if (!marked)
+                {
+                    continue;
+                }
+
+                _activeOverrides[key] = new StackLayoutOverride
+                {
+                    OriginSlotKey = key,
+                    IdentityKey = ComputeCanonicalIdentity(found.Stack, meta),
+                    ItemId = found.Stack.ItemId,
+                    IsHq = found.Stack.IsHq,
+                    LastKnownQuantity = found.Stack.Quantity,
+                    UpdatedAtUtc = nowUtc,
+                }.WithMark(kind, true, nowUtc);
+            }
+            else
+            {
+                var updated = prev.WithMark(kind, marked, nowUtc);
+                if (!updated.HasAnyMark
+                    && string.IsNullOrWhiteSpace(updated.TargetContainerId)
+                    && updated.IsProtectedOverride != true
+                    && !updated.IsAmbiguous)
+                {
+                    _activeOverrides.Remove(key);
+                }
+                else
+                {
+                    _activeOverrides[key] = updated;
+                }
+            }
+        }
+
+        PersistOverrides(nowUtc);
+        var markLabel = kind switch
+        {
+            ItemMarkKind.GcTurnIn => "GC Turn in",
+            ItemMarkKind.NpcSale => "NPC sale",
+            ItemMarkKind.Desynth => "Desynth",
+            _ => kind.ToString(),
+        };
+        return DesiredLayoutEditResult.Ok(
+            marked ? $"Marked {valid.Count} stack(s) for {markLabel}." : $"Removed {markLabel} mark from {valid.Count} stack(s).",
+            _currentPlan);
     }
 
     /// <summary>
@@ -847,7 +1091,23 @@ public sealed class DesiredLayoutService
         RecordUndoSnapshot();
         foreach (var key in affected)
         {
-            _activeOverrides.Remove(key);
+            var ov = _activeOverrides[key];
+            if (ov.HasAnyMark)
+            {
+                _activeOverrides[key] = ov with
+                {
+                    TargetContainerId = null,
+                    PreferredTargetLinearSlot = null,
+                    IsProtectedOverride = null,
+                    IsAmbiguous = false,
+                    AmbiguityReason = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+            else
+            {
+                _activeOverrides.Remove(key);
+            }
         }
 
         PersistOverrides(nowUtc);
@@ -1672,7 +1932,7 @@ public sealed class DesiredLayoutService
         var keysToRemove = new List<string>();
         foreach (var (key, ov) in _activeOverrides)
         {
-            if (ov.IsProtectedOverride == true && !ov.IsAmbiguous)
+            if ((ov.IsProtectedOverride == true || ov.HasAnyMark) && !ov.IsAmbiguous)
             {
                 _activeOverrides[key] = ov with
                 {
@@ -1713,7 +1973,11 @@ public sealed class DesiredLayoutService
                     OriginSlotKey = key, IdentityKey = ComputeCanonicalIdentity(stack, _metadataService.GetItemMetadata(stack.ItemId)),
                     ItemId = stack.ItemId, IsHq = stack.IsHq, LastKnownQuantity = stack.Quantity,
                     TargetContainerId = placement.TargetContainerId, PreferredTargetLinearSlot = slot,
-                    IsProtectedOverride = previous?.IsProtectedOverride, UpdatedAtUtc = _currentPlan.Layout.GeneratedAtUtc,
+                    IsProtectedOverride = previous?.IsProtectedOverride,
+                    MarkedForGcTurnIn = previous?.MarkedForGcTurnIn == true,
+                    MarkedForNpcSale = previous?.MarkedForNpcSale == true,
+                    MarkedForDesynth = previous?.MarkedForDesynth == true,
+                    UpdatedAtUtc = _currentPlan.Layout.GeneratedAtUtc,
                 };
             }
         }

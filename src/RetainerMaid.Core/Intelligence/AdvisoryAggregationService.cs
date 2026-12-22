@@ -3,9 +3,8 @@ using RetainerMaid.Core.Planning;
 namespace RetainerMaid.Core.Intelligence;
 
 /// <summary>
-/// Groups item-level recommendations into compact, meaningful actions. Grouping keys
-/// include storage group and destination so unrelated items are never combined merely
-/// because they share an action verb.
+/// Aggregates item-level recommendations into one clean card per actionable category
+/// (e.g. all NPC sales in one card, all GC turn-ins in one card, all Market Board deals in one card).
 /// </summary>
 public sealed class AdvisoryAggregationService
 {
@@ -14,20 +13,23 @@ public sealed class AdvisoryAggregationService
         ArgumentNullException.ThrowIfNull(recommendations);
 
         var groups = new List<AdvisoryGroup>();
-        var byKey = recommendations
-            .GroupBy(r => (
-                r.Category,
-                Action: r.SuggestedAction,
-                Destination: r.DestinationContainerId ?? r.DestinationContainerName ?? string.Empty,
-                r.IsDeferred));
+        var byCategory = recommendations
+            .Where(r => !r.IsDeferred)
+            .GroupBy(r => r.Category);
 
-        foreach (var group in byKey)
+        foreach (var group in byCategory)
         {
-            var recs = group.ToList();
+            var recs = group
+                .OrderByDescending(r => r.EstimatedGil)
+                .ThenBy(r => r.ItemName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             var stacks = recs
                 .SelectMany(r => r.AffectedStacks)
                 .GroupBy(s => s.SlotKey, StringComparer.Ordinal)
                 .Select(g => g.First())
+                .OrderByDescending(s => s.EstimatedGil)
+                .ThenBy(s => s.ItemName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             var totalQuantity = stacks.Count > 0
@@ -39,6 +41,7 @@ public sealed class AdvisoryAggregationService
             var isKnown = recs.All(r => r.IsSlotImpactKnown);
             var playerFreed = recs.Where(r => r.FreesPlayerInventorySlots).Sum(r => r.SlotsFreed);
             var retainerFreed = recs.Where(r => r.FreesRetainerSlots).Sum(r => r.SlotsFreed);
+            var totalGil = recs.Sum(r => r.EstimatedGil);
             var sources = recs
                 .Select(r => r.ContainerName)
                 .Where(n => !string.IsNullOrWhiteSpace(n))
@@ -56,15 +59,12 @@ public sealed class AdvisoryAggregationService
             var destination = first.DestinationContainerName
                 ?? recs.Select(r => r.DestinationContainerName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n));
 
-            var key = $"{group.Key.Category}|{group.Key.Action}|{group.Key.Destination}|{group.Key.IsDeferred}";
             groups.Add(new AdvisoryGroup
             {
-                Id = key,
+                Id = group.Key.ToString(),
                 Category = first.Category,
                 Action = first.SuggestedAction,
-                Description = recs.Select(r => r.Reason).Distinct(StringComparer.Ordinal).Count() == 1
-                    ? first.Reason
-                    : $"One review action covers related items across {sources.Count} source compartment(s).",
+                Description = first.Reason,
                 StorageGroup = storageGroups.Count == 1 ? storageGroups[0] : StorageGroup.Miscellaneous,
                 AffectedStacks = stacks,
                 TotalQuantity = totalQuantity,
@@ -79,16 +79,14 @@ public sealed class AdvisoryAggregationService
                 SuggestedDestination = destination,
                 SafetyStatus = first.SafetyStatus,
                 Warnings = warnings,
-                IsDeferred = first.IsDeferred,
+                IsDeferred = false,
+                EstimatedGil = totalGil,
                 Recommendations = recs,
             });
         }
 
         return groups
             .OrderBy(g => g.Category)
-            .ThenBy(g => g.StorageGroup)
-            .ThenBy(g => g.Action, StringComparer.Ordinal)
-            .ThenBy(g => g.Id, StringComparer.Ordinal)
             .ToList();
     }
 }

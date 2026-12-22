@@ -18,11 +18,13 @@ public enum MarketScope
 
 public sealed class MarketDataSettings
 {
+    public static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromMinutes(30);
+
     public int MaxBatchSize { get; set; } = 100;
     public int MaxRequestsPerSecond { get; set; } = 5;
     public double HighVelocityThresholdPerDay { get; set; } = 10.0;
-    public TimeSpan HighVelocityCacheTtl { get; set; } = TimeSpan.FromHours(6);
-    public TimeSpan LowVelocityCacheTtl { get; set; } = TimeSpan.FromHours(24);
+    public TimeSpan HighVelocityCacheTtl { get; set; } = DefaultCacheTtl;
+    public TimeSpan LowVelocityCacheTtl { get; set; } = DefaultCacheTtl;
     public bool AllowDataCenterFallback { get; set; } = true;
     public int MaxRetryAttempts { get; set; } = 3;
     public TimeSpan BaseRetryDelay { get; set; } = TimeSpan.FromSeconds(1);

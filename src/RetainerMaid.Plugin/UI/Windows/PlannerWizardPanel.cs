@@ -64,6 +64,74 @@ public sealed class PlannerWizardPanel
         state.SetWizardNonMainContainers(null);
     }
 
+    public void RunAction(
+        DesiredLayoutService planner,
+        OrganizerState state,
+        Action onRecalculatePlan,
+        Action publish)
+    {
+        if (Mode == SmartPlannerMode.Organizer)
+        {
+            if (!state.IsOrganizing)
+            {
+                onRecalculatePlan();
+            }
+
+            return;
+        }
+
+        var inventories = planner.PlannerInventories;
+        var retainers = PlannerWizard.OrderRetainersByRegistrationOrder(inventories);
+        if (retainers.Count < 2)
+        {
+            state.SetFeedback("At least two available retainers are required to reduce retainers.", isError: true);
+            return;
+        }
+
+        _retainerCount = Math.Clamp(_retainerCount, 2, retainers.Count);
+        _premiumSaddlebagMode = PlannerWizard.NormalizePremiumSaddlebagMode(_premiumSaddlebagMode, _retainerCount);
+
+        var suggestion = _suggestion ?? planner.SuggestWizardPlan(
+            PlannerWizardGoal.ReduceRetainers,
+            _groups,
+            new ReduceRetainersOptions(
+                _retainerCount,
+                _keepExceedingInNextUnlockableRetainer,
+                _premiumSaddlebagMode));
+
+        if (suggestion is null)
+        {
+            state.SetFeedback("Unable to generate a Reduce Retainers plan for the current snapshot.", isError: true);
+            return;
+        }
+
+        ApplySuggestion(planner, state, suggestion, publish);
+    }
+
+    private void ApplySuggestion(
+        DesiredLayoutService planner,
+        OrganizerState state,
+        PlannerWizardSuggestion suggestion,
+        Action publish)
+    {
+        var limboKeys = suggestion.UnassignedKeys.Count > 0
+            ? suggestion.UnassignedKeys
+            : null;
+        var result = planner.ApplyPlannerAssignments(
+            suggestion.Destinations,
+            DateTimeOffset.UtcNow,
+            limboSlotKeys: limboKeys,
+            nonMainContainerIds: suggestion.NonMainContainerIds);
+        state.SetFeedback(result.Message, !result.Accepted);
+        if (result.Accepted)
+        {
+            state.SetWizardNonMainContainers(null);
+            publish();
+            IsOpen = false;
+            _suggestion = null;
+        }
+    }
+
     public void DrawPane(
         float height,
         DesiredLayoutService planner,
@@ -170,22 +238,7 @@ public sealed class PlannerWizardPanel
                 if (MaidButton.Primary("Confirm and Apply to Planner", theme, confirmSize)
                     && _suggestion is not null)
                 {
-                    var limboKeys = _suggestion.UnassignedKeys.Count > 0
-                        ? _suggestion.UnassignedKeys
-                        : null;
-                    var result = planner.ApplyPlannerAssignments(
-                        _suggestion.Destinations,
-                        DateTimeOffset.UtcNow,
-                        limboSlotKeys: limboKeys,
-                        nonMainContainerIds: _suggestion.NonMainContainerIds);
-                    state.SetFeedback(result.Message, !result.Accepted);
-                    if (result.Accepted)
-                    {
-                        state.SetWizardNonMainContainers(null);
-                        publish();
-                        IsOpen = false;
-                        _suggestion = null;
-                    }
+                    ApplySuggestion(planner, state, _suggestion, publish);
                 }
             }
 

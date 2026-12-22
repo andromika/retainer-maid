@@ -89,6 +89,44 @@ public sealed class MarketDataServiceTests : IDisposable
     }
 
     [Fact]
+    public void EvaluatePrice_DefaultCacheTtl_Is30Minutes()
+    {
+        var fetchedAt = new DateTimeOffset(2026, 12, 18, 0, 0, 0, TimeSpan.Zero);
+        _repository.UpsertMarketPrices([
+            new MarketPriceRecord
+            {
+                ItemId = 10,
+                Scope = MarketScope.HomeWorld,
+                ScopeName = "Cactuar",
+                MinPriceNq = 500,
+                RegularSaleVelocity = 15.0,
+                FetchedAtUtc = fetchedAt,
+            },
+            new MarketPriceRecord
+            {
+                ItemId = 11,
+                Scope = MarketScope.HomeWorld,
+                ScopeName = "Cactuar",
+                MinPriceNq = 500,
+                RegularSaleVelocity = 1.0,
+                FetchedAtUtc = fetchedAt,
+            },
+        ]);
+
+        var service = new MarketDataService(new FakeUniversalisClient(), _repository, new MarketDataSettings());
+
+        var at29MinFast = service.EvaluatePrice(10, new ItemMetadata { ItemId = 10, Name = "Fast" }, "Cactuar", "Aether", fetchedAt.AddMinutes(29));
+        var at29MinSlow = service.EvaluatePrice(11, new ItemMetadata { ItemId = 11, Name = "Slow" }, "Cactuar", "Aether", fetchedAt.AddMinutes(29));
+        Assert.Equal(MarketDataReliability.Fresh, at29MinFast.Reliability);
+        Assert.Equal(MarketDataReliability.Fresh, at29MinSlow.Reliability);
+
+        var at31MinFast = service.EvaluatePrice(10, new ItemMetadata { ItemId = 10, Name = "Fast" }, "Cactuar", "Aether", fetchedAt.AddMinutes(31));
+        var at31MinSlow = service.EvaluatePrice(11, new ItemMetadata { ItemId = 11, Name = "Slow" }, "Cactuar", "Aether", fetchedAt.AddMinutes(31));
+        Assert.Equal(MarketDataReliability.Stale, at31MinFast.Reliability);
+        Assert.Equal(MarketDataReliability.Stale, at31MinSlow.Reliability);
+    }
+
+    [Fact]
     public void EvaluatePrice_UsesVelocityAwareCacheTtl()
     {
         var fetchedAt = new DateTimeOffset(2026, 12, 18, 0, 0, 0, TimeSpan.Zero);
@@ -113,7 +151,12 @@ public sealed class MarketDataServiceTests : IDisposable
             },
         ]);
 
-        var service = new MarketDataService(new FakeUniversalisClient(), _repository, new MarketDataSettings());
+        var settings = new MarketDataSettings
+        {
+            HighVelocityCacheTtl = TimeSpan.FromHours(6),
+            LowVelocityCacheTtl = TimeSpan.FromHours(24),
+        };
+        var service = new MarketDataService(new FakeUniversalisClient(), _repository, settings);
         var checkAt8Hours = fetchedAt.AddHours(8);
 
         var highVel = service.EvaluatePrice(10, new ItemMetadata { ItemId = 10, Name = "Fast" }, "Cactuar", "Aether", checkAt8Hours);

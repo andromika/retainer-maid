@@ -53,7 +53,7 @@ public sealed class ExecutionPlanStepsWindow : Window
         _theme.ApplyCurrentWindowFontScale();
         try
         {
-            DrawContent(_theme.Current);
+            DrawContent(_theme.Current, isSidebarPane: false);
         }
         finally
         {
@@ -61,7 +61,49 @@ public sealed class ExecutionPlanStepsWindow : Window
         }
     }
 
-    private void DrawContent(MaidTheme theme)
+    public void DrawPane(float height, Action onClose)
+    {
+        var theme = _theme.Current;
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var pane = ImRaii.Child(
+            "##ExecutionPlanStepsPane",
+            new Vector2(0, height),
+            true,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!pane)
+        {
+            return;
+        }
+
+        // Header row: Title + Close X (matches PlannerWizardPanel)
+        var rightEdge = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(p.TextPrimary, "Execution Plan Steps");
+
+        var closeIconSize = MaidIcon.CalcSize(FontAwesomeIcon.Times);
+        var closeSide = MathF.Max(
+            MaidButton.MinButtonHeight * s.Scale,
+            MathF.Max(closeIconSize.X + (16f * s.Scale), closeIconSize.Y + (8f * s.Scale)));
+        ImGui.SameLine();
+        var closeX = rightEdge - closeSide;
+        if (closeX > ImGui.GetCursorPosX())
+        {
+            ImGui.SetCursorPosX(closeX);
+        }
+
+        if (MaidButton.Icon(FontAwesomeIcon.Times, theme, "closeExecutionSteps", "Close"))
+        {
+            onClose();
+            return;
+        }
+
+        MaidPanel.DrawLaceSeparator(theme);
+        DrawContent(theme, isSidebarPane: true);
+    }
+
+    private void DrawContent(MaidTheme theme, bool isSidebarPane)
     {
         var p = theme.Palette;
         var s = theme.Style;
@@ -70,7 +112,9 @@ public sealed class ExecutionPlanStepsWindow : Window
 
         if (state is null || state.CharacterContentId == 0 || plan is null)
         {
-            ImGui.TextColored(p.TextMuted, "No reorganization plan loaded. Scan containers and create a plan first.");
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
+            ImGui.TextWrapped("No reorganization plan loaded. Scan containers and create a plan first.");
+            ImGui.PopStyleColor();
             return;
         }
 
@@ -95,10 +139,18 @@ public sealed class ExecutionPlanStepsWindow : Window
         var distinctContainers = steps.Select(x => x.ContainerId).Distinct(StringComparer.Ordinal).Count();
         var waveCount = steps.Count > 0 ? steps.Max(x => x.LastWaveIndex) + 1 : 0;
 
-        ImGui.SameLine(0, 8f * s.Scale);
-        ImGui.TextColored(
-            p.TextSecondary,
-            $"{steps.Count} macro step(s)  ·  {distinctContainers} inventory stop(s)  ·  {plan.MoveGraph.Operations.Count} item op(s)  ·  {waveCount} wave(s)");
+        var summaryText = $"{steps.Count} macro step(s)  ·  {distinctContainers} inventory stop(s)  ·  {plan.MoveGraph.Operations.Count} item op(s)  ·  {waveCount} wave(s)";
+        if (isSidebarPane)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+            ImGui.TextWrapped(summaryText);
+            ImGui.PopStyleColor();
+        }
+        else
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(p.TextSecondary, summaryText);
+        }
 
         if (!isValid)
         {
@@ -114,13 +166,16 @@ public sealed class ExecutionPlanStepsWindow : Window
             w.Contains("Grand Company", StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(gcNotice))
         {
-            MaidIcon.DrawInline(FontAwesomeIcon.InfoCircle, p.AccentSecondary, gcNotice);
+            ImGui.PushStyleColor(ImGuiCol.Text, p.AccentSecondary);
+            ImGui.TextWrapped(gcNotice);
+            ImGui.PopStyleColor();
         }
 
         if (_highlightService.ActiveHighlight is { } activeHighlight)
         {
-            MaidIcon.DrawInline(FontAwesomeIcon.Highlighter, p.AccentPrimary, $"Highlighting: {activeHighlight.Label} (Purple = Grab, Green = Deposit)");
-            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.PushStyleColor(ImGuiCol.Text, p.AccentPrimary);
+            ImGui.TextWrapped($"Highlighting: {activeHighlight.Label} (Purple = Grab, Green = Deposit)");
+            ImGui.PopStyleColor();
             if (MaidButton.Small("Clear Highlight##clearStepHighlight", theme))
             {
                 _highlightService.Clear();
@@ -131,10 +186,9 @@ public sealed class ExecutionPlanStepsWindow : Window
 
         if (steps.Count == 0 && isValid)
         {
-            MaidIcon.DrawInline(
-                FontAwesomeIcon.CheckCircle,
-                MaidColors.StatusSuccess,
-                "No movement steps needed — all items are already in their target inventories.");
+            ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusSuccess);
+            ImGui.TextWrapped("No movement steps needed — all items are already in their target inventories.");
+            ImGui.PopStyleColor();
             return;
         }
 
@@ -152,7 +206,7 @@ public sealed class ExecutionPlanStepsWindow : Window
             using var idScope = ImRaii.PushId(step.StepNumber);
             using (var panel = MaidPanel.BeginSubtlePanel($"##MacroStepCard_{step.StepNumber}", theme, Vector2.Zero, border: true))
             {
-                // Step badge + Container icon + Name
+                // Step badge + Container icon + Name + Wave tag
                 MaidBadge.Draw(FontAwesomeIcon.ListOl, $"Step {step.StepNumber}", p.AccentPrimary, theme);
                 ImGui.SameLine(0, 8f * s.Scale);
 
@@ -165,29 +219,34 @@ public sealed class ExecutionPlanStepsWindow : Window
                 };
                 MaidIcon.DrawInline(containerIcon, p.TextPrimary, step.ContainerName);
 
-                // Wave tag
-                ImGui.SameLine(0, 8f * s.Scale);
+                ImGui.SameLine(0, 6f * s.Scale);
                 var waveLabel = step.FirstWaveIndex == step.LastWaveIndex
                     ? $"Wave {step.FirstWaveIndex + 1}"
                     : $"Waves {step.FirstWaveIndex + 1}–{step.LastWaveIndex + 1}";
                 ImGui.TextColored(p.TextMuted, $"({waveLabel})");
 
+                var drewTag = false;
                 if (step.IncludesGcTurnIn)
                 {
-                    ImGui.SameLine(0, 6f * s.Scale);
+                    if (!isSidebarPane) ImGui.SameLine(0, 6f * s.Scale);
                     MaidBadge.Draw(FontAwesomeIcon.Coins, "GC Turn-In", MaidColors.DiffNpcSale, theme);
+                    drewTag = true;
                 }
 
                 if (step.IncludesTemporaryParking)
                 {
-                    ImGui.SameLine(0, 6f * s.Scale);
+                    if (!isSidebarPane || drewTag) ImGui.SameLine(0, 6f * s.Scale);
                     MaidBadge.Draw(FontAwesomeIcon.ExchangeAlt, "Temp Parking", MaidColors.StatusReview, theme);
+                    drewTag = true;
                 }
 
                 // Highlight Step toggle button
                 var stepReq = StepHighlightRequest.FromMacroStep(state, step);
                 var isStepHighlighted = _highlightService.IsHighlighted(stepReq.Key);
-                ImGui.SameLine(0, 8f * s.Scale);
+                if (!isSidebarPane || drewTag)
+                {
+                    ImGui.SameLine(0, 8f * s.Scale);
+                }
                 if (MaidButton.Small(
                     FontAwesomeIcon.Highlighter,
                     isStepHighlighted ? "Highlighting (Clear)" : "Highlight Step",
@@ -199,7 +258,9 @@ public sealed class ExecutionPlanStepsWindow : Window
                 }
 
                 // Macro action summary line
-                ImGui.TextColored(p.TextSecondary, step.Summary);
+                ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+                ImGui.TextWrapped(step.Summary);
+                ImGui.PopStyleColor();
 
                 // Compact count pills
                 var drewPill = false;
@@ -246,9 +307,21 @@ public sealed class ExecutionPlanStepsWindow : Window
 
                         var srcName = containerNames.GetValueOrDefault(op.SourceContainerId, op.SourceContainerId);
                         var dstName = containerNames.GetValueOrDefault(op.DestinationContainerId, op.DestinationContainerId);
-                        ImGui.TextColored(p.TextPrimary, $"{verb}: {itemName} ×{op.Quantity}");
-                        ImGui.SameLine(0, 8f * s.Scale);
-                        ImGui.TextColored(p.TextMuted, $"{srcName} → {dstName}");
+                        if (isSidebarPane)
+                        {
+                            ImGui.PushStyleColor(ImGuiCol.Text, p.TextPrimary);
+                            ImGui.TextWrapped($"{verb}: {itemName} ×{op.Quantity}");
+                            ImGui.PopStyleColor();
+                            ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
+                            ImGui.TextWrapped($"   {srcName} → {dstName}");
+                            ImGui.PopStyleColor();
+                        }
+                        else
+                        {
+                            ImGui.TextColored(p.TextPrimary, $"{verb}: {itemName} ×{op.Quantity}");
+                            ImGui.SameLine(0, 8f * s.Scale);
+                            ImGui.TextColored(p.TextMuted, $"{srcName} → {dstName}");
+                        }
                     }
 
                     ImGui.TreePop();

@@ -139,6 +139,19 @@ public static class MaidTooltip
                 "Safety protected — blocked from destructive actions only; movement stays available.");
         }
 
+        if (stackOverride?.MarkedForGcTurnIn == true)
+        {
+            MaidIcon.DrawInline(FontAwesomeIcon.Gift, MaidColors.Gold, "Marked for GC Turn in");
+        }
+        if (stackOverride?.MarkedForNpcSale == true)
+        {
+            MaidIcon.DrawInline(FontAwesomeIcon.Coins, MaidColors.DiffNpcSale, "Marked for NPC sale");
+        }
+        if (stackOverride?.MarkedForDesynth == true)
+        {
+            MaidIcon.DrawInline(FontAwesomeIcon.Hammer, MaidColors.Lavender, "Marked for Desynthesis");
+        }
+
         if (stackOverride?.IsAmbiguous == true)
         {
             MaidIcon.DrawInline(

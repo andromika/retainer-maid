@@ -47,13 +47,14 @@ public sealed class OrganizerWindow
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
     private readonly Action _onNavigateToExecution;
-    private readonly Action _onShowExecutionSteps;
+    private readonly ExecutionPlanStepsWindow _executionPlanSteps;
     private readonly Action _onScanRequested;
     private readonly OriginalInventoryWindow _originalInventoryWindow;
     private readonly Action _onOpenOrganizationPreferences;
     private readonly Action _publishDraft;
     private readonly PlannerWizardPanel _smartPlanner = new();
     private bool _splitView;
+    private bool _showExecutionStepsPane;
 
     private bool _showFilterDrawer;
 
@@ -69,7 +70,7 @@ public sealed class OrganizerWindow
         Action onResetToProposal,
         Action onRecalculatePlan,
         Action onNavigateToExecution,
-        Action onShowExecutionSteps,
+        ExecutionPlanStepsWindow executionPlanSteps,
         Action onScanRequested,
         OriginalInventoryWindow originalInventoryWindow,
         Action onOpenOrganizationPreferences,
@@ -86,7 +87,7 @@ public sealed class OrganizerWindow
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
         _onNavigateToExecution = onNavigateToExecution;
-        _onShowExecutionSteps = onShowExecutionSteps;
+        _executionPlanSteps = executionPlanSteps;
         _onScanRequested = onScanRequested;
         _originalInventoryWindow = originalInventoryWindow;
         _onOpenOrganizationPreferences = onOpenOrganizationPreferences;
@@ -172,19 +173,23 @@ public sealed class OrganizerWindow
         // The toolbar is fixed below the flexible cabinet. Reserve its measured row
         // components (divider, summary, and actions) so the main window never needs to scroll.
         var toolbarButtonHeight = MathF.Max(
-            MaidButton.MinButtonHeight * s.Scale,
-            ImGui.GetFrameHeight());
-        // Reserve: lace separator + status line + action buttons row.
-        var footerReserve = (theme.ShowDecorations ? 10f : 4f) * s.Scale
-            + ImGui.GetTextLineHeightWithSpacing()
+            MathF.Max(MaidButton.MinButtonHeight * s.Scale, ImGui.GetFrameHeight()),
+            MathF.Max(
+                ImGui.GetTextLineHeight() + (16f * s.Scale),
+                MaidIcon.CalcSize(FontAwesomeIcon.Undo).Y + (14f * s.Scale)));
+        // Reserve: status line + gap + button row + child trailing spacing + safety.
+        // Keeping the same measure for the footer avoids overflowing the Organizer
+        // content pane (which would bring back its outer scrollbar).
+        var footerReserve = ImGui.GetTextLineHeight()
+            + (2f * s.ItemSpacing.Y)
             + toolbarButtonHeight
-            + (3f * s.ItemSpacing.Y)
-            + (8f * s.Scale);
+            + (4f * s.Scale);
         var availRegion = ImGui.GetContentRegionAvail();
-        var splitHeight = MathF.Max(100f * s.Scale, availRegion.Y - footerReserve);
+        var tableChrome = (s.CellPadding.Y * 2f) + (2f * s.Scale);
+        var splitHeight = MathF.Max(100f * s.Scale, availRegion.Y - footerReserve - tableChrome);
 
         var hasLeftPane = _splitView;
-        var hasRightPane = _smartPlanner.IsOpen;
+        var hasRightPane = _smartPlanner.IsOpen || _showExecutionStepsPane;
         var colCount = 1 + (hasLeftPane ? 1 : 0) + (hasRightPane ? 1 : 0);
 
         _organizerState.BeginBoxSelectFrame();
@@ -204,10 +209,12 @@ public sealed class OrganizerWindow
 
             if (hasRightPane)
             {
+                var maxRightWidth = _showExecutionStepsPane ? 400f * s.Scale : 340f * s.Scale;
+                var minRightWidth = _showExecutionStepsPane ? 260f * s.Scale : 220f * s.Scale;
                 var rightWidth = MathF.Min(
-                    340f * s.Scale,
-                    MathF.Max(220f * s.Scale, availRegion.X * (hasLeftPane ? 0.32f : 0.45f)));
-                ImGui.TableSetupColumn("##ColSmartPlanner", ImGuiTableColumnFlags.WidthFixed, rightWidth);
+                    maxRightWidth,
+                    MathF.Max(minRightWidth, availRegion.X * (hasLeftPane ? 0.34f : 0.45f)));
+                ImGui.TableSetupColumn("##ColRightSidebar", ImGuiTableColumnFlags.WidthFixed, rightWidth);
             }
 
             if (hasLeftPane)
@@ -249,9 +256,7 @@ public sealed class OrganizerWindow
                 }
 
                 var containers = _organizerState.GetContainers(theme.Settings.ShowReadOnlyContainersInOrganizer);
-                var editableTargets = _organizerState.GetContainers(includeReadOnlyContainers: false)
-                    .Where(c => c.IsEditable)
-                    .ToList();
+                var editableTargets = _organizerState.GetMoveTargets();
 
                 DrawDecisionLimboArea(editableTargets, theme);
 
@@ -325,14 +330,22 @@ public sealed class OrganizerWindow
             if (hasRightPane)
             {
                 ImGui.TableNextColumn();
-                _smartPlanner.DrawPane(
-                    splitHeight,
-                    _desiredLayout,
-                    _organizerState,
-                    theme,
-                    _onRecalculatePlan,
-                    _onOpenOrganizationPreferences,
-                    _publishDraft);
+                if (_showExecutionStepsPane)
+                {
+                    _organizerState.SetWizardNonMainContainers(null);
+                    _executionPlanSteps.DrawPane(splitHeight, () => _showExecutionStepsPane = false);
+                }
+                else
+                {
+                    _smartPlanner.DrawPane(
+                        splitHeight,
+                        _desiredLayout,
+                        _organizerState,
+                        theme,
+                        _onRecalculatePlan,
+                        _onOpenOrganizationPreferences,
+                        _publishDraft);
+                }
             }
 
             ImGui.EndTable();
@@ -965,8 +978,6 @@ public sealed class OrganizerWindow
         var s = theme.Style;
         var toolbarIconPad = new Vector2(7f * s.Scale, 7f * s.Scale);
 
-        MaidPanel.DrawLaceSeparator(theme);
-
         var warningCount = plan.Validation.Warnings.Count + plan.Validation.Errors.Count + _desiredLayout.AmbiguousOverrideCount;
         var warnColor = (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
             ? MaidColors.StatusError
@@ -985,9 +996,13 @@ public sealed class OrganizerWindow
                     ? "Plan ready"
                     : "Review plan";
         ImGui.TextColored(p.TextPrimary, $"{statusPrefix} - {groupedActions} grouped actions");
-        ImGui.SameLine();
-        if (plan.IsComplete) ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
+        if (plan.IsComplete)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(warnColor, warningCount == 0 ? "No issues found" : "Some details need review");
+        }
 
+        // Buttons on their own row (no text on this row).
         using (ImRaii.Disabled(!_desiredLayout.CanUndo))
         {
             if (MaidButton.Icon(
@@ -1037,9 +1052,16 @@ public sealed class OrganizerWindow
         ImGui.SameLine(0, 6f * s.Scale);
         using (ImRaii.Disabled(!plan.IsComplete))
         {
-            if (MaidButton.Secondary(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps"))
+            var stepsClicked = _showExecutionStepsPane
+                ? MaidButton.Secondary(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps")
+                : MaidButton.Neutral(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps");
+            if (stepsClicked)
             {
-                _onShowExecutionSteps();
+                _showExecutionStepsPane = !_showExecutionStepsPane;
+                if (_showExecutionStepsPane)
+                {
+                    _smartPlanner.Close(_organizerState);
+                }
             }
         }
 
@@ -1055,16 +1077,33 @@ public sealed class OrganizerWindow
     {
         var p = theme.Palette;
         var s = theme.Style.Scale;
-        var modeLabel = PlannerWizardPanel.ModeDisplayName(_smartPlanner.Mode);
-        var mainLabel = $"Smart Planner ({modeLabel})##smartPlannerToggle";
+        var isOrganizing = _smartPlanner.Mode == SmartPlannerMode.Organizer && _organizerState.IsOrganizing;
+        var modeLabel = isOrganizing
+            ? "Organizing..."
+            : PlannerWizardPanel.ModeDisplayName(_smartPlanner.Mode);
+        var mainLabel = $"Smart Planner ({modeLabel})##smartPlannerRun";
 
-        var mainClicked = _smartPlanner.IsOpen
-            ? MaidButton.Secondary(mainLabel, theme)
-            : MaidButton.Neutral(mainLabel, theme);
+        bool mainClicked;
+        using (ImRaii.Disabled(isOrganizing))
+        {
+            mainClicked = _smartPlanner.IsOpen
+                ? MaidButton.Secondary(mainLabel, theme)
+                : MaidButton.Neutral(mainLabel, theme);
+        }
         var mainHeight = ImGui.GetItemRectSize().Y;
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted(isOrganizing
+                    ? "Organizing..."
+                    : $"Run Smart Planner ({PlannerWizardPanel.ModeDisplayName(_smartPlanner.Mode)})");
+            }
+        }
         if (mainClicked)
         {
-            _smartPlanner.Toggle(_organizerState);
+            _smartPlanner.RunAction(_desiredLayout, _organizerState, _onRecalculatePlan, _publishDraft);
         }
 
         ImGui.SameLine(0, 2f * s);
@@ -1102,11 +1141,13 @@ public sealed class OrganizerWindow
         {
             if (ImGui.Selectable("Organizer", _smartPlanner.Mode == SmartPlannerMode.Organizer))
             {
+                _showExecutionStepsPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.Organizer, _organizerState);
             }
 
             if (ImGui.Selectable("Reduce Retainers", _smartPlanner.Mode == SmartPlannerMode.ReduceRetainers))
             {
+                _showExecutionStepsPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.ReduceRetainers, _organizerState);
             }
         }

@@ -1,3 +1,5 @@
+using RetainerMaid.Core.Disposition;
+
 namespace RetainerMaid.Core.Planning;
 
 /// <summary>
@@ -35,6 +37,28 @@ public sealed record StackLayoutOverride
     /// Optional stack-specific protection lock (true = locked in current slot).
     /// </summary>
     public bool? IsProtectedOverride { get; init; }
+
+    public bool MarkedForGcTurnIn { get; init; }
+    public bool MarkedForNpcSale { get; init; }
+    public bool MarkedForDesynth { get; init; }
+
+    public bool HasAnyMark => MarkedForGcTurnIn || MarkedForNpcSale || MarkedForDesynth;
+
+    public bool IsMarked(ItemMarkKind kind) => kind switch
+    {
+        ItemMarkKind.GcTurnIn => MarkedForGcTurnIn,
+        ItemMarkKind.NpcSale => MarkedForNpcSale,
+        ItemMarkKind.Desynth => MarkedForDesynth,
+        _ => false,
+    };
+
+    public StackLayoutOverride WithMark(ItemMarkKind kind, bool marked, DateTimeOffset updatedAtUtc) => this with
+    {
+        MarkedForGcTurnIn = kind == ItemMarkKind.GcTurnIn ? marked : MarkedForGcTurnIn,
+        MarkedForNpcSale = kind == ItemMarkKind.NpcSale ? marked : MarkedForNpcSale,
+        MarkedForDesynth = kind == ItemMarkKind.Desynth ? marked : MarkedForDesynth,
+        UpdatedAtUtc = updatedAtUtc,
+    };
 
     /// <summary>
     /// True when a snapshot refresh moved/altered the origin slot and could not uniquely match

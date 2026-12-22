@@ -367,18 +367,26 @@ public sealed class DashboardWindow
                 : snap.Type == ContainerType.Retainer
                     ? planSummary?.SuggestedDescriptor
                     : null;
-            var label = !string.IsNullOrWhiteSpace(descriptor)
-                ? $"{snap.DisplayName} — {descriptor}"
-                : snap.DisplayName;
+            ImGui.TextColored(snap.IsAvailable ? p.TextPrimary : MaidColors.StatusUnavailable, snap.DisplayName);
 
-            ImGui.TextColored(snap.IsAvailable ? p.TextPrimary : MaidColors.StatusUnavailable, label);
-            ImGui.SameLine();
+            if (!string.IsNullOrWhiteSpace(descriptor))
+            {
+                var descriptorColor = snap.IsAvailable ? p.TextMuted : MaidColors.StatusUnavailable;
+                ImGui.SameLine(0, 6f * theme.Style.Scale);
+                ImGui.TextColored(descriptorColor, "•");
+                ImGui.SameLine(0, 6f * theme.Style.Scale);
+                ImGui.TextColored(descriptorColor, descriptor);
+            }
+
             if (!snap.IsAvailable)
             {
+                ImGui.SameLine();
                 StatusIndicator.DrawInline(MaidSemanticStatus.Unavailable);
             }
-            else
+            else if (entry.Freshness is not (SnapshotFreshness.Fresh or SnapshotFreshness.Cached))
             {
+                // Fresh/Cached pills are hidden to keep retainer names clean; only warn on stale or unknown snapshots.
+                ImGui.SameLine();
                 StatusIndicator.DrawInline(StatusIndicator.FromFreshness(entry.Freshness));
             }
 

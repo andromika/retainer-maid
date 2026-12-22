@@ -25,6 +25,7 @@ public static class InventoryGrid
         if (ImGui.IsMouseClicked(ImGuiMouseButton.Left)
             && !state.IsDragActive
             && state.DragCandidateSlotKey is null
+            && !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId)
             && inContentArea
             && ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {

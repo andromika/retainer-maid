@@ -110,7 +110,11 @@ public sealed class OriginalInventoryWindow : Window
         foreach (var container in containers)
         {
             ImGui.Spacing();
-            ImGui.TextColored(theme.Palette.TextPrimary, $"{container.DisplayName}  ·  {container.DisplayedOccupiedSlots} remaining");
+            ImGui.TextColored(theme.Palette.TextPrimary, container.DisplayName);
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            ImGui.TextColored(theme.Palette.TextMuted, "•");
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            ImGui.TextColored(theme.Palette.TextMuted, $"{container.DisplayedOccupiedSlots} remaining");
             InventoryGrid.DrawSourceGrid(container, state, theme, assets, callbacks);
         }
     }

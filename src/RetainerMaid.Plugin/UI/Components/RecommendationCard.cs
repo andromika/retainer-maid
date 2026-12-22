@@ -194,10 +194,24 @@ public static class RecommendationCard
             ImGui.SameLine(0, 5f * s.Scale);
         }
 
-        ImGui.TextColored(p.AccentPrimary, stack.IsHq ? $"{stack.ItemName} HQ" : stack.ItemName);
+        var displayName = stack.IsHq ? $"{stack.ItemName} HQ" : stack.ItemName;
+        if (stack.Quantity > 1 && (stack.Detail is null || !stack.Detail.Contains($"x{stack.Quantity}", StringComparison.Ordinal)))
+        {
+            displayName = $"{displayName} x{stack.Quantity}";
+        }
+
+        ImGui.TextColored(p.AccentPrimary, displayName);
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextSecondary, stack.SourceContainerName);
-        ImGui.SameLine(0, 6f * s.Scale);
-        MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, stack.DestinationContainerName ?? "—");
+        if (!string.IsNullOrWhiteSpace(stack.Detail))
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(p.TextMuted, $"· {stack.Detail}");
+        }
+        else if (!string.IsNullOrWhiteSpace(stack.DestinationContainerName))
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidIcon.DrawInline(FontAwesomeIcon.ArrowRight, p.TextSecondary, stack.DestinationContainerName);
+        }
     }
 }

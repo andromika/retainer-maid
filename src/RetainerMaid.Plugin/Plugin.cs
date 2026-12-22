@@ -75,6 +75,8 @@ public sealed class Plugin : IDalamudPlugin
     private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
     private readonly DalamudVendorAdapter _vendorAdapter;
     private readonly NpcSaleExecutionStateMachine _npcSaleStateMachine;
+    private readonly IGameItemActionService _itemActionService;
+    private readonly InventoryHeuristicEngine _inventoryHeuristics;
     private readonly AdvisoryService _advisoryService = new();
     private readonly UsageTrackingSettings _usageSettings = new();
     private readonly UsageTrackingService _usageTrackingService;
@@ -119,6 +121,12 @@ public sealed class Plugin : IDalamudPlugin
     private ExecutionRunRecord? _activeGuidedRun;
     private NpcSaleSession? _npcSaleSession;
     private int _priceFetchRunning;
+    private static readonly TimeSpan AutoPriceCheckInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan AutoPriceFailureBackoff = TimeSpan.FromMinutes(2);
+    private DateTimeOffset _lastAutoPriceCheckUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextAutoPriceAllowedUtc = DateTimeOffset.MinValue;
+    private string _priceAttemptScopeKey = string.Empty;
+    private readonly Dictionary<uint, DateTimeOffset> _lastPriceFetchAttemptUtc = new();
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -131,6 +139,7 @@ public sealed class Plugin : IDalamudPlugin
         IGameGui gameGui,
         IObjectTable objectTable,
         ITextureProvider textureProvider,
+        IChatGui chatGui,
         IFramework framework,
         IPluginLog pluginLog)
     {
@@ -192,6 +201,8 @@ public sealed class Plugin : IDalamudPlugin
             _npcSaleSettings,
             logSink);
         _usageTrackingService = new UsageTrackingService(_repository, _usageSettings);
+        _itemActionService = new DalamudItemActionService(chatGui, pluginLog);
+        _inventoryHeuristics = LoadInventoryHeuristics();
 
         _gridCallbacks = new InventoryGridCallbacks
         {
@@ -204,6 +215,9 @@ public sealed class Plugin : IDalamudPlugin
             OnSearchItem = HandleSearchItem,
             OnConfirmInvitationExpiry = HandleInvitationExpiry,
             ResolveCharacterName = ResolveCharacterName,
+            OnSetStacksMarked = HandleSetStacksMarked,
+            OnLinkItem = HandleLinkItem,
+            OnTryOnItem = HandleTryOnItem,
         };
 
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
@@ -238,7 +252,7 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerResetToProposal,
             HandleOrganizerRecalculateProposal,
             () => NavigateToSection(MaidNavSection.Execution),
-            _executionPlanStepsWindow.Open,
+            _executionPlanStepsWindow,
             TriggerScanOnFrameworkThread,
             _originalInventoryWindow,
             OpenOrganizationPreferences,
@@ -249,7 +263,7 @@ public sealed class Plugin : IDalamudPlugin
             _assetProvider,
             _metadataService,
             _organizerState,
-            LoadInventoryHeuristics(),
+            _inventoryHeuristics,
             _planningSettings,
             PersistAllSettings,
             SaveRetainerRolesAndRecompute);
@@ -277,7 +291,7 @@ public sealed class Plugin : IDalamudPlugin
             ResumeAutomatedExecution,
             EmergencyStopAutomatedExecution,
             ReconcileAutomatedExecution,
-            _executionPlanStepsWindow.Open);
+            _executionPlanStepsWindow);
 
         _sellingView = new SellingWindow(
             _themeManager,
@@ -626,6 +640,12 @@ public sealed class Plugin : IDalamudPlugin
                 _scanDebouncer.Debounce();
             }
         }
+
+        if ((now - _lastAutoPriceCheckUtc) >= AutoPriceCheckInterval)
+        {
+            _lastAutoPriceCheckUtc = now;
+            MaybeTriggerAutoPriceFetch(now);
+        }
     }
 
     private void OnLogin() => _scanDebouncer.Debounce();
@@ -642,6 +662,9 @@ public sealed class Plugin : IDalamudPlugin
         _latestOwnership = null;
         _latestDispositions = new Dictionary<string, DispositionDecision>();
         _latestPrices = new Dictionary<uint, MarketPriceEvaluation>();
+        _lastPriceFetchAttemptUtc.Clear();
+        _priceAttemptScopeKey = string.Empty;
+        _nextAutoPriceAllowedUtc = DateTimeOffset.MinValue;
         _latestAdvisories = [];
         _latestUsageProfiles = new Dictionary<uint, ItemUsageProfile>();
         _latestOverrides = new Dictionary<uint, UserItemOverride>();
@@ -879,6 +902,7 @@ public sealed class Plugin : IDalamudPlugin
         RecomputeDispositionsAndPlan(nowUtc, initialStackOverrides, initialLayoutOrder);
         _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
         RefreshAutomatedWindowView();
+        MaybeTriggerAutoPriceFetch(nowUtc);
     }
 
     private void RecomputePlanFromCurrentState()
@@ -1036,8 +1060,37 @@ public sealed class Plugin : IDalamudPlugin
 
     private void HandleSearchItem(uint itemId, bool isHq)
     {
-        _organizerState.SearchItem(itemId, isHq);
-        NavigateToSection(MaidNavSection.Organizer);
+        if (!_itemActionService.SearchItem(itemId, isHq))
+        {
+            _organizerState.SetFeedback("Unable to open the in-game item search.", isError: true);
+        }
+    }
+
+    private void HandleLinkItem(uint itemId, bool isHq)
+    {
+        var itemName = _metadataService.GetItemMetadata(itemId)?.Name;
+        if (!_itemActionService.EchoItemLink(itemId, isHq, itemName))
+        {
+            _organizerState.SetFeedback("Unable to echo the item link.", isError: true);
+        }
+    }
+
+    private void HandleTryOnItem(uint itemId, bool isHq)
+    {
+        if (!_itemActionService.TryOn(itemId, isHq))
+        {
+            _organizerState.SetFeedback("This item cannot be tried on.", isError: true);
+        }
+    }
+
+    private void HandleSetStacksMarked(IReadOnlyList<string> slotKeys, ItemMarkKind kind, bool marked)
+    {
+        var res = _desiredLayout.SetStacksMarked(slotKeys, kind, marked, DateTimeOffset.UtcNow);
+        _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
+        if (res.Accepted)
+        {
+            PublishPlanToAllViews();
+        }
     }
 
     private unsafe string? ResolveCharacterName(ulong contentId)
@@ -1490,7 +1543,7 @@ public sealed class Plugin : IDalamudPlugin
         var existing = _repository.LoadOverrides(_latestState.CharacterContentId);
         existing.TryGetValue(itemId, out var prev);
 
-        if (!isOffLimits && prev is not null && prev.ForcedDisposition is null && string.IsNullOrWhiteSpace(prev.PinnedContainerId) && string.IsNullOrWhiteSpace(prev.CustomTag) && string.IsNullOrWhiteSpace(prev.Note))
+        if (!isOffLimits && prev is not null && prev.ForcedDisposition is null && string.IsNullOrWhiteSpace(prev.PinnedContainerId) && string.IsNullOrWhiteSpace(prev.CustomTag) && string.IsNullOrWhiteSpace(prev.Note) && !prev.HasAnyMark)
         {
             _repository.DeleteOverride(_latestState.CharacterContentId, itemId);
         }
@@ -1504,6 +1557,9 @@ public sealed class Plugin : IDalamudPlugin
                 PinnedContainerId = prev?.PinnedContainerId,
                 CustomTag = prev?.CustomTag,
                 Note = prev?.Note,
+                MarkedForGcTurnIn = prev?.MarkedForGcTurnIn == true,
+                MarkedForNpcSale = prev?.MarkedForNpcSale == true,
+                MarkedForDesynth = prev?.MarkedForDesynth == true,
                 UpdatedAtUtc = DateTimeOffset.UtcNow,
             });
         }
@@ -1513,13 +1569,85 @@ public sealed class Plugin : IDalamudPlugin
 
     private void ExcludeFromNpcSale(uint itemId) => ToggleOffLimits(itemId, true);
 
-    private void TriggerPriceFetchAsync()
+    private void TriggerPriceFetchAsync() => TriggerPriceFetchAsync(forceRefresh: true);
+
+    private void MaybeTriggerAutoPriceFetch(DateTimeOffset nowUtc)
+    {
+        if (Volatile.Read(ref _priceFetchRunning) != 0 || nowUtc < _nextAutoPriceAllowedUtc)
+        {
+            return;
+        }
+
+        var state = _latestState;
+        if (state is null || state.CharacterContentId == 0 || string.IsNullOrWhiteSpace(state.HomeWorld))
+        {
+            return;
+        }
+
+        TriggerPriceFetchAsync(forceRefresh: false);
+    }
+
+    private void TriggerPriceFetchAsync(bool forceRefresh)
     {
         var state = _latestState;
         if (state is null || state.CharacterContentId == 0 || string.IsNullOrWhiteSpace(state.HomeWorld))
         {
-            _dashboardView.SetFetchingStatus(false, "Unavailable (no character/world)");
+            if (forceRefresh)
+            {
+                _dashboardView.SetFetchingStatus(false, "Unavailable (no character/world)");
+            }
             return;
+        }
+
+        var scopeKey = $"{state.CharacterContentId}:{state.HomeWorld}:{state.DataCenter}";
+        if (!string.Equals(_priceAttemptScopeKey, scopeKey, StringComparison.Ordinal))
+        {
+            _priceAttemptScopeKey = scopeKey;
+            _lastPriceFetchAttemptUtc.Clear();
+        }
+
+        var distinctIds = state.Containers
+            .SelectMany(c => c.Snapshot.Items)
+            .Where(i => ItemTradeability.CanSellOnMarket(i, _metadataService.GetItemMetadata(i.ItemId)))
+            .Select(i => i.ItemId)
+            .Distinct()
+            .ToList();
+
+        if (distinctIds.Count == 0)
+        {
+            return;
+        }
+
+        var nowCheck = DateTimeOffset.UtcNow;
+        var cacheTtl = MarketDataSettings.DefaultCacheTtl;
+        List<uint> idsToFetch;
+        if (forceRefresh)
+        {
+            idsToFetch = distinctIds;
+        }
+        else
+        {
+            idsToFetch = [];
+            foreach (var id in distinctIds)
+            {
+                if (_lastPriceFetchAttemptUtc.TryGetValue(id, out var lastAttempt) && (nowCheck - lastAttempt) < cacheTtl)
+                {
+                    continue;
+                }
+
+                var needsFetch = !_latestPrices.TryGetValue(id, out var eval)
+                    || eval.Reliability is MarketDataReliability.Missing or MarketDataReliability.Stale
+                    || (eval.Record is not null && (nowCheck - eval.Record.FetchedAtUtc) > cacheTtl);
+                if (needsFetch)
+                {
+                    idsToFetch.Add(id);
+                }
+            }
+
+            if (idsToFetch.Count == 0)
+            {
+                return;
+            }
         }
 
         if (Interlocked.CompareExchange(ref _priceFetchRunning, 1, 0) != 0)
@@ -1527,33 +1655,43 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var distinctIds = state.Containers
-            .SelectMany(c => c.Snapshot.Items)
-            .Select(i => i.ItemId)
-            .Distinct()
-            .ToList();
-
-        _dashboardView.SetFetchingStatus(true, $"Fetching {distinctIds.Count} items...");
+        _dashboardView.SetFetchingStatus(true, $"Fetching {idsToFetch.Count} items...");
 
         _ = Task.Run(async () =>
         {
             try
             {
                 var now = DateTimeOffset.UtcNow;
-                var prices = await _marketDataService.RefreshPricesAsync(
-                    distinctIds,
+                await _marketDataService.RefreshPricesAsync(
+                    idsToFetch,
                     _metadataService,
                     state.HomeWorld,
                     state.DataCenter,
                     now,
-                    forceRefresh: true,
+                    forceRefresh: forceRefresh,
                     _disposeCts.Token).ConfigureAwait(false);
+
+                var prices = _marketDataService.EvaluatePricesBatch(
+                    distinctIds,
+                    _metadataService,
+                    state.HomeWorld,
+                    state.DataCenter,
+                    now);
 
                 await _framework.RunOnFrameworkThread(() =>
                 {
+                    if (string.Equals(_priceAttemptScopeKey, scopeKey, StringComparison.Ordinal))
+                    {
+                        foreach (var id in idsToFetch)
+                        {
+                            _lastPriceFetchAttemptUtc[id] = now;
+                        }
+                    }
+
+                    _nextAutoPriceAllowedUtc = DateTimeOffset.MinValue;
                     _latestPrices = prices;
                     RecomputeDispositionsAndPlan(now);
-                    _dashboardView.SetFetchingStatus(false, $"Updated {now:HH:mm:ss} UTC");
+                    _dashboardView.SetFetchingStatus(false, $"Updated {now:HH:mm:ss} UTC (30m cache)");
                 }).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -1563,11 +1701,12 @@ public sealed class Plugin : IDalamudPlugin
             catch (Exception ex)
             {
                 _pluginLog.Error(ex, "Failed to refresh Universalis market prices.");
+                _nextAutoPriceAllowedUtc = DateTimeOffset.UtcNow + AutoPriceFailureBackoff;
                 if (!_disposeCts.IsCancellationRequested)
                 {
                     await _framework.RunOnFrameworkThread(() =>
                     {
-                        _dashboardView.SetFetchingStatus(false, "Fetch failed (see Dalamud log)");
+                        _dashboardView.SetFetchingStatus(false, "Fetch failed (retrying automatically)");
                     }).ConfigureAwait(false);
                 }
             }
@@ -1654,8 +1793,8 @@ public sealed class Plugin : IDalamudPlugin
             _marketSettings.AllowDataCenterFallback = loaded.AllowDataCenterFallback;
             _marketSettings.MaxBatchSize = Math.Clamp(loaded.MarketMaxBatchSize, 20, 100);
             _marketSettings.MaxRequestsPerSecond = Math.Clamp(loaded.MarketMaxRequestsPerSecond, 1, 8);
-            _marketSettings.HighVelocityCacheTtl = TimeSpan.FromHours(Math.Clamp(loaded.HighVelocityCacheHours, 1, 72));
-            _marketSettings.LowVelocityCacheTtl = TimeSpan.FromHours(Math.Clamp(loaded.LowVelocityCacheHours, 1, 168));
+            _marketSettings.HighVelocityCacheTtl = MarketDataSettings.DefaultCacheTtl;
+            _marketSettings.LowVelocityCacheTtl = MarketDataSettings.DefaultCacheTtl;
 
             _freshnessSettings.RetainerMaxAge = TimeSpan.FromHours(Math.Clamp(loaded.RetainerFreshnessHours, 1, 168));
             _freshnessSettings.SaddlebagMaxAge = _freshnessSettings.RetainerMaxAge;

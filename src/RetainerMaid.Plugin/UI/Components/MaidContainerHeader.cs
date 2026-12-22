@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Inventory;
 using RetainerMaid.Plugin.UI.Theme;
 using RetainerMaid.Plugin.UI.Windows;
 
@@ -75,13 +76,19 @@ public static class MaidContainerHeader
             ImGui.SameLine(0, 6f * s.Scale);
         }
 
-        var headerTitle = !string.IsNullOrWhiteSpace(container.RoleName)
-            ? $"{container.DisplayName} — {container.RoleName}"
-            : container.DisplayName;
+        ImGui.TextColored(titleColor, container.DisplayName);
+        var titleClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
 
-        ImGui.TextColored(titleColor, headerTitle);
+        if (!string.IsNullOrWhiteSpace(container.RoleName))
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            ImGui.TextColored(p.TextMuted, "•");
+            ImGui.SameLine(0, 6f * s.Scale);
+            ImGui.TextColored(p.TextMuted, container.RoleName);
+            titleClicked |= ImGui.IsItemClicked(ImGuiMouseButton.Left);
+        }
 
-        if (!isInsidePopOutWindow && !hasActiveDrag && ImGui.IsItemClicked(ImGuiMouseButton.Left))
+        if (!isInsidePopOutWindow && !hasActiveDrag && titleClicked)
         {
             toggleCollapse = true;
         }
@@ -96,11 +103,15 @@ public static class MaidContainerHeader
                 theme);
         }
 
-        ImGui.SameLine(0, 8f * s.Scale);
-        StatusIndicator.DrawBadge(
-            StatusIndicator.FromFreshness(container.Freshness),
-            theme,
-            tooltip: $"Snapshot freshness for {container.DisplayName}: {container.Freshness}");
+        // Fresh/Cached pills are hidden to keep retainer headers clean; only warn on stale or unknown snapshots.
+        if (container.Freshness is not (SnapshotFreshness.Fresh or SnapshotFreshness.Cached))
+        {
+            ImGui.SameLine(0, 8f * s.Scale);
+            StatusIndicator.DrawBadge(
+                StatusIndicator.FromFreshness(container.Freshness),
+                theme,
+                tooltip: $"Snapshot freshness for {container.DisplayName}: {container.Freshness}");
+        }
 
         if (!container.IsAvailable)
         {

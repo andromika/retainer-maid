@@ -6,6 +6,7 @@ using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
+using RetainerMaid.Core.Planning;
 using Xunit;
 
 namespace RetainerMaid.Core.Tests;
@@ -152,6 +153,49 @@ public sealed class DispositionServiceTests : IDisposable
         Assert.Equal(ItemDisposition.OffLimits, offLimitsDecision["player:inventory|Inventory1|0"].Action);
 
         _repository.DeleteOverride(charId, 11);
+        Assert.Empty(_repository.LoadOverrides(charId));
+    }
+
+    [Fact]
+    public void SqliteOverrides_PersistItemMarks_AndBundleRoundTripsThem()
+    {
+        const ulong charId = 4243;
+        var now = DateTimeOffset.UtcNow;
+
+        _repository.UpsertOverride(charId, new UserItemOverride
+        {
+            ItemId = 21,
+            MarkedForGcTurnIn = true,
+            MarkedForNpcSale = true,
+            UpdatedAtUtc = now,
+        });
+
+        var loaded = _repository.LoadOverrides(charId);
+        Assert.True(loaded[21].MarkedForGcTurnIn);
+        Assert.True(loaded[21].MarkedForNpcSale);
+        Assert.False(loaded[21].MarkedForDesynth);
+        Assert.True(loaded[21].HasAnyValue);
+
+        var updated = loaded[21].WithMark(ItemMarkKind.NpcSale, false, now.AddMinutes(1));
+        _repository.UpsertOverride(charId, updated);
+        loaded = _repository.LoadOverrides(charId);
+        Assert.True(loaded[21].MarkedForGcTurnIn);
+        Assert.False(loaded[21].MarkedForNpcSale);
+
+        var bundleService = new RetainerTemplateService();
+        var json = bundleService.ExportBundleJson(
+            new RuleSettings(),
+            new PlanningSettings(),
+            loaded);
+        var imported = bundleService.ImportBundleJson(json);
+        var importedOverride = Assert.Single(imported.Overrides);
+        Assert.True(importedOverride.MarkedForGcTurnIn);
+        Assert.False(importedOverride.MarkedForNpcSale);
+
+        var cleared = updated.WithMark(ItemMarkKind.GcTurnIn, false, now.AddMinutes(2));
+        Assert.False(cleared.HasAnyValue);
+
+        _repository.DeleteOverride(charId, 21);
         Assert.Empty(_repository.LoadOverrides(charId));
     }
 

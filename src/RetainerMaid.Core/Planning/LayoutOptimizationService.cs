@@ -667,12 +667,20 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     : projectedInTarget;
                 var capLimit = isPinned ? targetMeta.Capacity : targetMeta.EffectiveCapacity;
 
+                var isDirectPinTarget = isPinned && string.Equals(candidateId, item.PinnedContainerId, StringComparison.Ordinal);
+                var targetUsedCheck = isDirectPinTarget ? plannedSlotsUsed[candidateId] : projectedInTarget;
+                var targetRegularCheck = isDirectPinTarget
+                    ? (targetMeta.Type == ContainerType.PlayerInventory
+                        ? plannedSlotsUsed[candidateId] - plannedImmediateSaleSlots[candidateId]
+                        : plannedSlotsUsed[candidateId])
+                    : projectedRegularInTarget;
+
                 if (targetMeta.Type == ContainerType.PlayerInventory && !isPinned && projectedRegularInTarget >= targetMeta.EffectiveCapacity)
                 {
                     continue;
                 }
 
-                if (!isSame && (projectedRegularInTarget >= capLimit || projectedInTarget >= targetMeta.Capacity))
+                if (!isSame && (targetRegularCheck >= capLimit || targetUsedCheck >= targetMeta.Capacity))
                 {
                     continue;
                 }

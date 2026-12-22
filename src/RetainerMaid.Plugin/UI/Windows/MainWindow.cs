@@ -184,7 +184,12 @@ public sealed class MainWindow : Window
 
                     ImGui.SameLine();
 
-                    using (var content = ImRaii.Child("##MaidContentArea", new Vector2(0, 0), false))
+                    // The Organizer manages its own scroll region (the cabinet) and should
+                    // never expose an outer scrollbar when its fixed footer is laid out.
+                    var contentFlags = _activeSection == MaidNavSection.Organizer
+                        ? ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse
+                        : ImGuiWindowFlags.None;
+                    using (var content = ImRaii.Child("##MaidContentArea", new Vector2(0, 0), false, contentFlags))
                     {
                         if (content)
                         {

@@ -2,6 +2,8 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Planning;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
 using RetainerMaid.Plugin.UI.Windows;
@@ -19,6 +21,9 @@ public sealed class InventoryGridCallbacks
     public required Action<uint, bool> OnSearchItem { get; init; }
     public Action<string, bool>? OnConfirmInvitationExpiry { get; init; }
     public Func<ulong, string?>? ResolveCharacterName { get; init; }
+    public Action<IReadOnlyList<string>, ItemMarkKind, bool>? OnSetStacksMarked { get; init; }
+    public Action<uint, bool>? OnLinkItem { get; init; }
+    public Action<uint, bool>? OnTryOnItem { get; init; }
 }
 
 /// <summary>
@@ -67,6 +72,7 @@ public static class InventoryItemCell
             var io = ImGui.GetIO();
             if (!isEmpty)
             {
+                organizerState.IsBoxSelectCandidate = false;
                 if (!io.KeyCtrl && !io.KeyShift && isSelected && organizerState.SelectedSlotKeys.Count > 1)
                 {
                     // Keep multi-selection intact on mouse-down so dragging moves the whole batch;
@@ -209,6 +215,11 @@ public static class InventoryItemCell
             if (!isOutgoingGhost)
                 DrawTopRightStateMarker(drawList, cell, pos, max, s.Scale, alpha,
                     organizerState.ViewMode != OrganizerViewMode.Diff || cell.IsDiffMoved);
+
+            if (!isOutgoingGhost && cell.StackOverride is { HasAnyMark: true } markOverride)
+            {
+                DrawItemMarkMarkers(drawList, markOverride, pos, max, s.Scale, alpha);
+            }
 
             // 6. Stack quantity overlay at bottom-right
             if (cell.DisplayQuantity > 1 || cell.IsConsolidated)
@@ -385,6 +396,47 @@ public static class InventoryItemCell
         }
     }
 
+    private static void DrawItemMarkMarkers(
+        ImDrawListPtr drawList,
+        StackLayoutOverride stackOverride,
+        Vector2 pos,
+        Vector2 max,
+        float scale,
+        float alpha)
+    {
+        var marks = new List<(FontAwesomeIcon Icon, Vector4 Color)>(3);
+        if (stackOverride.MarkedForGcTurnIn)
+        {
+            marks.Add((FontAwesomeIcon.Gift, MaidColors.Gold));
+        }
+        if (stackOverride.MarkedForNpcSale)
+        {
+            marks.Add((FontAwesomeIcon.Coins, MaidColors.DiffNpcSale));
+        }
+        if (stackOverride.MarkedForDesynth)
+        {
+            marks.Add((FontAwesomeIcon.Hammer, MaidColors.Lavender));
+        }
+
+        if (marks.Count == 0)
+        {
+            return;
+        }
+
+        var badgeSize = MathF.Max(8f, 10f * scale);
+        var gap = 1.5f * scale;
+        var startX = pos.X + (2.5f * scale);
+        var y = max.Y - badgeSize - (2f * scale);
+        for (var i = 0; i < marks.Count; i++)
+        {
+            var badgeMin = new Vector2(startX + (i * (badgeSize + gap)), y);
+            var badgeMax = badgeMin + new Vector2(badgeSize, badgeSize);
+            drawList.AddRectFilled(badgeMin, badgeMax, MaidColors.ToU32(new Vector4(0.08f, 0.08f, 0.11f, 0.88f * alpha)), 2f);
+            drawList.AddRect(badgeMin, badgeMax, MaidColors.ToU32(MaidColors.WithAlpha(marks[i].Color, 0.9f * alpha)), 2f, ImDrawFlags.None, 1f);
+            MaidIcon.DrawAt(drawList, badgeMin + new Vector2(1.5f * scale, 0.5f * scale), marks[i].Icon, MaidColors.WithAlpha(marks[i].Color, alpha));
+        }
+    }
+
     private static void DrawCellContextMenu(
         ContainerGridViewModel container,
         InventoryCellViewModel cell,
@@ -412,19 +464,21 @@ public static class InventoryItemCell
         ImGui.TextDisabled(batchLabel);
         ImGui.Separator();
 
-        if (!cell.IsProtected && !cell.IsLocked && !container.IsReadOnlyType && container.IsAvailable)
+        var movableKeys = organizerState.GetMovableBatchForCell(cell);
+        if (movableKeys.Count > 0 && editableTargets.Count > 0)
         {
-            using var moveMenu = ImRaii.Menu($"Move {batchLabel} to Compartment");
+            var moveLabel = movableKeys.Count > 1 ? $"{movableKeys.Count} Selected Stacks" : itemName;
+            using var moveMenu = ImRaii.Menu($"Move {moveLabel} to Compartment");
             if (moveMenu)
             {
                 foreach (var target in editableTargets)
                 {
                     var label = !string.IsNullOrWhiteSpace(target.RoleName)
-                        ? $"{target.DisplayName} — {target.RoleName} ({target.PlannedOccupiedSlots}/{target.Capacity})"
-                        : $"{target.DisplayName} ({target.PlannedOccupiedSlots}/{target.Capacity})";
+                        ? $"{target.DisplayName} — {target.RoleName} ({target.PlannedOccupiedSlots}/{target.Capacity})###move_{target.ContainerId}"
+                        : $"{target.DisplayName} ({target.PlannedOccupiedSlots}/{target.Capacity})###move_{target.ContainerId}";
                     if (ImGui.MenuItem(label))
                     {
-                        callbacks.OnDropStacks(targetKeys, target.ContainerId, null);
+                        callbacks.OnDropStacks(movableKeys, target.ContainerId, null);
                     }
                 }
             }
@@ -439,7 +493,7 @@ public static class InventoryItemCell
             }
         }
 
-        if (cell.StackOverride is not null && ImGui.MenuItem("Return stack to original inventory list"))
+        if (!string.IsNullOrWhiteSpace(cell.StackOverride?.TargetContainerId) && ImGui.MenuItem("Return stack to original inventory list"))
         {
             callbacks.OnRevertStacks(targetKeys);
         }
@@ -452,6 +506,78 @@ public static class InventoryItemCell
             {
                 callbacks.OnSetStacksProtected(targetKeys, !isProtected);
             }
+        }
+
+        ImGui.Separator();
+
+        using (var selectAllMenu = ImRaii.Menu("Select all"))
+        {
+            if (selectAllMenu)
+            {
+                var uiCategory = !string.IsNullOrWhiteSpace(cell.Metadata?.UiCategoryName)
+                    ? cell.Metadata!.UiCategoryName
+                    : "Uncategorized";
+                if (ImGui.MenuItem($"Same UI category ({uiCategory})"))
+                {
+                    var count = organizerState.SelectAllSameUiCategory(cell);
+                    organizerState.SetFeedback(
+                        count > 0 ? $"Selected {count} stack(s) in UI category '{uiCategory}'." : "No other stacks found in this UI category.",
+                        isError: count == 0);
+                }
+
+                if (cell.Supercategory != ItemSupercategory.None)
+                {
+                    var superLabel = ItemSupercategoryResolver.DisplayName(cell.Supercategory);
+                    if (ImGui.MenuItem($"Same supercategory ({superLabel})"))
+                    {
+                        var count = organizerState.SelectAllSameSupercategory(cell);
+                        organizerState.SetFeedback(
+                            count > 0 ? $"Selected {count} stack(s) in '{superLabel}'." : $"No stacks found in '{superLabel}'.",
+                            isError: count == 0);
+                    }
+                }
+
+                if (ImGui.MenuItem("Occurrences of this same item in all bags"))
+                {
+                    var count = organizerState.SelectAllSameItemOccurrences(cell);
+                    organizerState.SetFeedback(
+                        count > 0 ? $"Selected {count} stack(s) of {itemName} across all bags." : $"No occurrences of {itemName} found.",
+                        isError: count == 0);
+                }
+            }
+        }
+
+        if (callbacks.OnSetStacksMarked is not null)
+        {
+            var isGcMarked = cell.StackOverride?.IsMarked(ItemMarkKind.GcTurnIn) == true;
+            if (ImGui.MenuItem("Mark for GC Turn in", "", isGcMarked))
+            {
+                callbacks.OnSetStacksMarked(targetKeys, ItemMarkKind.GcTurnIn, !isGcMarked);
+            }
+
+            var isNpcSaleMarked = cell.StackOverride?.IsMarked(ItemMarkKind.NpcSale) == true;
+            if (ImGui.MenuItem("Mark for NPC sale", "", isNpcSaleMarked))
+            {
+                callbacks.OnSetStacksMarked(targetKeys, ItemMarkKind.NpcSale, !isNpcSaleMarked);
+            }
+
+            var isDesynthMarked = cell.StackOverride?.IsMarked(ItemMarkKind.Desynth) == true;
+            if (ImGui.MenuItem("Mark for Desynth", "", isDesynthMarked))
+            {
+                callbacks.OnSetStacksMarked(targetKeys, ItemMarkKind.Desynth, !isDesynthMarked);
+            }
+        }
+
+        if (callbacks.OnLinkItem is not null && ImGui.MenuItem("Link"))
+        {
+            callbacks.OnLinkItem(cell.Stack.ItemId, cell.Stack.IsHq);
+        }
+
+        if (callbacks.OnTryOnItem is not null
+            && ItemSupercategoryResolver.CanTryOn(cell.Metadata)
+            && ImGui.MenuItem("Try on"))
+        {
+            callbacks.OnTryOnItem(cell.Stack.ItemId, cell.Stack.IsHq);
         }
 
         if (ImGui.MenuItem("Search item"))

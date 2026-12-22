@@ -105,9 +105,7 @@ public sealed class ContainerWindow : Window
                 return;
             }
 
-            var editableTargets = _organizerState.GetContainers()
-                .Where(c => c.IsEditable)
-                .ToList();
+            var editableTargets = _organizerState.GetMoveTargets();
 
             _organizerState.BeginBoxSelectFrame();
             InventoryGrid.DrawContainerCompartment(

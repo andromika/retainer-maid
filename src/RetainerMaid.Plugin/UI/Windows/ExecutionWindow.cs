@@ -47,9 +47,10 @@ public sealed class ExecutionWindow
     private readonly Action _onResumeAutomated;
     private readonly Action _onEmergencyStopAutomated;
     private readonly Action _onReconcileAutomated;
-    private readonly Action _onShowExecutionSteps;
+    private readonly ExecutionPlanStepsWindow _executionPlanSteps;
 
     private ExecutionWorkOrderMode _selectedMode = ExecutionWorkOrderMode.DryRun;
+    private bool _showExecutionStepsPane;
     private CharacterInventoryState? _state;
     private ReorganizationPlan? _plan;
 
@@ -85,7 +86,7 @@ public sealed class ExecutionWindow
         Action onResumeAutomated,
         Action onEmergencyStopAutomated,
         Action onReconcileAutomated,
-        Action onShowExecutionSteps)
+        ExecutionPlanStepsWindow executionPlanSteps)
     {
         _themeManager = themeManager;
         _assets = assets;
@@ -102,7 +103,7 @@ public sealed class ExecutionWindow
         _onResumeAutomated = onResumeAutomated;
         _onEmergencyStopAutomated = onEmergencyStopAutomated;
         _onReconcileAutomated = onReconcileAutomated;
-        _onShowExecutionSteps = onShowExecutionSteps;
+        _executionPlanSteps = executionPlanSteps;
     }
 
     public ExecutionWorkOrderMode SelectedMode
@@ -177,6 +178,45 @@ public sealed class ExecutionWindow
         DrawPreconditionsSummary(theme);
         ImGui.Spacing();
 
+        if (_showExecutionStepsPane)
+        {
+            var availRegion = ImGui.GetContentRegionAvail();
+            var tableChrome = (s.CellPadding.Y * 2f) + (2f * s.Scale);
+            var splitHeight = MathF.Max(140f * s.Scale, availRegion.Y - tableChrome);
+            if (ImGui.BeginTable("##ExecutionWithSteps", 2, ImGuiTableFlags.Resizable | ImGuiTableFlags.BordersInnerV))
+            {
+                var rightWidth = MathF.Min(
+                    400f * s.Scale,
+                    MathF.Max(260f * s.Scale, availRegion.X * 0.40f));
+                ImGui.TableSetupColumn("##ExecMainCol", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+                ImGui.TableSetupColumn("##ExecStepsCol", ImGuiTableColumnFlags.WidthFixed, rightWidth);
+
+                ImGui.TableNextColumn();
+                using (var mainScroll = ImRaii.Child("##ExecutionMainScroll", new Vector2(0, splitHeight), false))
+                {
+                    if (mainScroll)
+                    {
+                        DrawSelectedModeView(theme);
+                    }
+                }
+
+                ImGui.TableNextColumn();
+                _executionPlanSteps.DrawPane(splitHeight, () => _showExecutionStepsPane = false);
+
+                ImGui.EndTable();
+            }
+        }
+        else
+        {
+            DrawSelectedModeView(theme);
+        }
+
+        _ = p;
+        _ = s;
+    }
+
+    private void DrawSelectedModeView(MaidTheme theme)
+    {
         switch (_selectedMode)
         {
             case ExecutionWorkOrderMode.DryRun:
@@ -189,9 +229,6 @@ public sealed class ExecutionWindow
                 DrawAutomatedView(theme);
                 break;
         }
-
-        _ = p;
-        _ = s;
     }
 
     private void DrawTopModeHeader(MaidTheme theme)
@@ -289,9 +326,9 @@ public sealed class ExecutionWindow
             p.TextSecondary,
             $"Operations: {plan.MoveGraph.Operations.Count}   |   Retainers to Visit: {plan.MoveGraph.RetainersToVisit.Count}   |   Staging: {plan.MoveGraph.PeakStagingSlotsUsed}/{plan.MoveGraph.InitialFreePlayerSlots} free player slots   |   Warnings: {plan.Validation.Warnings.Count}");
         ImGui.SameLine();
-        if (MaidButton.Small(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "execShowMacroSteps"))
+        if (MaidButton.Small(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, active: _showExecutionStepsPane, id: "execShowMacroSteps"))
         {
-            _onShowExecutionSteps();
+            _showExecutionStepsPane = !_showExecutionStepsPane;
         }
 
         if (!isValid)
