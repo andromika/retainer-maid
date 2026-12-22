@@ -120,8 +120,7 @@ public sealed class PlanValidationService : IPlanValidationService
 
             foreach (var op in moveGraph.Operations.OrderBy(o => o.WaveIndex))
             {
-                if (op.Kind == MoveOperationKind.ConsolidateMerge
-                    && string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal))
+                if (op.Kind == MoveOperationKind.ConsolidateMerge)
                 {
                     occupied[op.SourceContainerId] = Math.Max(0, occupied.GetValueOrDefault(op.SourceContainerId) - 1);
                     continue;

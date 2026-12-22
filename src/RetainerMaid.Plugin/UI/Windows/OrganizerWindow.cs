@@ -47,6 +47,7 @@ public sealed class OrganizerWindow
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
     private readonly Action _onNavigateToExecution;
+    private readonly Action _onShowExecutionSteps;
     private readonly Action _onScanRequested;
     private readonly Action _openOriginals;
     private readonly Action _publishDraft;
@@ -67,6 +68,7 @@ public sealed class OrganizerWindow
         Action onResetToProposal,
         Action onRecalculatePlan,
         Action onNavigateToExecution,
+        Action onShowExecutionSteps,
         Action onScanRequested,
         Action openOriginals,
         Action openWizard,
@@ -83,6 +85,7 @@ public sealed class OrganizerWindow
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
         _onNavigateToExecution = onNavigateToExecution;
+        _onShowExecutionSteps = onShowExecutionSteps;
         _onScanRequested = onScanRequested;
         _openOriginals = openOriginals;
         _openWizard = openWizard;
@@ -846,6 +849,15 @@ public sealed class OrganizerWindow
             if (MaidButton.Neutral(FontAwesomeIcon.Sync, _organizerState.IsOrganizing ? "Organizing..." : "Organize Intelligently", theme, id: "recalculatePlan"))
             {
                 _onRecalculatePlan();
+            }
+        }
+
+        ImGui.SameLine(0, 6f * s.Scale);
+        using (ImRaii.Disabled(!plan.IsComplete))
+        {
+            if (MaidButton.Secondary(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "showExecutionSteps"))
+            {
+                _onShowExecutionSteps();
             }
         }
 

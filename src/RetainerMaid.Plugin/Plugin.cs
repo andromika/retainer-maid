@@ -87,6 +87,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ThemeManager _themeManager;
     private readonly MaidAssetProvider _assetProvider;
     private readonly OrganizerState _organizerState = new();
+    private readonly IGameUiStepHighlightService _stepHighlightService;
 
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardView;
@@ -100,6 +101,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly Dictionary<string, ContainerWindow> _popOutWindows = new(StringComparer.Ordinal);
     private readonly OriginalInventoryWindow _originalInventoryWindow;
     private readonly PlannerWizardWindow _plannerWizardWindow;
+    private readonly ExecutionPlanStepsWindow _executionPlanStepsWindow;
     private readonly InventoryGridCallbacks _gridCallbacks;
 
     private readonly IDebouncer _scanDebouncer;
@@ -208,6 +210,8 @@ public sealed class Plugin : IDalamudPlugin
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
         _originalInventoryWindow = new OriginalInventoryWindow(_themeManager, _organizerState, _assetProvider, _gridCallbacks);
         _plannerWizardWindow = new PlannerWizardWindow(_themeManager, _desiredLayout, _organizerState, PublishPlannerDraft);
+        _stepHighlightService = new GameUiStepHighlightService(gameGui, _pluginLog);
+        _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
         _dashboardView = new DashboardWindow(
             _themeManager,
@@ -230,6 +234,7 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerResetToProposal,
             HandleOrganizerRecalculateProposal,
             () => NavigateToSection(MaidNavSection.Execution),
+            _executionPlanStepsWindow.Open,
             TriggerScanOnFrameworkThread,
             () => _originalInventoryWindow.IsOpen = true,
             _plannerWizardWindow.Open,
@@ -267,7 +272,8 @@ public sealed class Plugin : IDalamudPlugin
             StartAutomatedExecution,
             ResumeAutomatedExecution,
             EmergencyStopAutomatedExecution,
-            ReconcileAutomatedExecution);
+            ReconcileAutomatedExecution,
+            _executionPlanStepsWindow.Open);
 
         _sellingView = new SellingWindow(
             _themeManager,
@@ -320,6 +326,7 @@ public sealed class Plugin : IDalamudPlugin
         _windowSystem.AddWindow(_mainWindow);
         _windowSystem.AddWindow(_originalInventoryWindow);
         _windowSystem.AddWindow(_plannerWizardWindow);
+        _windowSystem.AddWindow(_executionPlanStepsWindow);
 
         _scanDebouncer = _framework.CreateDebouncer(TimeSpan.FromMilliseconds(350), PerformScan);
 
@@ -380,6 +387,7 @@ public sealed class Plugin : IDalamudPlugin
         _commandManager.RemoveHandler(AliasCommand);
 
         _scanDebouncer.Dispose();
+        _stepHighlightService.Clear();
         _windowSystem.RemoveAllWindows();
         _popOutWindows.Clear();
         _assetProvider.Dispose();
@@ -503,6 +511,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void DrawUi()
     {
+        _stepHighlightService.DrawOverlay();
         _windowSystem.Draw();
         MaidDragPreview.Draw(_themeManager.Current, _assetProvider, _organizerState);
         ProcessPendingDrop();

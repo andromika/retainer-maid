@@ -190,6 +190,36 @@ public sealed class MoveOperation
     public string Reason { get; init; } = string.Empty;
 }
 
+public sealed class MoveGraphBlockedTransfer
+{
+    public required string SourceContainerId { get; init; }
+    public required string SourceContainerName { get; init; }
+    public required string DestinationContainerId { get; init; }
+    public required string DestinationContainerName { get; init; }
+    public required int ItemCount { get; init; }
+    public required bool IsStagedInPlayer { get; init; }
+}
+
+public sealed class MoveGraphContainerFillSnapshot
+{
+    public required string ContainerId { get; init; }
+    public required string ContainerName { get; init; }
+    public required int OccupiedSlots { get; init; }
+    public required int Capacity { get; init; }
+    public int FreeSlots => Math.Max(0, Capacity - OccupiedSlots);
+}
+
+public sealed class MoveGraphDeadlockInfo
+{
+    public required int StalledAtWaveIndex { get; init; }
+    public required int CompletedOperationCount { get; init; }
+    public required int PlayerFreeSlotsAtDeadlock { get; init; }
+    public required int PlayerStagedItemsAtDeadlock { get; init; }
+    public required string Reason { get; init; }
+    public IReadOnlyList<MoveGraphBlockedTransfer> BlockedTransfers { get; init; } = [];
+    public IReadOnlyList<MoveGraphContainerFillSnapshot> InvolvedContainers { get; init; } = [];
+}
+
 public sealed class MoveGraph
 {
     public IReadOnlyList<MoveOperation> Operations { get; init; } = [];
@@ -198,6 +228,7 @@ public sealed class MoveGraph
     public int PeakStagingSlotsUsed { get; init; }
     public bool IsFeasible { get; init; }
     public string? InfeasibilityReason { get; init; }
+    public MoveGraphDeadlockInfo? Deadlock { get; init; }
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }
 

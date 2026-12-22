@@ -47,6 +47,7 @@ public sealed class ExecutionWindow
     private readonly Action _onResumeAutomated;
     private readonly Action _onEmergencyStopAutomated;
     private readonly Action _onReconcileAutomated;
+    private readonly Action _onShowExecutionSteps;
 
     private ExecutionWorkOrderMode _selectedMode = ExecutionWorkOrderMode.DryRun;
     private CharacterInventoryState? _state;
@@ -83,7 +84,8 @@ public sealed class ExecutionWindow
         Action onStartAutomated,
         Action onResumeAutomated,
         Action onEmergencyStopAutomated,
-        Action onReconcileAutomated)
+        Action onReconcileAutomated,
+        Action onShowExecutionSteps)
     {
         _themeManager = themeManager;
         _assets = assets;
@@ -100,6 +102,7 @@ public sealed class ExecutionWindow
         _onResumeAutomated = onResumeAutomated;
         _onEmergencyStopAutomated = onEmergencyStopAutomated;
         _onReconcileAutomated = onReconcileAutomated;
+        _onShowExecutionSteps = onShowExecutionSteps;
     }
 
     public ExecutionWorkOrderMode SelectedMode
@@ -285,6 +288,11 @@ public sealed class ExecutionWindow
         ImGui.TextColored(
             p.TextSecondary,
             $"Operations: {plan.MoveGraph.Operations.Count}   |   Retainers to Visit: {plan.MoveGraph.RetainersToVisit.Count}   |   Staging: {plan.MoveGraph.PeakStagingSlotsUsed}/{plan.MoveGraph.InitialFreePlayerSlots} free player slots   |   Warnings: {plan.Validation.Warnings.Count}");
+        ImGui.SameLine();
+        if (MaidButton.Small(FontAwesomeIcon.ListOl, "Show Execution Plan Steps", theme, id: "execShowMacroSteps"))
+        {
+            _onShowExecutionSteps();
+        }
 
         if (!isValid)
         {
