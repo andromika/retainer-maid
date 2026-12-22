@@ -140,7 +140,7 @@ public sealed class AutomatedExecutionStateMachine
             _latestSnapshots[c.Snapshot.ContainerId] = c.Snapshot;
         }
 
-        _desiredQuantities = ComputeDesiredQuantities(baselineState, plan);
+        _desiredQuantities = ExecutionPlanReconciler.ComputeDesiredQuantities(baselineState, plan);
         MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(baselineState, plan.MoveGraph);
         CurrentPass = 1;
 
@@ -970,49 +970,6 @@ public sealed class AutomatedExecutionStateMachine
         return snap;
     }
 
-    private static Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int> ComputeDesiredQuantities(
-        CharacterInventoryState baselineState,
-        ReorganizationPlan plan)
-    {
-        var desired = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
-
-        if (plan.Layout.Placements.Count > 0)
-        {
-            foreach (var p in plan.Layout.Placements)
-            {
-                var key = (p.TargetContainerId, p.OriginalStack.ItemId, NormalizeIdentity(p.OriginalStack));
-                desired[key] = desired.GetValueOrDefault(key) + p.PlannedQuantity;
-            }
-            return desired;
-        }
-
-        // Fallback when plan.Layout.Placements is empty (e.g., synthetic MoveGraph):
-        // start from baselineState quantities and apply MoveGraph.Operations.
-        foreach (var c in baselineState.Containers)
-        {
-            foreach (var item in c.Snapshot.Items)
-            {
-                var key = (c.Snapshot.ContainerId, item.ItemId, NormalizeIdentity(item));
-                desired[key] = desired.GetValueOrDefault(key) + item.Quantity;
-            }
-        }
-
-        foreach (var op in plan.MoveGraph.Operations)
-        {
-            if (string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var srcKey = (op.SourceContainerId, op.ItemId, op.IdentityKey);
-            var dstKey = (op.DestinationContainerId, op.ItemId, op.IdentityKey);
-            desired[srcKey] = Math.Max(0, desired.GetValueOrDefault(srcKey) - op.Quantity);
-            desired[dstKey] = desired.GetValueOrDefault(dstKey) + op.Quantity;
-        }
-
-        return desired;
-    }
-
     private CharacterInventoryState BuildCurrentStateSnapshot(DateTimeOffset nowUtc)
     {
         var containers = new List<ContainerStateEntry>();
@@ -1052,7 +1009,6 @@ public sealed class AutomatedExecutionStateMachine
             return false;
         }
 
-        // Supersede remaining pending entries in the current queue with the newly recalculated minimal graph.
         foreach (var oldPending in _queue.Where(e => e.Status == OperationJournalStatus.Pending).ToList())
         {
             oldPending.Status = OperationJournalStatus.Reconciled;
@@ -1166,144 +1122,13 @@ public sealed class AutomatedExecutionStateMachine
         }
 
         var currentState = BuildCurrentStateSnapshot(nowUtc);
-        var movableContainerIds = currentState.Containers
-            .Where(c => c.Snapshot.IsAvailable
-                && c.Snapshot.Type is ContainerType.PlayerInventory
-                    or ContainerType.Retainer
-                    or ContainerType.Saddlebag
-                    or ContainerType.PremiumSaddlebag
-                    or ContainerType.ArmouryChest)
-            .Select(c => c.Snapshot.ContainerId)
-            .ToHashSet(StringComparer.Ordinal);
-
-        // Compute actual quantities per (ContainerId, ItemId, IdentityKey) across movable containers.
-        var actualQuantities = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
-        foreach (var c in currentState.Containers)
-        {
-            if (!movableContainerIds.Contains(c.Snapshot.ContainerId))
-            {
-                continue;
-            }
-
-            foreach (var item in c.Snapshot.Items)
-            {
-                var key = (c.Snapshot.ContainerId, item.ItemId, NormalizeIdentity(item));
-                actualQuantities[key] = actualQuantities.GetValueOrDefault(key) + item.Quantity;
-            }
-        }
-
-        // Compute deficits per (ItemId, IdentityKey) -> list of (ContainerId, NeededQty).
-        var deficitsByItem = new Dictionary<(uint ItemId, string IdentityKey), List<(string ContainerId, int Needed)>>();
-        foreach (var kvp in _desiredQuantities)
-        {
-            var (cid, itemId, idKey) = kvp.Key;
-            if (!movableContainerIds.Contains(cid))
-            {
-                continue;
-            }
-
-            var actual = actualQuantities.GetValueOrDefault(kvp.Key);
-            var deficit = kvp.Value - actual;
-            if (deficit > 0)
-            {
-                var itemKey = (itemId, idKey);
-                if (!deficitsByItem.TryGetValue(itemKey, out var list))
-                {
-                    list = [];
-                    deficitsByItem[itemKey] = list;
-                }
-                list.Add((cid, deficit));
-            }
-        }
-
-        if (deficitsByItem.Count == 0)
-        {
-            return (currentState, null);
-        }
-
-        // Build placements by matching surplus stacks to deficit containers (contents matter, slot order does not).
-        var placements = new List<PlannedItemPlacement>();
-        var surplusRemaining = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
-        foreach (var kvp in actualQuantities)
-        {
-            var surplus = kvp.Value - _desiredQuantities.GetValueOrDefault(kvp.Key);
-            if (surplus > 0)
-            {
-                surplusRemaining[kvp.Key] = surplus;
-            }
-        }
-
-        var movedCount = 0;
-        foreach (var c in currentState.Containers)
-        {
-            var cid = c.Snapshot.ContainerId;
-            foreach (var stack in c.Snapshot.Items)
-            {
-                var idKey = NormalizeIdentity(stack);
-                var containerItemKey = (cid, stack.ItemId, idKey);
-                var slotKey = OwnershipAssessment.MakeSlotKey(cid, stack.SubContainerKey, stack.SlotIndex);
-                var isProtected = _protectedSlotKeys.Contains(slotKey);
-                var isExcluded = respectExclusions && _excludedInCurrentPass.Contains(containerItemKey);
-
-                string targetCid = cid;
-                var moved = false;
-
-                if (!isProtected
-                    && !isExcluded
-                    && movableContainerIds.Contains(cid)
-                    && surplusRemaining.GetValueOrDefault(containerItemKey) >= stack.Quantity
-                    && deficitsByItem.TryGetValue((stack.ItemId, idKey), out var deficits))
-                {
-                    var matchIdx = deficits.FindIndex(d => d.Needed >= stack.Quantity);
-                    if (matchIdx >= 0)
-                    {
-                        var match = deficits[matchIdx];
-                        targetCid = match.ContainerId;
-                        moved = !string.Equals(targetCid, cid, StringComparison.Ordinal);
-                        if (moved)
-                        {
-                            surplusRemaining[containerItemKey] -= stack.Quantity;
-                            var remNeed = match.Needed - stack.Quantity;
-                            if (remNeed > 0)
-                            {
-                                deficits[matchIdx] = (match.ContainerId, remNeed);
-                            }
-                            else
-                            {
-                                deficits.RemoveAt(matchIdx);
-                            }
-                            movedCount++;
-                        }
-                    }
-                }
-
-                placements.Add(new PlannedItemPlacement
-                {
-                    OriginalStack = stack,
-                    SourceContainerId = cid,
-                    TargetContainerId = targetCid,
-                    PlannedQuantity = stack.Quantity,
-                    ChangeKind = moved ? PlannedChangeKind.Moved : (isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged),
-                    IsProtected = isProtected,
-                    Reason = moved ? "Recalculated move to match planned container contents." : "Already in target container.",
-                });
-            }
-        }
-
-        if (movedCount == 0)
-        {
-            return (currentState, null);
-        }
-
-        var layout = new ProposedLayout
-        {
-            CharacterContentId = currentState.CharacterContentId,
-            GeneratedAtUtc = nowUtc,
-            Placements = placements,
-            PhysicalMoveCount = movedCount,
-        };
-
-        var graph = new MoveGraphService().BuildMoveGraph(currentState, layout, _metadataService);
+        var graph = ExecutionPlanReconciler.BuildRemainingMoveGraph(
+            currentState,
+            _desiredQuantities,
+            _protectedSlotKeys,
+            _metadataService,
+            nowUtc,
+            respectExclusions ? _excludedInCurrentPass : null);
         return (currentState, graph);
     }
 

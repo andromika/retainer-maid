@@ -1514,7 +1514,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         _activeGuidedRun = _executionCoordinator.StartGuidedRun(_latestState, _latestPlan, now);
-        _guidedSession = new GuidedExecutionSession(_latestState, _latestPlan, _activeGuidedRun, _repository);
+        _guidedSession = new GuidedExecutionSession(_latestState, _latestPlan, _activeGuidedRun, _repository, _metadataService);
         _guidedHighlightEnabled = true;
         _guidedInventoryDirty = false;
         _lastGuidedTickUtc = now;

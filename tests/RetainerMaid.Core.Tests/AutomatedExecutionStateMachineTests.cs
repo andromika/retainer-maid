@@ -1162,6 +1162,62 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
+    public void MoveGraphService_MinimizeMovesByContent_CancelsReciprocalAndShortCircuitsTransitiveChains()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Identical Ore", StackSize = 999 },
+            [20] = new() { ItemId = 20, Name = "Chain Herb", StackSize = 999 },
+        });
+
+        var oreR1 = new ItemStack { ContainerId = "retainer:1", SubContainerKey = "RetainerPage1", SlotIndex = 0, ItemId = 10, Quantity = 5, IdentityKey = "stack:10:0", CapturedAtUtc = now };
+        var oreR2 = new ItemStack { ContainerId = "retainer:2", SubContainerKey = "RetainerPage1", SlotIndex = 0, ItemId = 10, Quantity = 5, IdentityKey = "stack:10:0", CapturedAtUtc = now };
+        var herbR1 = new ItemStack { ContainerId = "retainer:1", SubContainerKey = "RetainerPage1", SlotIndex = 1, ItemId = 20, Quantity = 3, IdentityKey = "stack:20:0", CapturedAtUtc = now };
+        var herbR2 = new ItemStack { ContainerId = "retainer:2", SubContainerKey = "RetainerPage1", SlotIndex = 1, ItemId = 20, Quantity = 3, IdentityKey = "stack:20:0", CapturedAtUtc = now };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, true, now, [oreR1, herbR1], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 175, true, now, [oreR2, herbR2], retainerId: 2),
+                MakeContainer("retainer:3", "Retainer 3", ContainerType.Retainer, 175, true, now, [], retainerId: 3),
+            ],
+        };
+
+        // Reciprocal swap of identical Ore (R1->R2 + R2->R1) should cancel to 0 moves!
+        // Transitive chain of identical Herb (R1->R2 + R2->R3) should short-circuit to single R1->R3 (2 ops: R1->Player->R3)!
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 7777,
+            GeneratedAtUtc = now,
+            Placements =
+            [
+                new PlannedItemPlacement { OriginalStack = oreR1, SourceContainerId = "retainer:1", TargetContainerId = "retainer:2", PlannedQuantity = 5, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = oreR2, SourceContainerId = "retainer:2", TargetContainerId = "retainer:1", PlannedQuantity = 5, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = herbR1, SourceContainerId = "retainer:1", TargetContainerId = "retainer:2", PlannedQuantity = 3, ChangeKind = PlannedChangeKind.Moved },
+                new PlannedItemPlacement { OriginalStack = herbR2, SourceContainerId = "retainer:2", TargetContainerId = "retainer:3", PlannedQuantity = 3, ChangeKind = PlannedChangeKind.Moved },
+            ],
+        };
+
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.Equal(2, graph.Operations.Count);
+        Assert.All(graph.Operations, op => Assert.Equal(20u, op.ItemId));
+        Assert.Equal("retainer:1", graph.Operations[0].SourceContainerId);
+        Assert.Equal("player:inventory", graph.Operations[0].DestinationContainerId);
+        Assert.Equal("player:inventory", graph.Operations[1].SourceContainerId);
+        Assert.Equal("retainer:3", graph.Operations[1].DestinationContainerId);
+    }
+
+    [Fact]
     public void PlayerAndSaddlebagMove_WaitsForBothContainerWindowsToOpen_BeforeIssuingMove()
     {
         var now = DateTimeOffset.UtcNow;

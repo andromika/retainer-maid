@@ -1,4 +1,6 @@
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
 
@@ -57,20 +59,28 @@ public sealed record GuidedTickResult(
 /// </summary>
 public sealed class GuidedExecutionSession
 {
+    public const int MaxPasses = 2;
+
     private readonly IExecutionJournalRepository? _journalRepository;
+    private readonly IMetadataService? _metadataService;
     private readonly List<GuidedStepState> _steps = [];
     private readonly Dictionary<string, ExecutionJournalEntry> _entriesByOpId;
+    private readonly Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int> _desiredQuantities;
+    private readonly HashSet<string> _protectedSlotKeys;
+    private readonly HashSet<(string ContainerId, uint ItemId, string IdentityKey)> _skippedInCurrentPass = new();
     private readonly string _playerContainerId;
 
     private CharacterInventoryState _latestState;
     private StepBaseline? _currentBaseline;
     private int _currentStepIndex = -1;
+    private int _recalcCount;
 
     public GuidedExecutionSession(
         CharacterInventoryState initialState,
         ReorganizationPlan plan,
         ExecutionRunRecord run,
-        IExecutionJournalRepository? journalRepository = null)
+        IExecutionJournalRepository? journalRepository = null,
+        IMetadataService? metadataService = null)
     {
         ArgumentNullException.ThrowIfNull(initialState);
         ArgumentNullException.ThrowIfNull(plan);
@@ -79,7 +89,16 @@ public sealed class GuidedExecutionSession
         _latestState = initialState;
         Run = run;
         _journalRepository = journalRepository;
+        _metadataService = metadataService;
         _entriesByOpId = run.Entries.ToDictionary(e => e.OperationId, StringComparer.Ordinal);
+        _desiredQuantities = ExecutionPlanReconciler.ComputeDesiredQuantities(initialState, plan);
+        _protectedSlotKeys = plan.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal);
 
         _playerContainerId = initialState.Containers
             .Select(c => c.Snapshot)
@@ -126,6 +145,7 @@ public sealed class GuidedExecutionSession
     public ExecutionRunRecord Run { get; }
     public IReadOnlyList<GuidedStepState> Steps => _steps;
     public int CurrentStepIndex => _currentStepIndex;
+    public int CurrentPass { get; private set; } = 1;
     public GuidedStepState? CurrentStep => _currentStepIndex >= 0 && _currentStepIndex < _steps.Count ? _steps[_currentStepIndex] : null;
     public GuidedSessionPhase Phase { get; private set; } = GuidedSessionPhase.WaitingForInventory;
     public string StatusMessage { get; private set; } = string.Empty;
@@ -189,7 +209,7 @@ public sealed class GuidedExecutionSession
         if (stepState.CompletedCount >= stepState.TotalCount)
         {
             CommitStepCompletion(stepState, OperationJournalStatus.VerifiedAfter, $"Guided verified at {nowUtc:HH:mm:ss} UTC", nowUtc);
-            ActivateNextIncompleteStep(currentState);
+            ActivateNextIncompleteStep(currentState, nowUtc);
             UpdateRunStatus(nowUtc);
             return new GuidedTickResult(true, true, true, Phase, StatusMessage);
         }
@@ -213,7 +233,7 @@ public sealed class GuidedExecutionSession
         }
 
         CommitStepCompletion(stepState, OperationJournalStatus.VerifiedAfter, $"Manually confirmed at {nowUtc:HH:mm:ss} UTC", nowUtc);
-        ActivateNextIncompleteStep(_latestState);
+        ActivateNextIncompleteStep(_latestState, nowUtc);
         UpdateRunStatus(nowUtc);
         return new GuidedTickResult(true, true, true, Phase, StatusMessage);
     }
@@ -229,10 +249,14 @@ public sealed class GuidedExecutionSession
         foreach (var op in stepState.Step.Operations)
         {
             stepState.CompletedOperationIds.Add(op.OperationId);
+            _skippedInCurrentPass.Add((op.SourceContainerId, op.ItemId, op.IdentityKey));
         }
 
         CommitStepCompletion(stepState, OperationJournalStatus.Skipped, reason, nowUtc);
-        ActivateNextIncompleteStep(_latestState);
+        if (!TryRecalculateRemainingSteps(_latestState, nowUtc, respectExclusions: true))
+        {
+            ActivateNextIncompleteStep(_latestState, nowUtc);
+        }
         UpdateRunStatus(nowUtc);
         return new GuidedTickResult(true, true, true, Phase, StatusMessage);
     }
@@ -251,7 +275,7 @@ public sealed class GuidedExecutionSession
         _journalRepository?.UpdateRunStatus(Run.ExecutionId, ExecutionRunStatus.Cancelled, nowUtc);
     }
 
-    private void ActivateNextIncompleteStep(CharacterInventoryState baselineState)
+    private void ActivateNextIncompleteStep(CharacterInventoryState baselineState, DateTimeOffset? nowUtc = null)
     {
         _currentStepIndex = -1;
         _currentBaseline = null;
@@ -269,10 +293,170 @@ public sealed class GuidedExecutionSession
             }
         }
 
+        // End of Pass 1: run a second verification pass if any non-skipped items are still misplaced.
+        if (CurrentPass < MaxPasses && nowUtc.HasValue && TryStartPass2(baselineState, nowUtc.Value))
+        {
+            return;
+        }
+
         Phase = GuidedSessionPhase.Completed;
         StatusMessage = _steps.Count == 0
             ? "No movement steps required — all items are already in place."
             : $"All {_steps.Count} execution plan step(s) completed!";
+    }
+
+    private bool TryRecalculateRemainingSteps(
+        CharacterInventoryState currentState,
+        DateTimeOffset nowUtc,
+        bool respectExclusions)
+    {
+        var hasPendingAfterCurrent = _steps.Any(s => s.Status == GuidedStepStatus.Pending);
+        if (!hasPendingAfterCurrent)
+        {
+            return false;
+        }
+
+        var graph = ExecutionPlanReconciler.BuildRemainingMoveGraph(
+            currentState,
+            _desiredQuantities,
+            _protectedSlotKeys,
+            _metadataService,
+            nowUtc,
+            respectExclusions ? _skippedInCurrentPass : null);
+
+        if (graph is null || !graph.IsFeasible || graph.Operations.Count == 0)
+        {
+            return false;
+        }
+
+        // Remove superseded pending steps and replace with recalculated minimal steps.
+        _steps.RemoveAll(s => s.Status == GuidedStepStatus.Pending);
+        AppendGraphSteps(currentState, graph, $"gr{++_recalcCount}_", nowUtc);
+        ActivateNextIncompleteStep(currentState, nowUtc);
+        return true;
+    }
+
+    private bool TryStartPass2(CharacterInventoryState currentState, DateTimeOffset nowUtc)
+    {
+        // Only check items that weren't explicitly skipped by the user in Guided Mode,
+        // or if any manually confirmed step still left items in the wrong container.
+        var graph = ExecutionPlanReconciler.BuildRemainingMoveGraph(
+            currentState,
+            _desiredQuantities,
+            _protectedSlotKeys,
+            _metadataService,
+            nowUtc,
+            _skippedInCurrentPass.Count > 0 ? _skippedInCurrentPass : null);
+
+        if (graph is null || !graph.IsFeasible || graph.Operations.Count == 0)
+        {
+            return false;
+        }
+
+        CurrentPass++;
+        AppendGraphSteps(currentState, graph, $"gp{CurrentPass}_", nowUtc);
+        ActivateNextIncompleteStep(currentState, nowUtc);
+        StatusMessage = $"Pass {CurrentPass} verification — {StatusMessage}";
+        return true;
+    }
+
+    private void AppendGraphSteps(
+        CharacterInventoryState currentState,
+        MoveGraph graph,
+        string opPrefix,
+        DateTimeOffset nowUtc)
+    {
+        var snapshotsById = currentState.Containers
+            .ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot, StringComparer.Ordinal);
+
+        var seqBase = Run.Entries.Count;
+        var prefixedOps = graph.Operations.Select((op, idx) => new MoveOperation
+        {
+            OperationId = $"{opPrefix}{op.OperationId}",
+            Kind = op.Kind,
+            ItemId = op.ItemId,
+            IdentityKey = op.IdentityKey,
+            Quantity = op.Quantity,
+            SourceContainerId = op.SourceContainerId,
+            SourceSubContainerKey = op.SourceSubContainerKey,
+            SourceSlotIndex = op.SourceSlotIndex,
+            DestinationContainerId = op.DestinationContainerId,
+            RequiredRetainerId = op.RequiredRetainerId,
+            DependsOnOperationIds = op.DependsOnOperationIds.Select(d => $"{opPrefix}{d}").ToList(),
+            WaveIndex = op.WaveIndex,
+            Reason = op.Reason,
+        }).ToList();
+
+        for (var i = 0; i < prefixedOps.Count; i++)
+        {
+            var op = prefixedOps[i];
+            var entry = new ExecutionJournalEntry
+            {
+                ExecutionId = Run.ExecutionId,
+                OperationId = op.OperationId,
+                SequenceOrder = seqBase + i,
+                WaveIndex = op.WaveIndex,
+                Kind = op.Kind,
+                ItemId = op.ItemId,
+                IdentityKey = op.IdentityKey,
+                Quantity = op.Quantity,
+                SourceContainerId = op.SourceContainerId,
+                SourceSubContainerKey = op.SourceSubContainerKey,
+                SourceSlotIndex = op.SourceSlotIndex,
+                DestinationContainerId = op.DestinationContainerId,
+                RequiredRetainerId = op.RequiredRetainerId,
+                DependsOnOperationIds = op.DependsOnOperationIds,
+                Status = OperationJournalStatus.Pending,
+                TimestampUtc = nowUtc,
+            };
+            Run.Entries.Add(entry);
+            _entriesByOpId[entry.OperationId] = entry;
+            _journalRepository?.UpsertJournalEntry(entry);
+        }
+
+        var prefixedGraph = new MoveGraph
+        {
+            Operations = prefixedOps,
+            RetainersToVisit = graph.RetainersToVisit,
+            InitialFreePlayerSlots = graph.InitialFreePlayerSlots,
+            PeakStagingSlotsUsed = graph.PeakStagingSlotsUsed,
+            IsFeasible = true,
+            Warnings = graph.Warnings,
+        };
+
+        var stepOffset = _steps.Count;
+        var macroSteps = ExecutionPlanMacroStepsService.BuildSteps(currentState, prefixedGraph);
+        foreach (var step in macroSteps)
+        {
+            snapshotsById.TryGetValue(step.ContainerId, out var snap);
+            var retainerId = snap?.RetainerId
+                ?? step.Operations.Select(o => o.RequiredRetainerId).FirstOrDefault(id => id.HasValue);
+
+            var renumbered = new ExecutionMacroStep
+            {
+                StepNumber = stepOffset + step.StepNumber,
+                ContainerId = step.ContainerId,
+                ContainerName = step.ContainerName,
+                ContainerType = step.ContainerType,
+                FirstWaveIndex = step.FirstWaveIndex,
+                LastWaveIndex = step.LastWaveIndex,
+                GrabCount = step.GrabCount,
+                DepositCount = step.DepositCount,
+                ConsolidateCount = step.ConsolidateCount,
+                TotalOperations = step.TotalOperations,
+                IncludesGcTurnIn = step.IncludesGcTurnIn,
+                IncludesTemporaryParking = step.IncludesTemporaryParking,
+                Summary = step.Summary,
+                ActionPhases = step.ActionPhases,
+                Operations = step.Operations,
+            };
+
+            _steps.Add(new GuidedStepState
+            {
+                Step = renumbered,
+                TargetRetainerId = retainerId,
+            });
+        }
     }
 
     private void CommitStepCompletion(
