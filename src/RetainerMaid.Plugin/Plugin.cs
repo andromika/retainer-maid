@@ -210,7 +210,7 @@ public sealed class Plugin : IDalamudPlugin
         _organizerState.PopOutRequested += OnContainerPopOutRequested;
         _originalInventoryWindow = new OriginalInventoryWindow(_themeManager, _organizerState, _assetProvider, _gridCallbacks);
         _plannerWizardWindow = new PlannerWizardWindow(_themeManager, _desiredLayout, _organizerState, PublishPlannerDraft);
-        _stepHighlightService = new GameUiStepHighlightService(gameGui, _pluginLog);
+        _stepHighlightService = new GameUiStepHighlightService(gameGui, _metadataService, _pluginLog);
         _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
         _dashboardView = new DashboardWindow(

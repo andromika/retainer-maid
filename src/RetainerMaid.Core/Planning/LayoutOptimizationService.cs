@@ -261,7 +261,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                         || target.Role?.SecondaryHeuristicCategories.Contains(heuristicCategoryId) == true));
             // User protection and gearset membership lock movement.
             var isProtected = stackOverride?.IsProtectedOverride == true;
-            var isGearsetLocked = gearsetLockedKeys.Contains(slot.SlotKey);
+            var isGearsetAssigned = IsGearsetAssigned(slot.SlotKey, gearsetLockedKeys, decision);
+            var isGearsetLocked = gearsetLockedKeys.Contains(slot.SlotKey)
+                || (cInfo.Type == ContainerType.ArmouryChest && isGearsetAssigned);
 
             if (cInfo.Tier == StorageTier.Excluded || isProtected || isGearsetLocked)
             {
@@ -298,6 +300,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             // (which move out to Main Inventory Inventory 3+ for GC / desynth / NPC sale).
             var isRelic = StorageGroupResolver.IsRelicItem(slot.Item, itemMeta);
             var isDisposableArmouryAccessory = cInfo.Type == ContainerType.ArmouryChest
+                && !isGearsetAssigned
                 && DispositionService.IsDisposableArmouryAccessory(slot.Item, itemMeta);
             if (cInfo.Type == ContainerType.ArmouryChest && !hasValidPin && !isRelic && !isDisposableArmouryAccessory)
             {
@@ -1246,13 +1249,18 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
         bool IsLockedSlot(SlotEntry slot)
         {
+            dispositions.TryGetValue(slot.SlotKey, out var slotDecision);
+            var isGearset = IsGearsetAssigned(slot.SlotKey, gearsetLockedKeys, slotDecision);
             if (gearsetLockedKeys.Contains(slot.SlotKey)) return true;
             if (containerMeta[slot.Entry.Snapshot.ContainerId].Tier == StorageTier.Excluded) return true;
             metadataById.TryGetValue(slot.Item.ItemId, out var slotMeta);
-            if (containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest
-                && !StorageGroupResolver.IsRelicItem(slot.Item, slotMeta)
-                && !DispositionService.IsDisposableArmouryAccessory(slot.Item, slotMeta))
-                return true;
+            if (containerMeta[slot.Entry.Snapshot.ContainerId].Type == ContainerType.ArmouryChest)
+            {
+                if (isGearset) return true;
+                if (!StorageGroupResolver.IsRelicItem(slot.Item, slotMeta)
+                    && !DispositionService.IsDisposableArmouryAccessory(slot.Item, slotMeta))
+                    return true;
+            }
             if (stackOverrides is not null && stackOverrides.TryGetValue(slot.SlotKey, out var ov) && !ov.IsAmbiguous)
             {
                 if (ov.IsProtectedOverride == true || !string.IsNullOrWhiteSpace(ov.TargetContainerId)) return true;
@@ -1519,6 +1527,13 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 if (IsLockedSlot(slot)) continue;
                 metadataById.TryGetValue(slot.Item.ItemId, out var meta);
                 dispositions.TryGetValue(slot.SlotKey, out var decision);
+
+                // Gearset-assigned or Off-Limits items must NEVER be staged for GC turn-in, NPC sale, desynth, or Armoire.
+                if (IsGearsetAssigned(slot.SlotKey, gearsetLockedKeys, decision)
+                    || decision?.Action == ItemDisposition.OffLimits)
+                {
+                    continue;
+                }
 
                 var isMarketPriorityCurrency = StorageGroupResolver.IsMarketPriorityCurrencyItem(meta);
                 if (isMarketPriorityCurrency && hasMarketRetainer) continue;
@@ -3108,5 +3123,30 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             .ToDictionary(x => x.index, x => (double)x.container.Items.Count / x.container.Capacity);
         var premium = state.Containers.Any(c => c.Snapshot.Type == ContainerType.PremiumSaddlebag);
         return new PlayerStorageProfile(Math.Max(2, retainers.Count), premium, 0, 0, occupancy);
+    }
+
+    private static bool IsGearsetAssigned(
+        string slotKey,
+        IReadOnlySet<string> gearsetLockedKeys,
+        DispositionDecision? decision)
+    {
+        if (gearsetLockedKeys.Contains(slotKey))
+        {
+            return true;
+        }
+
+        if (decision is null)
+        {
+            return false;
+        }
+
+        if (decision.Reason.Contains("gearset", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return decision.Classification.Evaluations.Any(e =>
+            e.RuleId == Configuration.RuleSettings.ProtectedRuleId
+            && e.Explanation.Contains("gearset", StringComparison.OrdinalIgnoreCase));
     }
 }

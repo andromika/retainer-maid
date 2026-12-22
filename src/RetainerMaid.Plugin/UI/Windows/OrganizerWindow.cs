@@ -151,9 +151,8 @@ public sealed class OrganizerWindow
             DrawActiveFilterNotice(theme);
         }
 
-        // 2. Status / Rejection / Ambiguity / Validation Banners
+        // 2. Status / Ambiguity / Validation Banners
         DrawValidationAndFeedbackBanners(plan, theme);
-        DrawIntelligentOrganizationPassesPanel(theme);
         DrawPlanningProcessSummary(plan, theme);
 
         MaidPanel.DrawLaceSeparator(theme);
@@ -290,6 +289,9 @@ public sealed class OrganizerWindow
 
         // 4. Persistent Summary Toolbar (Section 7.4)
         DrawSummaryToolbar(plan, theme);
+
+        // 5. Auto-fading Toast Notifications (replaces dismissable top-bar feedback banners)
+        DrawFeedbackToasts(theme);
     }
 
     private void HandleKeyboardShortcuts()
@@ -595,18 +597,6 @@ public sealed class OrganizerWindow
 
     private void DrawValidationAndFeedbackBanners(ReorganizationPlan plan, MaidTheme theme)
     {
-        if (!string.IsNullOrWhiteSpace(_organizerState.LastFeedbackMessage))
-        {
-            var col = _organizerState.LastFeedbackIsError ? MaidColors.StatusError : MaidColors.StatusFresh;
-            var icon = _organizerState.LastFeedbackIsError ? FontAwesomeIcon.TimesCircle : FontAwesomeIcon.CheckCircle;
-            MaidIcon.DrawInline(icon, col, _organizerState.LastFeedbackMessage);
-            ImGui.SameLine();
-            if (MaidButton.Small("Dismiss##fb", theme))
-            {
-                _organizerState.SetFeedback(null, false);
-            }
-        }
-
         if (!plan.IsComplete)
         {
             return;
@@ -711,53 +701,65 @@ public sealed class OrganizerWindow
         ImGui.Dummy(new Vector2(0, 6f * s.Scale));
     }
 
-    private void DrawIntelligentOrganizationPassesPanel(MaidTheme theme)
+    private void DrawFeedbackToasts(MaidTheme theme)
     {
-        if (!_organizerState.ShowOrganizationPasses)
+        var now = DateTimeOffset.UtcNow;
+        var toasts = _organizerState.GetActiveToasts(now);
+        if (toasts.Count == 0)
         {
             return;
         }
 
         var p = theme.Palette;
         var s = theme.Style;
-        var passes = _organizerState.GetOrganizationPasses();
-        var isRunning = _organizerState.IsOrganizing;
-        var completedCount = passes.Count(x => x.Status == OrganizationPassStatus.Completed);
-        var totalPasses = passes.Count > 0 ? passes[0].TotalPasses : LayoutOptimizationService.TotalOrganizationPasses;
+        var winPos = ImGui.GetWindowPos();
+        var winSize = ImGui.GetWindowSize();
+        var pad = 12f * s.Scale;
+        var toastWidth = MathF.Min(380f * s.Scale, MathF.Max(220f * s.Scale, winSize.X * 0.42f));
+        var anchorX = winPos.X + winSize.X - toastWidth - pad;
+        var cursorY = winPos.Y + winSize.Y - (76f * s.Scale);
 
-        using var panel = MaidPanel.BeginSubtlePanel("##OrgPassesPanel", theme, Vector2.Zero, border: true);
-        MaidIcon.DrawInline(
-            isRunning ? FontAwesomeIcon.Sync : FontAwesomeIcon.CheckCircle,
-            isRunning ? p.AccentPrimary : MaidColors.StatusFresh,
-            isRunning
-                ? $"Intelligent Organization — Running Pass {Math.Min(totalPasses, completedCount + 1)}/{totalPasses}..."
-                : $"Intelligent Organization — Completed {completedCount}/{totalPasses} Passes");
+        const ImGuiWindowFlags toastFlags = ImGuiWindowFlags.NoDecoration
+            | ImGuiWindowFlags.NoSavedSettings
+            | ImGuiWindowFlags.NoFocusOnAppearing
+            | ImGuiWindowFlags.NoNav
+            | ImGuiWindowFlags.NoMove
+            | ImGuiWindowFlags.AlwaysAutoResize;
 
-        if (!isRunning)
+        for (var i = toasts.Count - 1; i >= 0; i--)
         {
-            ImGui.SameLine(0, 8f * s.Scale);
-            if (MaidButton.Small("Dismiss##dismissPasses", theme))
+            var toast = toasts[i];
+            var remaining = (toast.Duration - (now - toast.CreatedAtUtc)).TotalSeconds;
+            var alpha = remaining < 0.8 ? Math.Clamp((float)(remaining / 0.8), 0f, 1f) : 1f;
+            var accent = toast.IsError ? MaidColors.StatusError : MaidColors.StatusFresh;
+            var icon = toast.IsError ? FontAwesomeIcon.TimesCircle : FontAwesomeIcon.CheckCircle;
+
+            ImGui.SetNextWindowPos(new Vector2(anchorX, cursorY), ImGuiCond.Always, new Vector2(0f, 1f));
+            ImGui.SetNextWindowSizeConstraints(new Vector2(toastWidth, 0f), new Vector2(toastWidth, 160f * s.Scale));
+            ImGui.SetNextWindowBgAlpha(0.94f * alpha);
+
+            using var alphaStyle = ImRaii.PushStyle(ImGuiStyleVar.Alpha, alpha);
+            using var rounding = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 6f * s.Scale);
+            using var padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * s.Scale, 8f * s.Scale));
+            using var borderCol = ImRaii.PushColor(ImGuiCol.Border, accent);
+            using var bgCol = ImRaii.PushColor(ImGuiCol.WindowBg, p.CardBg);
+
+            if (ImGui.Begin($"##OrgToast_{toast.Id}", toastFlags))
             {
-                _organizerState.DismissOrganizationPasses();
-                return;
+                MaidIcon.Draw(icon, accent);
+                ImGui.SameLine(0, 6f * s.Scale);
+                ImGui.PushStyleColor(ImGuiCol.Text, p.TextPrimary);
+                ImGui.TextWrapped(toast.Message);
+                ImGui.PopStyleColor();
+
+                if (ImGui.IsWindowHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+                {
+                    _organizerState.DismissToast(toast.Id);
+                }
+
+                cursorY -= ImGui.GetWindowHeight() + (6f * s.Scale);
             }
-        }
-
-        foreach (var pass in passes)
-        {
-            var icon = pass.Status switch
-            {
-                OrganizationPassStatus.Completed => FontAwesomeIcon.Check,
-                OrganizationPassStatus.Running => FontAwesomeIcon.Spinner,
-                _ => FontAwesomeIcon.Circle,
-            };
-            var col = pass.Status switch
-            {
-                OrganizationPassStatus.Completed => MaidColors.StatusFresh,
-                OrganizationPassStatus.Running => p.AccentPrimary,
-                _ => p.TextMuted,
-            };
-            MaidIcon.DrawInline(icon, col, $"Pass {pass.PassNumber}/{pass.TotalPasses} — {pass.Name}: {pass.Detail}");
+            ImGui.End();
         }
     }
 

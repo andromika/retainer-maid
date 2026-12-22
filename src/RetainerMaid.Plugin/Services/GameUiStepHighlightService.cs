@@ -2,8 +2,10 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Graphics;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Plugin.Services;
@@ -125,6 +127,20 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
         InventoryType.RetainerPage3,
         InventoryType.RetainerPage4,
         InventoryType.RetainerPage5,
+        InventoryType.RetainerPage6,
+        InventoryType.RetainerPage7,
+    ];
+
+    private static readonly InventoryType[] SaddlebagBagTypes =
+    [
+        InventoryType.SaddleBag1,
+        InventoryType.SaddleBag2,
+    ];
+
+    private static readonly InventoryType[] PremiumSaddlebagBagTypes =
+    [
+        InventoryType.PremiumSaddleBag1,
+        InventoryType.PremiumSaddleBag2,
     ];
 
     private static readonly InventoryType[] ArmouryTabTypes =
@@ -164,6 +180,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
     ];
 
     private readonly IGameGui _gameGui;
+    private readonly IMetadataService _metadataService;
     private readonly IPluginLog _log;
     private readonly HashSet<string> _modifiedGridAddons = new(StringComparer.Ordinal);
     private readonly Dictionary<(string AddonName, int RowIndex, uint NodeId), SavedTextStyle> _savedTextStyles = new();
@@ -171,9 +188,10 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
     public StepHighlightRequest? ActiveHighlight { get; private set; }
 
-    public GameUiStepHighlightService(IGameGui gameGui, IPluginLog log)
+    public GameUiStepHighlightService(IGameGui gameGui, IMetadataService metadataService, IPluginLog log)
     {
         _gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
+        _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _log = log ?? throw new ArgumentNullException(nameof(log));
     }
 
@@ -333,7 +351,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             for (var i = 0; i < count; i++)
             {
                 var r = list->ItemRendererList[i].AtkComponentListItemRenderer;
-                if (r != null && (RendererContainsText(r, "Entrust or withdraw items") || RendererContainsText(r, "Entrust or withdraw")))
+                if (r != null && RendererContainsText(r, "Entrust or withdraw items"))
                 {
                     matchedAnyByText = true;
                     break;
@@ -348,7 +366,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
             var rowIndex = renderer->ListItemIndex;
             var matches = isTargetRetainerActive && (matchedAnyByText
-                ? (RendererContainsText(renderer, "Entrust or withdraw items") || RendererContainsText(renderer, "Entrust or withdraw"))
+                ? RendererContainsText(renderer, "Entrust or withdraw items")
                 : rowIndex == 0);
 
             ApplyListRowHighlight("SelectString", renderer, rowIndex, matches);
@@ -378,7 +396,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             return;
         }
 
-        // Normal retainer inventory (1 page visible at a time)
+        // Normal retainer inventory (1 UI tab of 35 slots visible at a time; backed by 7x25 RetainerPage1..7)
         var invRetainer = GetVisibleAddon("InventoryRetainer");
         if (invRetainer != null)
         {
@@ -388,11 +406,11 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 var grid = GetVisibleAddon("RetainerGrid");
                 if (grid != null)
                 {
-                    ApplyGridHighlight(
+                    ApplyRetainerGridHighlight(
                         "RetainerGrid",
                         grid,
                         invManager,
-                        RetainerPageTypes[tab],
+                        tab * 35,
                         req.GrabItemIds,
                         req.MergeItemIds,
                         GrabFrameTint);
@@ -400,21 +418,21 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             }
         }
 
-        // Expanded retainer inventory (up to 5 pages visible at once: RetainerGrid0..4)
+        // Expanded retainer inventory (up to 5 UI tabs of 35 slots visible at once: RetainerGrid0..4)
         var invRetainerLarge = GetVisibleAddon("InventoryRetainerLarge");
         if (invRetainerLarge != null)
         {
-            for (var page = 0; page < 5; page++)
+            for (var uiTab = 0; uiTab < 5; uiTab++)
             {
-                var gridName = $"RetainerGrid{page}";
+                var gridName = $"RetainerGrid{uiTab}";
                 var grid = GetVisibleAddon(gridName);
                 if (grid != null)
                 {
-                    ApplyGridHighlight(
+                    ApplyRetainerGridHighlight(
                         gridName,
                         grid,
                         invManager,
-                        RetainerPageTypes[page],
+                        uiTab * 35,
                         req.GrabItemIds,
                         req.MergeItemIds,
                         GrabFrameTint);
@@ -431,22 +449,51 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             return;
         }
 
+        var itemOrder = ItemOrderModule.Instance();
         foreach (var addonName in new[] { "InventoryBuddy", "InventoryBuddy2" })
         {
             var addon = GetVisibleAddon(addonName);
             if (addon == null) continue;
 
             var tab = ((AddonInventoryBuddy*)addon)->TabIndex;
-            var bag1 = tab == 1 ? InventoryType.PremiumSaddleBag1 : InventoryType.SaddleBag1;
-            var bag2 = tab == 1 ? InventoryType.PremiumSaddleBag2 : InventoryType.SaddleBag2;
-
-            var nodes = CollectDragDropComponentNodes(addon);
-            if (nodes.Count < 70) continue;
+            var allNodes = CollectPositionedDragDropNodes(addon);
+            if (allNodes.Count == 0) continue;
 
             _modifiedGridAddons.Add(addonName);
             _needsRestore = true;
-            ApplySlotRangeHighlight(nodes, 0, 35, invManager, bag1, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
-            ApplySlotRangeHighlight(nodes, 35, 35, invManager, bag2, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
+
+            if (allNodes.Count >= 70)
+            {
+                // Expanded 70-slot view (2x35 side-by-side): Tab 0 = Regular, Tab 1 = Premium
+                var isPremium = tab == 1;
+                var bags = isPremium ? PremiumSaddlebagBagTypes : SaddlebagBagTypes;
+                var sorter = itemOrder != null
+                    ? (isPremium ? itemOrder->PremiumSaddleBagSorter : itemOrder->SaddleBagSorter)
+                    : null;
+
+                var (leftNodes, rightNodes) = SplitSaddlebagNodes(allNodes);
+                if (leftNodes.Count > 0)
+                {
+                    ApplySortedSlotRangeHighlight(leftNodes, 0, Math.Min(35, leftNodes.Count), invManager, sorter, bags, 35, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
+                }
+                if (rightNodes.Count > 0)
+                {
+                    ApplySortedSlotRangeHighlight(rightNodes, 35, Math.Min(35, rightNodes.Count), invManager, sorter, bags, 35, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
+                }
+            }
+            else
+            {
+                // Standard 35-slot view (1x35 per tab): Tabs 0..1 = Regular, Tabs 2..3 = Premium
+                var isPremium = tab >= 2;
+                var bags = isPremium ? PremiumSaddlebagBagTypes : SaddlebagBagTypes;
+                var sorter = itemOrder != null
+                    ? (isPremium ? itemOrder->PremiumSaddleBagSorter : itemOrder->SaddleBagSorter)
+                    : null;
+                var visualOffset = (tab % 2) * 35;
+
+                var ordered = SortNodesRowMajor(allNodes);
+                ApplySortedSlotRangeHighlight(ordered, visualOffset, Math.Min(35, ordered.Count), invManager, sorter, bags, 35, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
+            }
         }
     }
 
@@ -476,9 +523,12 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             return;
         }
 
+        var itemOrder = ItemOrderModule.Instance();
+        var sorter = GetArmourySorterForTab(itemOrder, tab);
+
         _modifiedGridAddons.Add("ArmouryBoard");
         _needsRestore = true;
-        ApplySlotRangeHighlight(nodes, 0, Math.Min(50, nodes.Count), invManager, ArmouryTabTypes[tab], req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
+        ApplySortedSlotRangeHighlight(nodes, 0, Math.Min(50, nodes.Count), invManager, sorter, [ArmouryTabTypes[tab]], 50, req.GrabItemIds, req.MergeItemIds, GrabFrameTint);
     }
 
     private void HighlightPlayerInventory(StepHighlightRequest req)
@@ -488,6 +538,9 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
         {
             return;
         }
+
+        var itemOrder = ItemOrderModule.Instance();
+        var sorter = itemOrder != null ? itemOrder->InventorySorter : null;
 
         var matchIds = req.DepositItemIds;
         var mergeIds = req.TargetContainerType == ContainerType.PlayerInventory
@@ -504,7 +557,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 var grid = GetVisibleAddon(gridName);
                 if (grid != null)
                 {
-                    ApplyGridHighlight(gridName, grid, invManager, PlayerBagTypes[bag], matchIds, mergeIds, DepositFrameTint);
+                    ApplySortedGridHighlight(gridName, grid, invManager, sorter, PlayerBagTypes, 35, bag * 35, matchIds, mergeIds, DepositFrameTint);
                 }
             }
             return;
@@ -521,12 +574,12 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 var grid0 = GetVisibleAddon("InventoryGrid0");
                 if (grid0 != null)
                 {
-                    ApplyGridHighlight("InventoryGrid0", grid0, invManager, PlayerBagTypes[baseBag], matchIds, mergeIds, DepositFrameTint);
+                    ApplySortedGridHighlight("InventoryGrid0", grid0, invManager, sorter, PlayerBagTypes, 35, baseBag * 35, matchIds, mergeIds, DepositFrameTint);
                 }
                 var grid1 = GetVisibleAddon("InventoryGrid1");
                 if (grid1 != null)
                 {
-                    ApplyGridHighlight("InventoryGrid1", grid1, invManager, PlayerBagTypes[baseBag + 1], matchIds, mergeIds, DepositFrameTint);
+                    ApplySortedGridHighlight("InventoryGrid1", grid1, invManager, sorter, PlayerBagTypes, 35, (baseBag + 1) * 35, matchIds, mergeIds, DepositFrameTint);
                 }
             }
             return;
@@ -542,17 +595,44 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 var grid = GetVisibleAddon("InventoryGrid");
                 if (grid != null)
                 {
-                    ApplyGridHighlight("InventoryGrid", grid, invManager, PlayerBagTypes[tab], matchIds, mergeIds, DepositFrameTint);
+                    ApplySortedGridHighlight("InventoryGrid", grid, invManager, sorter, PlayerBagTypes, 35, tab * 35, matchIds, mergeIds, DepositFrameTint);
                 }
             }
         }
     }
 
-    private void ApplyGridHighlight(
+    private void ApplyRetainerGridHighlight(
         string addonName,
         AtkUnitBase* gridAddon,
         InventoryManager* invManager,
-        InventoryType inventoryType,
+        int visualStartOffset,
+        IReadOnlySet<uint> primaryItemIds,
+        IReadOnlySet<uint> secondaryItemIds,
+        NodeTint matchFrameTint)
+    {
+        var itemOrder = ItemOrderModule.Instance();
+        var sorter = itemOrder != null ? itemOrder->GetActiveRetainerSorter() : null;
+        ApplySortedGridHighlight(
+            addonName,
+            gridAddon,
+            invManager,
+            sorter,
+            RetainerPageTypes,
+            25,
+            visualStartOffset,
+            primaryItemIds,
+            secondaryItemIds,
+            matchFrameTint);
+    }
+
+    private void ApplySortedGridHighlight(
+        string addonName,
+        AtkUnitBase* gridAddon,
+        InventoryManager* invManager,
+        ItemOrderModuleSorter* sorter,
+        InventoryType[] pageTypes,
+        int fallbackSlotsPerPage,
+        int visualStartOffset,
         IReadOnlySet<uint> primaryItemIds,
         IReadOnlySet<uint> secondaryItemIds,
         NodeTint matchFrameTint)
@@ -565,60 +645,158 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
         _modifiedGridAddons.Add(addonName);
         _needsRestore = true;
-        ApplySlotRangeHighlight(nodes, 0, Math.Min(35, nodes.Count), invManager, inventoryType, primaryItemIds, secondaryItemIds, matchFrameTint);
+        ApplySortedSlotRangeHighlight(
+            nodes,
+            visualStartOffset,
+            Math.Min(35, nodes.Count),
+            invManager,
+            sorter,
+            pageTypes,
+            fallbackSlotsPerPage,
+            primaryItemIds,
+            secondaryItemIds,
+            matchFrameTint);
     }
 
-    private static void ApplySlotRangeHighlight(
+    private void ApplySortedSlotRangeHighlight(
         List<nint> dragDropCompNodes,
-        int nodeOffset,
+        int visualStartOffset,
         int slotCount,
         InventoryManager* invManager,
-        InventoryType inventoryType,
+        ItemOrderModuleSorter* sorter,
+        InventoryType[] pageTypes,
+        int fallbackSlotsPerPage,
         IReadOnlySet<uint> primaryItemIds,
         IReadOnlySet<uint> secondaryItemIds,
         NodeTint matchFrameTint)
     {
-        var container = invManager->GetInventoryContainer(inventoryType);
-        if (container == null || !container->IsLoaded)
+        var count = Math.Min(slotCount, dragDropCompNodes.Count);
+        for (var uiSlot = 0; uiSlot < count; uiSlot++)
+        {
+            var visualIndex = visualStartOffset + uiSlot;
+            var item = ResolveVisualSlotItem(invManager, sorter, pageTypes, fallbackSlotsPerPage, visualIndex);
+            var compNode = (AtkComponentNode*)dragDropCompNodes[uiSlot];
+            ApplySingleSlotHighlight(compNode, item, primaryItemIds, secondaryItemIds, matchFrameTint);
+        }
+    }
+
+    private static InventoryItem* ResolveVisualSlotItem(
+        InventoryManager* invManager,
+        ItemOrderModuleSorter* sorter,
+        InventoryType[] pageTypes,
+        int fallbackSlotsPerPage,
+        int visualIndex)
+    {
+        if (sorter != null && visualIndex >= 0 && visualIndex < sorter->Items.Count)
+        {
+            var entry = sorter->Items[visualIndex].Value;
+            if (entry != null)
+            {
+                var pageIdx = (int)entry->Page;
+                var slotIdx = (int)entry->Slot;
+                if (pageIdx >= 0 && pageIdx < pageTypes.Length)
+                {
+                    var container = invManager->GetInventoryContainer(pageTypes[pageIdx]);
+                    if (container != null && container->IsLoaded && slotIdx >= 0 && slotIdx < (int)container->Size)
+                    {
+                        return container->GetInventorySlot(slotIdx);
+                    }
+                }
+            }
+        }
+
+        // Fallback to direct linear mapping if ItemOrderModuleSorter is unavailable
+        if (fallbackSlotsPerPage <= 0 || visualIndex < 0)
+        {
+            return null;
+        }
+
+        var fbPage = visualIndex / fallbackSlotsPerPage;
+        var fbSlot = visualIndex % fallbackSlotsPerPage;
+        if (fbPage < 0 || fbPage >= pageTypes.Length)
+        {
+            return null;
+        }
+
+        var fbContainer = invManager->GetInventoryContainer(pageTypes[fbPage]);
+        if (fbContainer == null || !fbContainer->IsLoaded || fbSlot < 0 || fbSlot >= (int)fbContainer->Size)
+        {
+            return null;
+        }
+
+        return fbContainer->GetInventorySlot(fbSlot);
+    }
+
+    private static ItemOrderModuleSorter* GetArmourySorterForTab(ItemOrderModule* itemOrder, int tab)
+    {
+        if (itemOrder == null)
+        {
+            return null;
+        }
+
+        return tab switch
+        {
+            0 => itemOrder->ArmouryMainHandSorter,
+            1 => itemOrder->ArmouryHeadSorter,
+            2 => itemOrder->ArmouryBodySorter,
+            3 => itemOrder->ArmouryHandsSorter,
+            4 => itemOrder->ArmouryLegsSorter,
+            5 => itemOrder->ArmouryFeetSorter,
+            6 => itemOrder->ArmouryOffHandSorter,
+            7 => itemOrder->ArmouryEarsSorter,
+            8 => itemOrder->ArmouryNeckSorter,
+            9 => itemOrder->ArmouryWristsSorter,
+            10 => itemOrder->ArmouryRingsSorter,
+            11 => itemOrder->ArmourySoulCrystalSorter,
+            _ => null,
+        };
+    }
+
+    private void ApplySingleSlotHighlight(
+        AtkComponentNode* compNode,
+        InventoryItem* item,
+        IReadOnlySet<uint> primaryItemIds,
+        IReadOnlySet<uint> secondaryItemIds,
+        NodeTint matchFrameTint)
+    {
+        if (compNode == null || compNode->Component == null)
         {
             return;
         }
 
-        var maxSlots = Math.Min(slotCount, (int)container->Size);
-        for (var slotIdx = 0; slotIdx < maxSlots; slotIdx++)
+        var dragDrop = (AtkComponentDragDrop*)compNode->Component;
+        var icon = dragDrop->AtkComponentIcon;
+
+        if (item == null || item->IsEmpty() || item->ItemId == 0 || item->Quantity <= 0)
         {
-            var nodeIndex = nodeOffset + slotIdx;
-            if (nodeIndex >= dragDropCompNodes.Count) break;
+            ApplyTint(&compNode->AtkResNode, NeutralTint);
+            ResetIconSubNodes(icon);
+            return;
+        }
 
-            var compNode = (AtkComponentNode*)dragDropCompNodes[nodeIndex];
-            if (compNode == null || compNode->Component == null) continue;
+        var itemId = item->ItemId >= 1_000_000 ? item->ItemId % 1_000_000 : item->ItemId;
+        var isMatch = primaryItemIds.Contains(itemId) || secondaryItemIds.Contains(itemId);
 
-            var dragDrop = (AtkComponentDragDrop*)compNode->Component;
-            var icon = dragDrop->AtkComponentIcon;
-            var item = container->GetInventorySlot(slotIdx);
-            var itemId = item != null ? item->ItemId : 0u;
-
-            if (itemId == 0)
+        // Cross-check the live rendered icon ID against item metadata so a slot mapping
+        // discrepancy can never highlight the wrong item.
+        if (isMatch && icon != null && icon->IconId != 0)
+        {
+            var meta = _metadataService.GetItemMetadata(itemId);
+            if (meta is not null && meta.IconId != 0 && icon->IconId != meta.IconId)
             {
-                // Empty slot: keep neutral
-                ApplyTint(&compNode->AtkResNode, NeutralTint);
-                ResetIconSubNodes(icon);
-                continue;
+                isMatch = false;
             }
+        }
 
-            var isMatch = primaryItemIds.Contains(itemId) || secondaryItemIds.Contains(itemId);
-            if (isMatch)
-            {
-                // Keep icon crisp at full brightness; highlight the native slot frame in purple (grab) or green (deposit)
-                ApplyTint(&compNode->AtkResNode, NeutralTint);
-                ApplyIconMatchHighlight(icon, matchFrameTint);
-            }
-            else
-            {
-                // Dim the native item icon node directly
-                ApplyTint(&compNode->AtkResNode, DimmedSlotTint);
-                ResetIconSubNodes(icon);
-            }
+        if (isMatch)
+        {
+            ApplyTint(&compNode->AtkResNode, NeutralTint);
+            ApplyIconMatchHighlight(icon, matchFrameTint);
+        }
+        else
+        {
+            ApplyTint(&compNode->AtkResNode, DimmedSlotTint);
+            ResetIconSubNodes(icon);
         }
     }
 
@@ -862,11 +1040,45 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
     }
 
     private static List<nint> CollectDragDropComponentNodes(AtkUnitBase* addon)
+        => SortNodesRowMajor(CollectPositionedDragDropNodes(addon));
+
+    private static (List<nint> Left, List<nint> Right) SplitSaddlebagNodes(List<(float X, float Y, nint Ptr)> raw)
     {
-        var result = new List<(uint NodeId, nint Ptr)>(70);
+        if (raw.Count == 0)
+        {
+            return ([], []);
+        }
+
+        var minX = raw.Min(n => n.X);
+        var maxX = raw.Max(n => n.X);
+        var midX = (minX + maxX) * 0.5f;
+
+        var left = raw.Where(n => n.X < midX).ToList();
+        var right = raw.Where(n => n.X >= midX).ToList();
+        return (SortNodesRowMajor(left), SortNodesRowMajor(right));
+    }
+
+    private static List<nint> SortNodesRowMajor(List<(float X, float Y, nint Ptr)> list)
+    {
+        list.Sort((a, b) =>
+        {
+            var rowCmp = ((int)MathF.Round(a.Y / 8f)).CompareTo((int)MathF.Round(b.Y / 8f));
+            return rowCmp != 0 ? rowCmp : a.X.CompareTo(b.X);
+        });
+        var ordered = new List<nint>(list.Count);
+        foreach (var entry in list)
+        {
+            ordered.Add(entry.Ptr);
+        }
+        return ordered;
+    }
+
+    private static List<(float X, float Y, nint Ptr)> CollectPositionedDragDropNodes(AtkUnitBase* addon)
+    {
+        var result = new List<(float X, float Y, nint Ptr)>(70);
         if (addon == null || addon->UldManager.NodeList == null)
         {
-            return [];
+            return result;
         }
 
         var count = addon->UldManager.NodeListCount;
@@ -881,17 +1093,26 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
             if (compNode->Component->GetComponentType() == ComponentType.DragDrop)
             {
-                result.Add((node->NodeId, (nint)compNode));
+                var (x, y) = GetAddonRelativePosition(node);
+                result.Add((x, y, (nint)compNode));
             }
         }
 
-        result.Sort((a, b) => a.NodeId.CompareTo(b.NodeId));
-        var ordered = new List<nint>(result.Count);
-        foreach (var entry in result)
+        return result;
+    }
+
+    private static (float X, float Y) GetAddonRelativePosition(AtkResNode* node)
+    {
+        float x = node->X;
+        float y = node->Y;
+        var parent = node->ParentNode;
+        while (parent != null)
         {
-            ordered.Add(entry.Ptr);
+            x = x * parent->ScaleX + parent->X;
+            y = y * parent->ScaleY + parent->Y;
+            parent = parent->ParentNode;
         }
-        return ordered;
+        return (x, y);
     }
 
     private static AtkComponentList* FindFirstComponentList(AtkUnitBase* addon)

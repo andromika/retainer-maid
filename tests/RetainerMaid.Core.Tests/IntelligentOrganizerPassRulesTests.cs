@@ -1202,6 +1202,114 @@ public sealed class IntelligentOrganizerPassRulesTests
         },
     };
 
+    [Fact]
+    public void GearsetAssignedItems_AreNeverStagedForGcTurnIn_InArmouryOrStorage()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var armouryRing = new ItemStack
+        {
+            ContainerId = "player:armoury",
+            SubContainerKey = "ArmoryRings",
+            SlotIndex = 0,
+            ItemId = 9001,
+            Quantity = 1,
+            IdentityKey = "stack:9001:0",
+        };
+        var saddleDungeonChest = new ItemStack
+        {
+            ContainerId = "saddlebag:0",
+            SubContainerKey = "SaddleBag1",
+            SlotIndex = 0,
+            ItemId = 9002,
+            Quantity = 1,
+            IdentityKey = "stack:9002:0",
+        };
+
+        var state = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, now, []),
+            MakeContainer("player:armoury", "Armoury Chest", ContainerType.ArmouryChest, 50, now, [armouryRing]),
+            MakeContainer("saddlebag:0", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, now, [saddleDungeonChest]),
+            MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 175, now, [], retainerId: 1),
+        ]);
+
+        var metadata = new DictMetadata(new Dictionary<uint, ItemMetadata>
+        {
+            [9001] = new()
+            {
+                ItemId = 9001,
+                Name = "Raid Ring of Slaying",
+                UiCategoryName = "Ring",
+                IsEquippable = true,
+                Rarity = 3,
+                ItemLevel = 730,
+                EquipLevel = 100,
+                StackSize = 1,
+                IsUntradable = true,
+            },
+            [9002] = new()
+            {
+                ItemId = 9002,
+                Name = "Dungeon Coat of Casting",
+                UiCategoryName = "Body",
+                IsEquippable = true,
+                Rarity = 2,
+                ItemLevel = 660,
+                EquipLevel = 95,
+                StackSize = 1,
+                IsUntradable = true,
+            },
+        });
+
+        var ringKey = OwnershipAssessment.MakeSlotKey("player:armoury", "ArmoryRings", 0);
+        var coatKey = OwnershipAssessment.MakeSlotKey("saddlebag:0", "SaddleBag1", 0);
+        var dispositions = new Dictionary<string, DispositionDecision>(StringComparer.Ordinal)
+        {
+            [ringKey] = new()
+            {
+                ItemId = 9001,
+                IdentityKey = "stack:9001:0",
+                Action = ItemDisposition.OffLimits,
+                Reason = "equipped or member of an active gearset",
+                Confidence = 1.0f,
+                Classification = new ClassificationResult
+                {
+                    ItemId = 9001,
+                    IdentityKey = "stack:9001:0",
+                    Tags = new HashSet<string> { ClassificationTags.Protected },
+                    Evaluations = [],
+                },
+            },
+            [coatKey] = new()
+            {
+                ItemId = 9002,
+                IdentityKey = "stack:9002:0",
+                Action = ItemDisposition.OffLimits,
+                Reason = "equipped or member of an active gearset",
+                Confidence = 1.0f,
+                Classification = new ClassificationResult
+                {
+                    ItemId = 9002,
+                    IdentityKey = "stack:9002:0",
+                    Tags = new HashSet<string> { ClassificationTags.Protected },
+                    Evaluations = [],
+                },
+            },
+        };
+
+        var settings = new PlanningSettings();
+        // Deliberately pass gearsetLockedSlotKeys: null to verify disposition gearset protection alone blocks GC turn-in
+        var layout = _planner.GenerateLayout(state, metadata, dispositions, new Dictionary<uint, UserItemOverride>(), settings, now);
+
+        var ringPlacement = Assert.Single(layout.Placements, p => p.OriginalStack.ItemId == 9001);
+        Assert.Equal("player:armoury", ringPlacement.TargetContainerId);
+        Assert.False(ringPlacement.StageInInventory3Plus);
+        Assert.DoesNotContain("Grand Company", ringPlacement.Reason, StringComparison.OrdinalIgnoreCase);
+
+        var coatPlacement = Assert.Single(layout.Placements, p => p.OriginalStack.ItemId == 9002);
+        Assert.False(coatPlacement.StageInInventory3Plus);
+        Assert.DoesNotContain("Grand Company", coatPlacement.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static CharacterInventoryState MakeState(DateTimeOffset now, List<ContainerStateEntry> containers) => new()
     {
         CharacterContentId = 1,

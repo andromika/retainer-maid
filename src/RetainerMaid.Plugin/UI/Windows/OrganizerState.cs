@@ -529,6 +529,17 @@ public sealed class OrganizerState
     private readonly HashSet<string> _unavailableRetainers = new(StringComparer.Ordinal);
     public HashSet<string> PoppedOutContainerIds { get; } = new(StringComparer.Ordinal);
 
+    public sealed record OrganizerToast(
+        int Id,
+        string Message,
+        bool IsError,
+        DateTimeOffset CreatedAtUtc,
+        TimeSpan Duration);
+
+    private readonly object _toastLock = new();
+    private readonly List<OrganizerToast> _toasts = [];
+    private int _nextToastId;
+
     public string? LastFeedbackMessage { get; private set; }
     public bool LastFeedbackIsError { get; private set; }
 
@@ -552,6 +563,46 @@ public sealed class OrganizerState
     {
         LastFeedbackMessage = message;
         LastFeedbackIsError = isError;
+
+        lock (_toastLock)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                _toasts.Clear();
+                return;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var duration = isError ? TimeSpan.FromSeconds(6.5) : TimeSpan.FromSeconds(4.5);
+            if (_toasts.Count > 0 && string.Equals(_toasts[^1].Message, message, StringComparison.Ordinal))
+            {
+                _toasts[^1] = _toasts[^1] with { IsError = isError, CreatedAtUtc = now, Duration = duration };
+                return;
+            }
+
+            _toasts.Add(new OrganizerToast(++_nextToastId, message, isError, now, duration));
+            while (_toasts.Count > 4)
+            {
+                _toasts.RemoveAt(0);
+            }
+        }
+    }
+
+    public IReadOnlyList<OrganizerToast> GetActiveToasts(DateTimeOffset nowUtc)
+    {
+        lock (_toastLock)
+        {
+            _toasts.RemoveAll(t => nowUtc - t.CreatedAtUtc >= t.Duration);
+            return _toasts.ToList();
+        }
+    }
+
+    public void DismissToast(int toastId)
+    {
+        lock (_toastLock)
+        {
+            _toasts.RemoveAll(t => t.Id == toastId);
+        }
     }
 
     public void MarkDirty() { _dirty = true; _sourceContainers = null; _limboDirty = true; _limboContainer = null; }
