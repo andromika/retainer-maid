@@ -1,6 +1,7 @@
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
 
@@ -12,7 +13,8 @@ public interface IPlanValidationService
         CharacterInventoryState state,
         ProposedLayout layout,
         MoveGraph moveGraph,
-        IReadOnlyDictionary<string, DispositionDecision> dispositions);
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IMetadataService? metadataService = null);
 }
 
 public sealed class PlanValidationService : IPlanValidationService
@@ -21,7 +23,8 @@ public sealed class PlanValidationService : IPlanValidationService
         CharacterInventoryState state,
         ProposedLayout layout,
         MoveGraph moveGraph,
-        IReadOnlyDictionary<string, DispositionDecision> dispositions)
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IMetadataService? metadataService = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(layout);
@@ -110,7 +113,7 @@ public sealed class PlanValidationService : IPlanValidationService
             }
         }
 
-        // 5. Simulate intermediate slot counts when MoveGraph is feasible
+        // 5. Simulate intermediate slot counts and unique-item constraints when MoveGraph is feasible
         if (moveGraph.IsFeasible)
         {
             var occupied = state.Containers.ToDictionary(
@@ -118,7 +121,35 @@ public sealed class PlanValidationService : IPlanValidationService
                 c => c.Snapshot.Items.Count,
                 StringComparer.Ordinal);
 
-            foreach (var op in moveGraph.Operations.OrderBy(o => o.WaveIndex))
+            string GetUniqueScope(string containerId)
+                => containersById.TryGetValue(containerId, out var e)
+                   && e.Snapshot.Type is ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped
+                    ? "scope:player"
+                    : containerId;
+
+            var uniqueInScope = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
+            if (metadataService is not null)
+            {
+                foreach (var c in state.Containers)
+                {
+                    var scope = GetUniqueScope(c.Snapshot.ContainerId);
+                    if (!uniqueInScope.TryGetValue(scope, out var set))
+                    {
+                        set = new HashSet<uint>();
+                        uniqueInScope[scope] = set;
+                    }
+
+                    foreach (var item in c.Snapshot.Items)
+                    {
+                        if (metadataService.GetItemMetadata(item.ItemId)?.IsUnique == true)
+                        {
+                            set.Add(item.ItemId);
+                        }
+                    }
+                }
+            }
+
+            foreach (var op in moveGraph.Operations)
             {
                 if (op.Kind == MoveOperationKind.ConsolidateMerge)
                 {
@@ -139,6 +170,35 @@ public sealed class PlanValidationService : IPlanValidationService
                     && occupied[op.DestinationContainerId] > dstEntry.Snapshot.Capacity)
                 {
                     errors.Add($"Operation {op.OperationId} exceeds capacity of '{dstEntry.Snapshot.DisplayName}' ({occupied[op.DestinationContainerId]}/{dstEntry.Snapshot.Capacity}).");
+                }
+
+                if (metadataService?.GetItemMetadata(op.ItemId)?.IsUnique == true)
+                {
+                    var srcScope = GetUniqueScope(op.SourceContainerId);
+                    var dstScope = GetUniqueScope(op.DestinationContainerId);
+                    if (!string.Equals(srcScope, dstScope, StringComparison.Ordinal))
+                    {
+                        if (uniqueInScope.TryGetValue(dstScope, out var dstSet) && dstSet.Contains(op.ItemId))
+                        {
+                            var dstName = containersById.TryGetValue(op.DestinationContainerId, out var de)
+                                ? de.Snapshot.DisplayName
+                                : op.DestinationContainerId;
+                            errors.Add($"Operation {op.OperationId} would place duplicate unique item #{op.ItemId} into '{dstName}'.");
+                        }
+                        else
+                        {
+                            if (uniqueInScope.TryGetValue(srcScope, out var srcSet))
+                            {
+                                srcSet.Remove(op.ItemId);
+                            }
+                            if (!uniqueInScope.TryGetValue(dstScope, out var targetSet))
+                            {
+                                targetSet = new HashSet<uint>();
+                                uniqueInScope[dstScope] = targetSet;
+                            }
+                            targetSet.Add(op.ItemId);
+                        }
+                    }
                 }
             }
         }

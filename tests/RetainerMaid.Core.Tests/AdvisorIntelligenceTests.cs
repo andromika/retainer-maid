@@ -315,9 +315,9 @@ public sealed class AdvisorIntelligenceTests : IDisposable
         {
             // 1. Good MB deal in retainer
             [100] = new() { ItemId = 100, Name = "Rare Dye", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
-            // 2. Bad MB deal low-qty crafting mat -> Sell to NPC
+            // 2. Bad MB deal low-qty crafting mat -> routed to Doman Enclave first (low-price trash!)
             [101] = new() { ItemId = 101, Name = "Leftover Ore", UiCategoryName = "Stone", StackSize = 999, VendorSellPrice = 15, IsCraftingIngredient = true },
-            // 3. Regular NPC trash -> Sell to NPC (same card as #101!)
+            // 3. Regular NPC trash (large stack exceeding 10k base Doman cap -> fills Doman cap, overflow goes to Sell to NPC)
             [102] = new() { ItemId = 102, Name = "Old Potion", UiCategoryName = "Medicine", StackSize = 999, VendorSellPrice = 25 },
             // 4. Unregistered Triple Triad card
             [103] = new() { ItemId = 103, Name = "Bahamut Card", UiCategoryName = "Triple Triad Card", ItemActionType = 3357, ItemActionData0 = 77, StackSize = 999 },
@@ -346,7 +346,7 @@ public sealed class AdvisorIntelligenceTests : IDisposable
         var state = MakeState(now, [
             MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
                 MakeStack("player:inventory", "Inventory1", 0, 101, 4, now),
-                MakeStack("player:inventory", "Inventory1", 1, 102, 5, now),
+                MakeStack("player:inventory", "Inventory1", 1, 102, 420, now),
                 MakeStack("player:inventory", "Inventory1", 2, 103, 1, now),
                 MakeStack("player:inventory", "Inventory1", 3, 104, 1, now),
                 MakeStack("player:inventory", "Inventory1", 4, 105, 1, now),
@@ -370,7 +370,17 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             [100] = new()
             {
                 ItemId = 100, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
-                Record = new MarketPriceRecord { ItemId = 100, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 50000, RegularSaleVelocity = 15.0, FetchedAtUtc = now },
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 100,
+                    Scope = MarketScope.HomeWorld,
+                    ScopeName = "Gilgamesh",
+                    MinPriceNq = 50000,
+                    AveragePurchasePrice3DaysNq = 50000,
+                    LastPurchaseTimeUtc = now.AddDays(-1),
+                    RegularSaleVelocity = 15.0,
+                    FetchedAtUtc = now,
+                },
             },
             [101] = new()
             {
@@ -440,16 +450,16 @@ public sealed class AdvisorIntelligenceTests : IDisposable
         Assert.Equal(95000, mb.EstimatedGil);
 
         var npc = groups.Single(g => g.Category == AdvisoryCategory.NpcSale);
-        Assert.Equal(2, npc.StackCount); // bad-deal craft mat (#101) + NPC trash (#102) in ONE card
-        Assert.Contains(npc.AffectedStacks, s => s.ItemId == 101);
+        Assert.Single(npc.AffectedStacks); // Overflow of #102 beyond the 10k base Doman Enclave cap
         Assert.Contains(npc.AffectedStacks, s => s.ItemId == 102);
 
         var gc = groups.Single(g => g.Category == AdvisoryCategory.GrandCompanyExpertDelivery);
-        Assert.Equal(2, gc.StackCount); // green dungeon gear (#109) + blue raid ring (#110) in ONE card
+        Assert.Equal(2, gc.StackCount); // green dungeon gear (#109) + undyeable blue raid ring (#110) in ONE card
 
         var doman = groups.Single(g => g.Category == AdvisoryCategory.DomanEnclave);
-        Assert.Single(doman.AffectedStacks);
-        Assert.Equal(15000, doman.EstimatedGil); // 3 * 2500 * 2
+        Assert.Equal(20_000, doman.EstimatedGil); // Capped at 20,000g/wk (10,000g base value)
+        Assert.Contains(doman.AffectedStacks, s => s.ItemId == 101); // Low-price trash prioritized for Doman Enclave
+        Assert.Contains(doman.AffectedStacks, s => s.ItemId == 102);
 
         var trash = groups.Single(g => g.Category == AdvisoryCategory.Desynthesis);
         Assert.Single(trash.AffectedStacks);
@@ -487,7 +497,17 @@ public sealed class AdvisorIntelligenceTests : IDisposable
             [200] = new()
             {
                 ItemId = 200, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
-                Record = new MarketPriceRecord { ItemId = 200, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 25000, RegularSaleVelocity = 15.0, FetchedAtUtc = now },
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 200,
+                    Scope = MarketScope.HomeWorld,
+                    ScopeName = "Gilgamesh",
+                    MinPriceNq = 25000,
+                    AveragePurchasePrice3DaysNq = 25000,
+                    LastPurchaseTimeUtc = now.AddDays(-1),
+                    RegularSaleVelocity = 15.0,
+                    FetchedAtUtc = now,
+                },
             },
         };
 
@@ -496,6 +516,233 @@ public sealed class AdvisorIntelligenceTests : IDisposable
 
         Assert.DoesNotContain(advisories, a => a.Category == AdvisoryCategory.DomanEnclave);
         Assert.Contains(advisories, a => a.Category == AdvisoryCategory.MarketBoardDeal && a.ItemId == 200);
+    }
+
+    [Fact]
+    public void AdvisoryService_MarketBoardDeal_RequiresPurchaseInLast7Days_Uses3DayAverage_AndIgnoresOverblownPrices()
+    {
+        var now = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [301] = new() { ItemId = 301, Name = "Overblown Listing Good Item", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+            [302] = new() { ItemId = 302, Name = "Bought 5 Days Ago Item", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+            [303] = new() { ItemId = 303, Name = "Bought 8 Days Ago Item", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+            [304] = new() { ItemId = 304, Name = "Never Bought Item", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+            [305] = new() { ItemId = 305, Name = "Overblown Cheap Item", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 01", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 301, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 1, 302, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 2, 303, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 3, 304, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 4, 305, 1, now),
+            ], retainerId: 1),
+        ]);
+
+        var prices = new Dictionary<uint, MarketPriceEvaluation>
+        {
+            // 301: Listed at 5,000,000g (250x overblown), actual 3-day avg is 20,000g, bought 2d ago -> good deal at ~19,000g net.
+            [301] = new()
+            {
+                ItemId = 301, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 301, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                    MinPriceNq = 5_000_000, CurrentAveragePrice = 20_000, AveragePurchasePrice3DaysNq = 20_000,
+                    LastPurchaseTimeUtc = now.AddDays(-2), RegularSaleVelocity = 12.0, FetchedAtUtc = now,
+                },
+            },
+            // 302: Bought 5 days ago (within 7d), no 3-day purchases, average 15,000g -> good deal.
+            [302] = new()
+            {
+                ItemId = 302, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 302, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                    MinPriceNq = 15_000, CurrentAveragePrice = 15_000,
+                    LastPurchaseTimeUtc = now.AddDays(-5), RegularSaleVelocity = 12.0, FetchedAtUtc = now,
+                },
+            },
+            // 303: Last bought 8 days ago -> outside 7d window -> NOT a good deal.
+            [303] = new()
+            {
+                ItemId = 303, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 303, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                    MinPriceNq = 50_000, CurrentAveragePrice = 50_000,
+                    LastPurchaseTimeUtc = now.AddDays(-8), RegularSaleVelocity = 12.0, FetchedAtUtc = now,
+                },
+            },
+            // 304: Never bought (LastPurchaseTimeUtc null) -> NOT a good deal.
+            [304] = new()
+            {
+                ItemId = 304, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 304, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                    MinPriceNq = 50_000, CurrentAveragePrice = 50_000,
+                    LastPurchaseTimeUtc = null, RegularSaleVelocity = 12.0, FetchedAtUtc = now,
+                },
+            },
+            // 305: Listed at 50,000g (500x overblown), actual 3-day avg is 100g -> NOT a good deal (100g < 1,000g min).
+            [305] = new()
+            {
+                ItemId = 305, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord
+                {
+                    ItemId = 305, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                    MinPriceNq = 50_000, CurrentAveragePrice = 100, AveragePurchasePrice3DaysNq = 100,
+                    LastPurchaseTimeUtc = now.AddDays(-1), RegularSaleVelocity = 15.0, FetchedAtUtc = now,
+                },
+            },
+        };
+
+        var advisories = new AdvisoryService().GenerateAdvisories(
+            state, meta, prices, new Dictionary<string, DispositionDecision>(), ownership: null);
+
+        var mbDeals = advisories.Where(a => a.Category == AdvisoryCategory.MarketBoardDeal).ToList();
+        Assert.Equal(2, mbDeals.Count);
+
+        var deal301 = Assert.Single(mbDeals, d => d.ItemId == 301);
+        Assert.Equal(19_000, deal301.EstimatedGil); // 20,000 * 0.95, NOT 5,000,000 * 0.95
+
+        Assert.Contains(mbDeals, d => d.ItemId == 302);
+        Assert.DoesNotContain(mbDeals, d => d.ItemId is 303 or 304 or 305);
+    }
+
+    [Fact]
+    public void AdvisoryService_DomanEnclave_CapsAt20kWeeklyPayout_PrioritizesLowPriceTrash_AndOverflowsToNpcSale()
+    {
+        var now = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [401] = new() { ItemId = 401, Name = "Low Price Junk", UiCategoryName = "Miscellany", StackSize = 999, VendorSellPrice = 100 },
+            [402] = new() { ItemId = 402, Name = "Allagan Gold Piece", UiCategoryName = "Miscellany", StackSize = 999, VendorSellPrice = 2500 },
+        });
+
+        // Case 1: Low-price trash (2,000g base -> 4,000g Doman) + 5x Allagan Gold Piece (12,500g base).
+        // Doman should take all low-price trash (4,000g) + 3x Allagan Gold Pieces (15,000g) = 19,000g (4th would only yield 1,000g <= 2,500g NPC).
+        // Excess Allagan Gold Pieces must NOT be dumped to regular NPC Sale.
+        var state1 = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 401, 20, now),
+                MakeStack("player:inventory", "Inventory1", 1, 402, 5, now),
+            ]),
+        ]);
+        var dispositions1 = new Dictionary<string, DispositionDecision>
+        {
+            ["player:inventory|Inventory1|0"] = MakeDecision(401, ItemDisposition.PrepareForNpcSale),
+        };
+
+        var advisories1 = new AdvisoryService().GenerateAdvisories(
+            state1, meta, new Dictionary<uint, MarketPriceEvaluation>(), dispositions1, ownership: null);
+
+        var doman1 = advisories1.Where(a => a.Category == AdvisoryCategory.DomanEnclave).ToList();
+        Assert.Equal(2, doman1.Count);
+        Assert.Equal(19_000, doman1.Sum(d => d.EstimatedGil));
+        Assert.True(doman1.Sum(d => d.EstimatedGil) <= AdvisoryService.DomanEnclaveWeeklyPayoutCapGil);
+        Assert.Contains(doman1, d => d.ItemId == 401 && d.Quantity == 20 && d.EstimatedGil == 4_000);
+        Assert.Contains(doman1, d => d.ItemId == 402 && d.Quantity == 3 && d.EstimatedGil == 15_000);
+        Assert.DoesNotContain(advisories1, a => a.Category == AdvisoryCategory.NpcSale);
+
+        // Case 2: Low-price trash alone exceeds 10,000g base (150 * 100g = 15,000g base).
+        // First 100 units (10,000g base -> 20,000g payout) go to Doman Enclave; remaining 50 units (5,000g) overflow to NPC Sale.
+        var state2 = MakeState(now, [
+            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
+                MakeStack("player:inventory", "Inventory1", 0, 401, 150, now),
+            ]),
+        ]);
+        var advisories2 = new AdvisoryService().GenerateAdvisories(
+            state2, meta, new Dictionary<uint, MarketPriceEvaluation>(), dispositions1, ownership: null);
+
+        var doman2 = Assert.Single(advisories2, a => a.Category == AdvisoryCategory.DomanEnclave);
+        Assert.Equal(100, doman2.Quantity);
+        Assert.Equal(20_000, doman2.EstimatedGil);
+
+        var npc2 = Assert.Single(advisories2, a => a.Category == AdvisoryCategory.NpcSale);
+        Assert.Equal(50, npc2.Quantity);
+        Assert.Equal(5_000, npc2.EstimatedGil);
+    }
+
+    [Fact]
+    public void AdvisoryService_TrashGear_ExcludesGlamourGear_RequiresEquipLevelAndItemLevelAboveOne()
+    {
+        var now = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [501] = new() { ItemId = 501, Name = "Lv1 IL1 Glam Coat", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 1, ItemLevel = 1, DesynthLevel = 1, VendorSellPrice = 10 },
+            [502] = new() { ItemId = 502, Name = "Lv1 IL90 Crafted Glam Coat", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 1, ItemLevel = 90, DesynthLevel = 90, VendorSellPrice = 50 },
+            [503] = new() { ItemId = 503, Name = "Lv50 IL1 Glam Boots", UiCategoryName = "Feet", IsEquippable = true, Rarity = 1, EquipLevel = 50, ItemLevel = 1, DesynthLevel = 1, VendorSellPrice = 10 },
+            [504] = new() { ItemId = 504, Name = "Iron Cuirass", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 30, ItemLevel = 30, DesynthLevel = 30, VendorSellPrice = 120 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 01", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 501, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 1, 502, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 2, 503, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 3, 504, 1, now),
+            ], retainerId: 1),
+        ]);
+
+        var advisories = new AdvisoryService().GenerateAdvisories(
+            state, meta, new Dictionary<uint, MarketPriceEvaluation>(), new Dictionary<string, DispositionDecision>(), ownership: null);
+
+        var trash = advisories.Where(a => a.Category == AdvisoryCategory.Desynthesis).ToList();
+        var only = Assert.Single(trash);
+        Assert.Equal(504u, only.ItemId);
+        Assert.DoesNotContain(trash, a => a.ItemId is 501 or 502 or 503);
+    }
+
+    [Fact]
+    public void AdvisoryService_GrandCompanyTurnIn_ExcludesDyeableRaidAndGoodItems_AllowsUndyeableNormalRaidGear()
+    {
+        var now = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            // Undyeable normal raid gear (Rarity 3, DyeCount 0) -> OK for GC!
+            [601] = new() { ItemId = 601, Name = "Anabaseios Jacket of Aiming", UiCategoryName = "Body", IsEquippable = true, Rarity = 3, EquipLevel = 90, ItemLevel = 640, IsUntradable = true, DyeCount = 0 },
+            // Dyeable normal raid / savage gear (Rarity 3, DyeCount 2) -> MUST NOT be offered to GC!
+            [602] = new() { ItemId = 602, Name = "Ascension Jacket of Aiming", UiCategoryName = "Body", IsEquippable = true, Rarity = 3, EquipLevel = 90, ItemLevel = 660, IsUntradable = true, DyeCount = 2 },
+            // Augmented tomestone accessory (Rarity 3, DyeCount 0, Augmented) -> MUST NOT be offered to GC!
+            [603] = new() { ItemId = 603, Name = "Augmented Credendum Earring of Fending", UiCategoryName = "Earrings", IsEquippable = true, Rarity = 3, EquipLevel = 90, ItemLevel = 660, IsUntradable = true, DyeCount = 0 },
+            // Ultimate weapon (Rarity 3, DyeCount 0) -> MUST NOT be offered to GC!
+            [604] = new() { ItemId = 604, Name = "Ultimate Dreadwyrm Blade", UiCategoryName = "Gladiator's Arm", IsEquippable = true, Rarity = 3, EquipLevel = 70, ItemLevel = 375, IsUntradable = true, DyeCount = 0 },
+            // Crafted green gear -> MUST NOT be offered to GC!
+            [605] = new() { ItemId = 605, Name = "Archeo Kingdom Cuirass", UiCategoryName = "Body", IsEquippable = true, Rarity = 2, EquipLevel = 100, ItemLevel = 710, IsUntradable = false, IsCraftableResult = true },
+            // HQ green gear -> MUST NOT be offered to GC!
+            [606] = new() { ItemId = 606, Name = "Diadochos Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 2, EquipLevel = 90, ItemLevel = 640, IsUntradable = false },
+            // Standard untradable green dungeon gear -> OK for GC!
+            [607] = new() { ItemId = 607, Name = "Vanguard Gloves of Fending", UiCategoryName = "Hands", IsEquippable = true, Rarity = 2, EquipLevel = 97, ItemLevel = 672, IsUntradable = true, DyeCount = 1 },
+        });
+
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 01", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 601, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 1, 602, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 2, 603, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 3, 604, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 4, 605, 1, now),
+                new ItemStack { ContainerId = "retainer:1", SubContainerKey = "RetainerPage1", SlotIndex = 5, ItemId = 606, Quantity = 1, IsHq = true, CapturedAtUtc = now, IdentityKey = "inst:606:5" },
+                MakeStack("retainer:1", "RetainerPage1", 6, 607, 1, now),
+            ], retainerId: 1),
+        ]);
+
+        var advisories = new AdvisoryService().GenerateAdvisories(
+            state, meta, new Dictionary<uint, MarketPriceEvaluation>(), new Dictionary<string, DispositionDecision>(), ownership: null,
+            new AdvisoryContext { PlanningSettings = new PlanningSettings(), Rules = new RuleSettings() });
+
+        var gc = advisories.Where(a => a.Category == AdvisoryCategory.GrandCompanyExpertDelivery).Select(a => a.ItemId).ToList();
+        Assert.Contains(601u, gc);
+        Assert.Contains(607u, gc);
+        Assert.DoesNotContain(602u, gc);
+        Assert.DoesNotContain(603u, gc);
+        Assert.DoesNotContain(604u, gc);
+        Assert.DoesNotContain(605u, gc);
+        Assert.DoesNotContain(606u, gc);
     }
 
     [Fact]

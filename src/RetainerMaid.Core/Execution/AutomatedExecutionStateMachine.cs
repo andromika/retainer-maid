@@ -32,15 +32,35 @@ public sealed class AutomatedExecutionSettings
 
 public sealed class AutomatedExecutionStateMachine
 {
+    private const int MaxDeferralsPerOperation = 3;
+    public const int MaxPasses = 2;
+
+    private sealed record SourceOverride(
+        string SourceContainerId,
+        string SourceSubContainerKey,
+        int SourceSlotIndex,
+        ulong? RequiredRetainerId);
+
     private readonly ILiveMovementDriver _driver;
     private readonly IExecutionJournalRepository _journalRepository;
     private readonly IMetadataService _metadataService;
     private readonly AutomatedExecutionSettings _settings;
     private readonly ILogSink _log;
 
+    private CharacterInventoryState? _baselineState;
+    private string _playerContainerId = "player:inventory";
     private HashSet<string> _protectedSlotKeys = new(StringComparer.Ordinal);
+    private Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int> _desiredQuantities = new();
+    private readonly Dictionary<string, ContainerSnapshot> _latestSnapshots = new(StringComparer.Ordinal);
+    private readonly List<ExecutionJournalEntry> _queue = [];
+    private readonly Dictionary<string, int> _deferralCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SourceOverride> _sourceOverrides = new(StringComparer.Ordinal);
+
     private ExecutionJournalEntry? _inFlightEntry;
     private MovementCommand? _inFlightCommand;
+    private string? _currentStopContainerId;
+    private bool _touchedCurrentStop;
+    private bool _sortedPlayerOnFinalExit;
     private int _baselineSourceQty;
     private int _baselineDestTotalQty;
     private DateTimeOffset _ackDeadlineUtc;
@@ -50,8 +70,12 @@ public sealed class AutomatedExecutionStateMachine
 
     public AutomatedExecutionState State { get; private set; } = AutomatedExecutionState.Idle;
     public ExecutionRunRecord? ActiveRun { get; private set; }
+    public IReadOnlyList<ExecutionMacroStep> MacroSteps { get; private set; } = [];
     public string StatusMessage { get; private set; } = "Idle.";
     public ulong? WaitingForRetainerId { get; private set; }
+    public int CurrentPass { get; private set; } = 1;
+    public int DeferredCount { get; private set; }
+    public int SkippedCount { get; private set; }
 
     public bool IsActive => State is AutomatedExecutionState.Running
         or AutomatedExecutionState.WaitingForRetainer
@@ -100,6 +124,22 @@ public sealed class AutomatedExecutionStateMachine
             return false;
         }
 
+        _baselineState = baselineState;
+        _playerContainerId = baselineState.Containers
+            .Select(c => c.Snapshot)
+            .FirstOrDefault(s => s.Type == ContainerType.PlayerInventory)
+            ?.ContainerId ?? "player:inventory";
+
+        _latestSnapshots.Clear();
+        foreach (var c in baselineState.Containers)
+        {
+            _latestSnapshots[c.Snapshot.ContainerId] = c.Snapshot;
+        }
+
+        _desiredQuantities = ComputeDesiredQuantities(baselineState, plan);
+        MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(baselineState, plan.MoveGraph);
+        CurrentPass = 1;
+
         _protectedSlotKeys = plan.Layout.Placements
             .Where(p => p.IsProtected)
             .Select(p => OwnershipAssessment.MakeSlotKey(
@@ -143,14 +183,24 @@ public sealed class AutomatedExecutionStateMachine
 
         _journalRepository.CreateExecutionRun(ActiveRun);
 
+        _queue.Clear();
+        _queue.AddRange(entries);
+        _deferralCounts.Clear();
+        _sourceOverrides.Clear();
+        DeferredCount = 0;
+        SkippedCount = 0;
+
         _inFlightEntry = null;
         _inFlightCommand = null;
+        _currentStopContainerId = null;
+        _touchedCurrentStop = false;
+        _sortedPlayerOnFinalExit = false;
         _emergencyStopRequested = false;
         WaitingForRetainerId = null;
         _retainerWaitDeadlineUtc = null;
         _nextAllowedOpUtc = nowUtc;
         State = AutomatedExecutionState.Running;
-        StatusMessage = $"Started automated run ({entries.Count} operation(s)).";
+        StatusMessage = $"Started automated run ({MacroSteps.Count} plan step(s), {entries.Count} operation(s)).";
         return true;
     }
 
@@ -236,66 +286,137 @@ public sealed class AutomatedExecutionStateMachine
             return;
         }
 
-        // 4. Find next incomplete operation.
-        var next = ActiveRun.Entries
-            .OrderBy(e => e.SequenceOrder)
-            .FirstOrDefault(e => e.Status == OperationJournalStatus.Pending);
-
+        // 4. Find next pending operation from the execution queue.
+        var next = _queue.FirstOrDefault(e => e.Status == OperationJournalStatus.Pending);
         if (next is null)
         {
+            // Sort the last visited container before exiting it.
+            if (_currentStopContainerId is not null && _touchedCurrentStop)
+            {
+                var exitContainer = _currentStopContainerId;
+                _touchedCurrentStop = false;
+                _currentStopContainerId = null;
+                if (_driver.TrySortContainer(exitContainer, out _))
+                {
+                    if (string.Equals(exitContainer, _playerContainerId, StringComparison.Ordinal))
+                    {
+                        _sortedPlayerOnFinalExit = true;
+                    }
+                    _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+                    StatusMessage = $"Sorted {exitContainer} on exit.";
+                    return;
+                }
+            }
+
+            // Before completing, run a second verification pass to ensure every planned item
+            // actually landed in its designated container.
+            if (CurrentPass < MaxPasses && TryStartVerificationPass(nowUtc))
+            {
+                _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+                return;
+            }
+
+            // Also sort Player Inventory on final exit if it wasn't already sorted above.
+            if (!_sortedPlayerOnFinalExit)
+            {
+                _sortedPlayerOnFinalExit = true;
+                if (_driver.TrySortContainer(_playerContainerId, out _))
+                {
+                    _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+                    StatusMessage = "Sorted Player Inventory on exit.";
+                    return;
+                }
+            }
+
             ActiveRun.Status = ExecutionRunStatus.Completed;
             ActiveRun.UpdatedAtUtc = nowUtc;
             _journalRepository.UpdateRunStatus(ActiveRun.ExecutionId, ExecutionRunStatus.Completed, nowUtc);
             State = AutomatedExecutionState.Completed;
             WaitingForRetainerId = null;
-            StatusMessage = "Automated execution completed and verified.";
+            StatusMessage = SkippedCount > 0
+                ? $"Automated execution completed after Pass {CurrentPass} ({SkippedCount} skipped, {DeferredCount} deferred)."
+                : $"Automated execution completed and verified (Pass {CurrentPass}).";
             return;
         }
 
-        // 5. Verify dependencies.
-        var completedIds = ActiveRun.Entries
-            .Where(e => IsCompleted(e.Status))
-            .Select(e => e.OperationId)
-            .ToHashSet(StringComparer.Ordinal);
-        var missingDep = next.DependsOnOperationIds.FirstOrDefault(d => !completedIds.Contains(d));
-        if (missingDep is not null)
+        // 4b. If transitioning away from a visited inventory to a different one, sort the current
+        // inventory in-game BEFORE closing/leaving it.
+        var nextStopContainerId = GetStopContainerId(next);
+        if (_currentStopContainerId is not null
+            && _touchedCurrentStop
+            && !string.Equals(_currentStopContainerId, nextStopContainerId, StringComparison.Ordinal))
         {
-            HaltWithError(next, $"Dependency '{missingDep}' not completed.", nowUtc);
-            return;
+            var exitingContainer = _currentStopContainerId;
+            _touchedCurrentStop = false;
+            _currentStopContainerId = null;
+            if (_driver.TrySortContainer(exitingContainer, out _))
+            {
+                _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+                StatusMessage = $"Sorted {exitingContainer} before exiting.";
+                return;
+            }
         }
 
-        // 6. Verify protected item guard.
-        if (next.SourceSlotIndex >= 0)
+        // 5. Verify dependencies — defer behind pending dependency or skip if dependency was skipped.
+        var byId = ActiveRun.Entries.ToDictionary(e => e.OperationId, StringComparer.Ordinal);
+        foreach (var depId in next.DependsOnOperationIds)
         {
-            var slotKey = OwnershipAssessment.MakeSlotKey(next.SourceContainerId, next.SourceSubContainerKey, next.SourceSlotIndex);
+            if (!byId.TryGetValue(depId, out var dep))
+            {
+                SkipOperation(next, $"Dependency '{depId}' not found.", nowUtc);
+                return;
+            }
+
+            if (dep.Status == OperationJournalStatus.Skipped || dep.Status == OperationJournalStatus.Failed)
+            {
+                SkipOperation(next, $"Dependency '{depId}' was skipped.", nowUtc);
+                return;
+            }
+
+            if (!IsCompleted(dep.Status))
+            {
+                DeferOperation(next, $"Waiting for dependency '{depId}'; deferred.", nowUtc, promoteOpId: depId);
+                return;
+            }
+        }
+
+        var effSrcContainerId = GetEffectiveSourceContainerId(next);
+        var effSrcSubKey = GetEffectiveSourceSubKey(next);
+        var effSrcSlot = GetEffectiveSourceSlotIndex(next);
+        var effReqRetainerId = GetEffectiveRequiredRetainerId(next);
+
+        // 6. Verify protected item guard (skip protected slots, never halt).
+        if (effSrcSlot >= 0)
+        {
+            var slotKey = OwnershipAssessment.MakeSlotKey(effSrcContainerId, effSrcSubKey, effSrcSlot);
             if (_protectedSlotKeys.Contains(slotKey))
             {
-                HaltWithError(next, $"Safety violation: slot {slotKey} is protected/Off-Limits.", nowUtc);
+                SkipOperation(next, $"Protected/Off-Limits slot {slotKey}.", nowUtc);
                 return;
             }
         }
 
         // 7. Automatically navigate Summoning Bell / open required retainer if needed.
-        if (next.RequiredRetainerId.HasValue)
+        if (effReqRetainerId.HasValue)
         {
-            var nav = _driver.EnsureRetainerOpen(next.RequiredRetainerId.Value, nowUtc);
-            if (!HandleNavigationResult(next, nav, next.RequiredRetainerId.Value, $"opening Retainer {next.RequiredRetainerId.Value}", nowUtc))
+            var nav = _driver.EnsureRetainerOpen(effReqRetainerId.Value, nowUtc);
+            if (!HandleNavigationResult(next, nav, effReqRetainerId.Value, $"opening Retainer {effReqRetainerId.Value}", nowUtc))
             {
                 return;
             }
         }
 
         // 7b. Ensure required container windows (e.g., Player Inventory, Chocobo Saddlebag) are open before interacting.
-        var srcWin = _driver.EnsureContainerWindowOpen(next.SourceContainerId, nowUtc);
-        if (!HandleNavigationResult(next, srcWin, next.RequiredRetainerId, $"opening {next.SourceContainerId}", nowUtc))
+        var srcWin = _driver.EnsureContainerWindowOpen(effSrcContainerId, nowUtc);
+        if (!HandleNavigationResult(next, srcWin, effReqRetainerId, $"opening {effSrcContainerId}", nowUtc))
         {
             return;
         }
 
-        if (!string.Equals(next.DestinationContainerId, next.SourceContainerId, StringComparison.Ordinal))
+        if (!string.Equals(next.DestinationContainerId, effSrcContainerId, StringComparison.Ordinal))
         {
             var dstWin = _driver.EnsureContainerWindowOpen(next.DestinationContainerId, nowUtc);
-            if (!HandleNavigationResult(next, dstWin, next.RequiredRetainerId, $"opening {next.DestinationContainerId}", nowUtc))
+            if (!HandleNavigationResult(next, dstWin, effReqRetainerId, $"opening {next.DestinationContainerId}", nowUtc))
             {
                 return;
             }
@@ -305,32 +426,52 @@ public sealed class AutomatedExecutionStateMachine
         WaitingForRetainerId = null;
         State = AutomatedExecutionState.Running;
 
-        // 8. Live source & destination verification + slot resolution.
-        var liveSource = _driver.ReadLiveContainer(next.SourceContainerId, nowUtc);
-        var liveDest = string.Equals(next.SourceContainerId, next.DestinationContainerId, StringComparison.Ordinal)
+        // 8. Live source & destination verification.
+        var liveSource = ReadAndCacheLiveContainer(effSrcContainerId, nowUtc);
+        var liveDest = string.Equals(effSrcContainerId, next.DestinationContainerId, StringComparison.Ordinal)
             ? liveSource
-            : _driver.ReadLiveContainer(next.DestinationContainerId, nowUtc);
+            : ReadAndCacheLiveContainer(next.DestinationContainerId, nowUtc);
 
         if (liveSource is null || liveDest is null)
         {
-            HaltWithError(next, $"Live container '{(liveSource is null ? next.SourceContainerId : next.DestinationContainerId)}' is not loaded.", nowUtc);
+            DeferOrSkipOperation(
+                next,
+                $"Live container '{(liveSource is null ? effSrcContainerId : next.DestinationContainerId)}' not loaded.",
+                nowUtc);
             return;
         }
 
-        if (liveDest.Type == ContainerType.PlayerInventory
-            && liveSource.Type != ContainerType.PlayerInventory
-            && next.Kind != MoveOperationKind.ConsolidateMerge
-            && liveDest.Items.Count >= liveDest.Capacity)
+        // 8a. Prohibited unique-item collision guard: never allow two copies of a Unique item in the same inventory scope.
+        if (WouldViolateLiveUniqueConstraint(next, liveSource, liveDest, nowUtc))
         {
-            HaltWithError(next, "Insufficient live free space in Player Inventory (0 free slots) to retrieve item from retainer.", nowUtc);
+            HandleUniqueCollision(next, liveDest, nowUtc);
+            return;
+        }
+
+        // 8b. Live source item presence check — if missing, search other containers and defer.
+        var matchedSourceItem = FindMatchingSourceItem(liveSource, next, effSrcSubKey, effSrcSlot);
+        if (matchedSourceItem is null)
+        {
+            HandleMissingSourceItem(next, liveSource, liveDest, nowUtc);
+            return;
+        }
+
+        // 8c. Live free-space check — if insufficient space, jump to the next deposit step and defer.
+        var isNonMergeTransfer = !string.Equals(effSrcContainerId, next.DestinationContainerId, StringComparison.Ordinal)
+            && next.Kind != MoveOperationKind.ConsolidateMerge;
+        if (isNonMergeTransfer && liveDest.Capacity > 0 && liveDest.Items.Count >= liveDest.Capacity)
+        {
+            HandleInsufficientSpace(next, liveDest, nowUtc);
             return;
         }
 
         var maxStackSize = _metadataService.GetItemMetadata(next.ItemId)?.StackSize ?? 1;
-        var command = _driver.ResolveLiveSlotMove(next, liveSource, liveDest, maxStackSize);
+        var effectiveEntry = BuildEffectiveEntry(next);
+        var command = _driver.ResolveLiveSlotMove(effectiveEntry, liveSource, liveDest, maxStackSize);
         if (command is null)
         {
-            HaltWithError(next, $"Live verification failed for {next.OperationId}: expected item #{next.ItemId} x{next.Quantity} or destination slot unavailable.", nowUtc);
+            // Source item was verified present above, so null here means destination has no available slot -> insufficient space!
+            HandleInsufficientSpace(next, liveDest, nowUtc);
             return;
         }
 
@@ -348,7 +489,11 @@ public sealed class AutomatedExecutionStateMachine
 
         if (!_driver.TryIssueMove(command, out var err))
         {
-            HaltWithError(next, err ?? $"Driver rejected move for {next.OperationId}.", nowUtc);
+            next.Status = OperationJournalStatus.Pending;
+            next.ErrorMessage = err;
+            next.TimestampUtc = nowUtc;
+            _journalRepository.UpsertJournalEntry(next);
+            DeferOrSkipOperation(next, err ?? $"Driver rejected move for {next.OperationId}.", nowUtc);
             return;
         }
 
@@ -368,10 +513,10 @@ public sealed class AutomatedExecutionStateMachine
         var entry = _inFlightEntry!;
         var cmd = _inFlightCommand!;
 
-        var liveSource = _driver.ReadLiveContainer(cmd.SourceContainerId, nowUtc);
+        var liveSource = ReadAndCacheLiveContainer(cmd.SourceContainerId, nowUtc);
         var liveDest = string.Equals(cmd.SourceContainerId, cmd.DestinationContainerId, StringComparison.Ordinal)
             ? liveSource
-            : _driver.ReadLiveContainer(cmd.DestinationContainerId, nowUtc);
+            : ReadAndCacheLiveContainer(cmd.DestinationContainerId, nowUtc);
 
         if (liveSource is not null && liveDest is not null)
         {
@@ -402,6 +547,8 @@ public sealed class AutomatedExecutionStateMachine
 
                 _inFlightEntry = null;
                 _inFlightCommand = null;
+                _currentStopContainerId = GetStopContainerId(entry);
+                _touchedCurrentStop = true;
                 _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
                 State = AutomatedExecutionState.Running;
                 StatusMessage = $"Verified {entry.OperationId}.";
@@ -411,20 +558,18 @@ public sealed class AutomatedExecutionStateMachine
 
         if (nowUtc >= _ackDeadlineUtc)
         {
-            entry.Status = OperationJournalStatus.Failed;
-            entry.ErrorMessage = "Acknowledgement timeout — result uncertain. Reconcile before retrying.";
+            _inFlightEntry = null;
+            _inFlightCommand = null;
+            _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
+            State = AutomatedExecutionState.Running;
+
+            // Never halt on ack timeout: reset to Pending and defer once, or skip cleanly if retries exhausted.
+            entry.Status = OperationJournalStatus.Pending;
+            entry.ErrorMessage = "Ack timeout — deferred for verification.";
             entry.TimestampUtc = nowUtc;
             _journalRepository.UpsertJournalEntry(entry);
 
-            ActiveRun!.Status = ExecutionRunStatus.Interrupted;
-            ActiveRun.UpdatedAtUtc = nowUtc;
-            _journalRepository.UpdateRunStatus(ActiveRun.ExecutionId, ExecutionRunStatus.Interrupted, nowUtc);
-
-            _inFlightEntry = null;
-            _inFlightCommand = null;
-            State = AutomatedExecutionState.HaltedUncertain;
-            StatusMessage = $"HALTED (Uncertain): {entry.OperationId} timed out waiting for server confirmation. Do not retry blindly — reconcile first.";
-            _log.Warning(StatusMessage);
+            DeferOrSkipOperation(entry, $"Ack timeout on {entry.OperationId}", nowUtc);
         }
     }
 
@@ -453,7 +598,9 @@ public sealed class AutomatedExecutionStateMachine
             if (nowUtc >= _retainerWaitDeadlineUtc.Value)
             {
                 _retainerWaitDeadlineUtc = null;
-                HaltWithError(next, $"Timed out {actionDescription}: {nav.Message}", nowUtc);
+                WaitingForRetainerId = null;
+                State = AutomatedExecutionState.Running;
+                DeferOrSkipOperation(next, $"Timed out {actionDescription}: {nav.Message}", nowUtc);
                 return false;
             }
 
@@ -466,22 +613,700 @@ public sealed class AutomatedExecutionStateMachine
         return true;
     }
 
-    private void HaltWithError(ExecutionJournalEntry entry, string error, DateTimeOffset nowUtc)
+    private bool WouldViolateLiveUniqueConstraint(
+        ExecutionJournalEntry entry,
+        ContainerSnapshot liveSource,
+        ContainerSnapshot liveDest,
+        DateTimeOffset nowUtc)
     {
-        entry.Status = OperationJournalStatus.Failed;
-        entry.ErrorMessage = error;
+        if (_metadataService.GetItemMetadata(entry.ItemId)?.IsUnique != true)
+        {
+            return false;
+        }
+
+        var srcIsPlayerScope = liveSource.Type is ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped;
+        var dstIsPlayerScope = liveDest.Type is ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped;
+
+        if (srcIsPlayerScope && dstIsPlayerScope)
+        {
+            return false;
+        }
+
+        if (string.Equals(liveSource.ContainerId, liveDest.ContainerId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (liveDest.Items.Any(i => i.ItemId == entry.ItemId))
+        {
+            return true;
+        }
+
+        if (dstIsPlayerScope)
+        {
+            // FFXIV enforces player-side uniqueness across Player Inventory, Armoury Chest, and Equipped Gear.
+            foreach (var scopeId in new[] { _playerContainerId, "player:armoury", "player:equipped" })
+            {
+                if (string.Equals(scopeId, liveDest.ContainerId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var snap = _driver.ReadLiveContainer(scopeId, nowUtc);
+                if (snap is not null && snap.Items.Any(i => i.ItemId == entry.ItemId))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void HandleUniqueCollision(
+        ExecutionJournalEntry next,
+        ContainerSnapshot liveDest,
+        DateTimeOffset nowUtc)
+    {
+        var dstIsPlayerScope = liveDest.Type is ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped;
+
+        // Check if another pending operation moves this unique item OUT of the destination scope.
+        var clearingOp = _queue.FirstOrDefault(op =>
+            op.Status == OperationJournalStatus.Pending
+            && !string.Equals(op.OperationId, next.OperationId, StringComparison.Ordinal)
+            && op.ItemId == next.ItemId
+            && !string.Equals(GetEffectiveSourceContainerId(op), op.DestinationContainerId, StringComparison.Ordinal)
+            && (dstIsPlayerScope
+                ? string.Equals(GetEffectiveSourceContainerId(op), _playerContainerId, StringComparison.Ordinal)
+                  || string.Equals(GetEffectiveSourceContainerId(op), "player:armoury", StringComparison.Ordinal)
+                : string.Equals(GetEffectiveSourceContainerId(op), liveDest.ContainerId, StringComparison.Ordinal)));
+
+        if (clearingOp is not null && GetDeferralCount(next.OperationId) < MaxDeferralsPerOperation)
+        {
+            DeferOperation(
+                next,
+                $"Prohibited duplicate unique item #{next.ItemId} in '{liveDest.DisplayName}'; deferring until {clearingOp.OperationId} clears it.",
+                nowUtc,
+                promoteOpId: clearingOp.OperationId);
+            return;
+        }
+
+        SkipOperation(
+            next,
+            $"Prohibited move: '{liveDest.DisplayName}' already holds unique item #{next.ItemId}.",
+            nowUtc);
+    }
+
+    private void HandleMissingSourceItem(
+        ExecutionJournalEntry next,
+        ContainerSnapshot liveSource,
+        ContainerSnapshot liveDest,
+        DateTimeOffset nowUtc)
+    {
+        var found = FindItemElsewhere(next, liveSource.ContainerId, nowUtc);
+        if (found is not null)
+        {
+            if (string.Equals(found.Value.ContainerId, next.DestinationContainerId, StringComparison.Ordinal))
+            {
+                // Item is already in its target container.
+                next.Status = OperationJournalStatus.Reconciled;
+                next.AfterState = $"Reconciled: already in '{found.Value.DisplayName}'";
+                next.ErrorMessage = null;
+                next.TimestampUtc = nowUtc;
+                _journalRepository.UpsertJournalEntry(next);
+                _queue.Remove(next);
+                StatusMessage = $"Item #{next.ItemId} already in '{found.Value.DisplayName}'; reconciled {next.OperationId}.";
+                _log.Info(StatusMessage);
+                return;
+            }
+
+            if (GetDeferralCount(next.OperationId) < MaxDeferralsPerOperation)
+            {
+                _sourceOverrides[next.OperationId] = new SourceOverride(
+                    found.Value.ContainerId,
+                    found.Value.Stack.SubContainerKey,
+                    found.Value.Stack.SlotIndex,
+                    found.Value.RetainerId ?? next.RequiredRetainerId);
+
+                DeferOperation(
+                    next,
+                    $"Item #{next.ItemId} missing from '{liveSource.DisplayName}'; found in '{found.Value.DisplayName}', re-targeted and deferred.",
+                    nowUtc);
+                return;
+            }
+        }
+
+        DeferOrSkipOperation(
+            next,
+            $"Item #{next.ItemId} x{next.Quantity} missing from '{liveSource.DisplayName}'.",
+            nowUtc);
+    }
+
+    private void HandleInsufficientSpace(
+        ExecutionJournalEntry next,
+        ContainerSnapshot liveDest,
+        DateTimeOffset nowUtc)
+    {
+        var completedIds = ActiveRun!.Entries
+            .Where(e => IsCompleted(e.Status))
+            .Select(e => e.OperationId)
+            .ToHashSet(StringComparer.Ordinal);
+
+        // Find the next ready Deposit step (PlayerInventory -> another container) to free up space!
+        var nextDeposit = _queue.FirstOrDefault(op =>
+            op.Status == OperationJournalStatus.Pending
+            && !string.Equals(op.OperationId, next.OperationId, StringComparison.Ordinal)
+            && string.Equals(GetEffectiveSourceContainerId(op), _playerContainerId, StringComparison.Ordinal)
+            && !string.Equals(op.DestinationContainerId, _playerContainerId, StringComparison.Ordinal)
+            && (!string.Equals(op.DestinationContainerId, liveDest.ContainerId, StringComparison.Ordinal)
+                || liveDest.Type == ContainerType.PlayerInventory)
+            && op.DependsOnOperationIds.All(completedIds.Contains));
+
+        if (nextDeposit is not null && GetDeferralCount(next.OperationId) < MaxDeferralsPerOperation)
+        {
+            // Promote the entire deposit batch for that destination container to the front of the queue
+            // so we free space in bulk before retrying the deferred operation.
+            var depositTargetId = nextDeposit.DestinationContainerId;
+            var depositBatch = _queue
+                .Where(op =>
+                    op.Status == OperationJournalStatus.Pending
+                    && !string.Equals(op.OperationId, next.OperationId, StringComparison.Ordinal)
+                    && string.Equals(GetEffectiveSourceContainerId(op), _playerContainerId, StringComparison.Ordinal)
+                    && string.Equals(op.DestinationContainerId, depositTargetId, StringComparison.Ordinal)
+                    && op.DependsOnOperationIds.All(completedIds.Contains))
+                .ToList();
+
+            DeferOperation(
+                next,
+                $"Insufficient space in '{liveDest.DisplayName}' for {next.OperationId}; moving to deposit step ({depositTargetId}) and deferring.",
+                nowUtc,
+                promoteBatch: depositBatch);
+            return;
+        }
+
+        DeferOrSkipOperation(
+            next,
+            $"Insufficient space in '{liveDest.DisplayName}' for {next.OperationId}.",
+            nowUtc);
+    }
+
+    private (string ContainerId, string DisplayName, ulong? RetainerId, ItemStack Stack)? FindItemElsewhere(
+        ExecutionJournalEntry entry,
+        string excludedSourceContainerId,
+        DateTimeOffset nowUtc)
+    {
+        var candidateSnapshots = new List<ContainerSnapshot>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal) { excludedSourceContainerId };
+
+        // 1. Check live-readable containers first (Player Inventory, Armoury, Saddlebags, active retainer).
+        var probeIds = new List<string>
+        {
+            _playerContainerId,
+            "player:saddlebag",
+            "player:premium_saddlebag",
+            "player:armoury",
+        };
+        if (_baselineState is not null)
+        {
+            foreach (var c in _baselineState.Containers)
+            {
+                if (!probeIds.Contains(c.Snapshot.ContainerId, StringComparer.Ordinal))
+                {
+                    probeIds.Add(c.Snapshot.ContainerId);
+                }
+            }
+        }
+
+        foreach (var cid in probeIds)
+        {
+            if (!seenIds.Add(cid))
+            {
+                continue;
+            }
+
+            var live = _driver.ReadLiveContainer(cid, nowUtc);
+            if (live is not null)
+            {
+                candidateSnapshots.Add(live);
+                continue;
+            }
+
+            var cached = _baselineState?.Containers
+                .Select(c => c.Snapshot)
+                .FirstOrDefault(s => string.Equals(s.ContainerId, cid, StringComparison.Ordinal));
+            if (cached is not null)
+            {
+                candidateSnapshots.Add(cached);
+            }
+        }
+
+        // Prefer non-destination containers first (in case the item was moved to another staging container),
+        // then check destination container last (to detect already-moved items).
+        var ordered = candidateSnapshots
+            .OrderBy(s => string.Equals(s.ContainerId, entry.DestinationContainerId, StringComparison.Ordinal))
+            .ThenByDescending(s => s.Type == ContainerType.PlayerInventory)
+            .ToList();
+
+        foreach (var snap in ordered)
+        {
+            var match = snap.Items.FirstOrDefault(i =>
+                i.ItemId == entry.ItemId
+                && i.Quantity == entry.Quantity
+                && string.Equals(NormalizeIdentity(i), entry.IdentityKey, StringComparison.Ordinal));
+
+            match ??= snap.Items.FirstOrDefault(i =>
+                i.ItemId == entry.ItemId
+                && string.Equals(NormalizeIdentity(i), entry.IdentityKey, StringComparison.Ordinal));
+
+            if (match is not null)
+            {
+                return (snap.ContainerId, snap.DisplayName, snap.RetainerId, match);
+            }
+        }
+
+        return null;
+    }
+
+    private void DeferOrSkipOperation(ExecutionJournalEntry entry, string reason, DateTimeOffset nowUtc)
+    {
+        var hasOtherPending = _queue.Any(e =>
+            e.Status == OperationJournalStatus.Pending
+            && !string.Equals(e.OperationId, entry.OperationId, StringComparison.Ordinal));
+
+        if (GetDeferralCount(entry.OperationId) < MaxDeferralsPerOperation && hasOtherPending)
+        {
+            DeferOperation(entry, $"{reason} Deferred.", nowUtc);
+            return;
+        }
+
+        SkipOperation(entry, reason, nowUtc);
+    }
+
+    private void DeferOperation(
+        ExecutionJournalEntry entry,
+        string message,
+        DateTimeOffset nowUtc,
+        string? promoteOpId = null,
+        List<ExecutionJournalEntry>? promoteBatch = null)
+    {
+        _deferralCounts[entry.OperationId] = GetDeferralCount(entry.OperationId) + 1;
+        DeferredCount++;
+
+        _queue.Remove(entry);
+        _queue.Add(entry);
+
+        if (promoteBatch is { Count: > 0 })
+        {
+            foreach (var op in promoteBatch)
+            {
+                _queue.Remove(op);
+            }
+            _queue.InsertRange(0, promoteBatch);
+        }
+        else if (!string.IsNullOrEmpty(promoteOpId))
+        {
+            var dep = _queue.FirstOrDefault(e => string.Equals(e.OperationId, promoteOpId, StringComparison.Ordinal));
+            if (dep is not null)
+            {
+                _queue.Remove(dep);
+                _queue.Insert(0, dep);
+            }
+        }
+
+        entry.Status = OperationJournalStatus.Pending;
+        entry.ErrorMessage = message;
         entry.TimestampUtc = nowUtc;
         _journalRepository.UpsertJournalEntry(entry);
 
-        ActiveRun!.Status = ExecutionRunStatus.Failed;
-        ActiveRun.UpdatedAtUtc = nowUtc;
-        _journalRepository.UpdateRunStatus(ActiveRun.ExecutionId, ExecutionRunStatus.Failed, nowUtc);
+        StatusMessage = message;
+        _log.Warning($"[AutoDefer] {message}");
+    }
 
-        _inFlightEntry = null;
-        _inFlightCommand = null;
-        State = AutomatedExecutionState.HaltedError;
-        StatusMessage = $"HALTED: {error}";
-        _log.Warning(StatusMessage);
+    private void SkipOperation(ExecutionJournalEntry entry, string reason, DateTimeOffset nowUtc)
+    {
+        SkippedCount++;
+        entry.Status = OperationJournalStatus.Skipped;
+        entry.AfterState = $"Skipped: {reason}";
+        entry.ErrorMessage = reason;
+        entry.TimestampUtc = nowUtc;
+        _journalRepository.UpsertJournalEntry(entry);
+
+        _queue.Remove(entry);
+        StatusMessage = $"Skipped {entry.OperationId}: {reason}";
+        _log.Warning($"[AutoSkip] {StatusMessage}");
+    }
+
+    private ContainerSnapshot? ReadAndCacheLiveContainer(string containerId, DateTimeOffset nowUtc)
+    {
+        var snap = _driver.ReadLiveContainer(containerId, nowUtc);
+        if (snap is not null)
+        {
+            _latestSnapshots[containerId] = snap;
+        }
+        return snap;
+    }
+
+    private static Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int> ComputeDesiredQuantities(
+        CharacterInventoryState baselineState,
+        ReorganizationPlan plan)
+    {
+        var desired = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
+
+        if (plan.Layout.Placements.Count > 0)
+        {
+            foreach (var p in plan.Layout.Placements)
+            {
+                var key = (p.TargetContainerId, p.OriginalStack.ItemId, NormalizeIdentity(p.OriginalStack));
+                desired[key] = desired.GetValueOrDefault(key) + p.PlannedQuantity;
+            }
+            return desired;
+        }
+
+        // Fallback when plan.Layout.Placements is empty (e.g., synthetic MoveGraph):
+        // start from baselineState quantities and apply MoveGraph.Operations.
+        foreach (var c in baselineState.Containers)
+        {
+            foreach (var item in c.Snapshot.Items)
+            {
+                var key = (c.Snapshot.ContainerId, item.ItemId, NormalizeIdentity(item));
+                desired[key] = desired.GetValueOrDefault(key) + item.Quantity;
+            }
+        }
+
+        foreach (var op in plan.MoveGraph.Operations)
+        {
+            if (string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var srcKey = (op.SourceContainerId, op.ItemId, op.IdentityKey);
+            var dstKey = (op.DestinationContainerId, op.ItemId, op.IdentityKey);
+            desired[srcKey] = Math.Max(0, desired.GetValueOrDefault(srcKey) - op.Quantity);
+            desired[dstKey] = desired.GetValueOrDefault(dstKey) + op.Quantity;
+        }
+
+        return desired;
+    }
+
+    private CharacterInventoryState BuildCurrentStateSnapshot(DateTimeOffset nowUtc)
+    {
+        var containers = new List<ContainerStateEntry>();
+        foreach (var c in _baselineState!.Containers)
+        {
+            var cid = c.Snapshot.ContainerId;
+            var live = ReadAndCacheLiveContainer(cid, nowUtc);
+            var snap = live ?? (_latestSnapshots.TryGetValue(cid, out var cached) ? cached : c.Snapshot);
+            containers.Add(new ContainerStateEntry
+            {
+                Snapshot = snap,
+                Freshness = live is not null ? SnapshotFreshness.Fresh : c.Freshness,
+            });
+        }
+
+        return new CharacterInventoryState
+        {
+            CharacterContentId = _baselineState.CharacterContentId,
+            CharacterName = _baselineState.CharacterName,
+            HomeWorld = _baselineState.HomeWorld,
+            DataCenter = _baselineState.DataCenter,
+            EvaluatedAtUtc = nowUtc,
+            Containers = containers,
+        };
+    }
+
+    private bool TryStartVerificationPass(DateTimeOffset nowUtc)
+    {
+        if (_baselineState is null || ActiveRun is null || _desiredQuantities.Count == 0)
+        {
+            return false;
+        }
+
+        var currentState = BuildCurrentStateSnapshot(nowUtc);
+        var movableContainerIds = currentState.Containers
+            .Where(c => c.Snapshot.IsAvailable
+                && c.Snapshot.Type is ContainerType.PlayerInventory
+                    or ContainerType.Retainer
+                    or ContainerType.Saddlebag
+                    or ContainerType.PremiumSaddlebag
+                    or ContainerType.ArmouryChest)
+            .Select(c => c.Snapshot.ContainerId)
+            .ToHashSet(StringComparer.Ordinal);
+
+        // Compute actual quantities per (ContainerId, ItemId, IdentityKey) across movable containers.
+        var actualQuantities = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
+        foreach (var c in currentState.Containers)
+        {
+            if (!movableContainerIds.Contains(c.Snapshot.ContainerId))
+            {
+                continue;
+            }
+
+            foreach (var item in c.Snapshot.Items)
+            {
+                var key = (c.Snapshot.ContainerId, item.ItemId, NormalizeIdentity(item));
+                actualQuantities[key] = actualQuantities.GetValueOrDefault(key) + item.Quantity;
+            }
+        }
+
+        // Compute deficits per (ItemId, IdentityKey) -> list of (ContainerId, NeededQty).
+        var deficitsByItem = new Dictionary<(uint ItemId, string IdentityKey), List<(string ContainerId, int Needed)>>();
+        foreach (var kvp in _desiredQuantities)
+        {
+            var (cid, itemId, idKey) = kvp.Key;
+            if (!movableContainerIds.Contains(cid))
+            {
+                continue;
+            }
+
+            var actual = actualQuantities.GetValueOrDefault(kvp.Key);
+            var deficit = kvp.Value - actual;
+            if (deficit > 0)
+            {
+                var itemKey = (itemId, idKey);
+                if (!deficitsByItem.TryGetValue(itemKey, out var list))
+                {
+                    list = [];
+                    deficitsByItem[itemKey] = list;
+                }
+                list.Add((cid, deficit));
+            }
+        }
+
+        if (deficitsByItem.Count == 0)
+        {
+            return false;
+        }
+
+        // Build Pass 2 placements by matching surplus stacks to deficit containers.
+        var placements = new List<PlannedItemPlacement>();
+        var surplusRemaining = new Dictionary<(string ContainerId, uint ItemId, string IdentityKey), int>();
+        foreach (var kvp in actualQuantities)
+        {
+            var surplus = kvp.Value - _desiredQuantities.GetValueOrDefault(kvp.Key);
+            if (surplus > 0)
+            {
+                surplusRemaining[kvp.Key] = surplus;
+            }
+        }
+
+        var movedCount = 0;
+        foreach (var c in currentState.Containers)
+        {
+            var cid = c.Snapshot.ContainerId;
+            foreach (var stack in c.Snapshot.Items)
+            {
+                var idKey = NormalizeIdentity(stack);
+                var containerItemKey = (cid, stack.ItemId, idKey);
+                var slotKey = OwnershipAssessment.MakeSlotKey(cid, stack.SubContainerKey, stack.SlotIndex);
+                var isProtected = _protectedSlotKeys.Contains(slotKey);
+
+                string targetCid = cid;
+                var moved = false;
+
+                if (!isProtected
+                    && movableContainerIds.Contains(cid)
+                    && surplusRemaining.GetValueOrDefault(containerItemKey) >= stack.Quantity
+                    && deficitsByItem.TryGetValue((stack.ItemId, idKey), out var deficits))
+                {
+                    var matchIdx = deficits.FindIndex(d => d.Needed >= stack.Quantity);
+                    if (matchIdx >= 0)
+                    {
+                        var match = deficits[matchIdx];
+                        targetCid = match.ContainerId;
+                        moved = !string.Equals(targetCid, cid, StringComparison.Ordinal);
+                        if (moved)
+                        {
+                            surplusRemaining[containerItemKey] -= stack.Quantity;
+                            var remNeed = match.Needed - stack.Quantity;
+                            if (remNeed > 0)
+                            {
+                                deficits[matchIdx] = (match.ContainerId, remNeed);
+                            }
+                            else
+                            {
+                                deficits.RemoveAt(matchIdx);
+                            }
+                            movedCount++;
+                        }
+                    }
+                }
+
+                placements.Add(new PlannedItemPlacement
+                {
+                    OriginalStack = stack,
+                    SourceContainerId = cid,
+                    TargetContainerId = targetCid,
+                    PlannedQuantity = stack.Quantity,
+                    ChangeKind = moved ? PlannedChangeKind.Moved : (isProtected ? PlannedChangeKind.Protected : PlannedChangeKind.Unchanged),
+                    IsProtected = isProtected,
+                    Reason = moved ? "Pass 2 verification: move misplaced item to planned container." : "Already in target container.",
+                });
+            }
+        }
+
+        if (movedCount == 0)
+        {
+            return false;
+        }
+
+        var pass2Layout = new ProposedLayout
+        {
+            CharacterContentId = currentState.CharacterContentId,
+            GeneratedAtUtc = nowUtc,
+            Placements = placements,
+            PhysicalMoveCount = movedCount,
+        };
+
+        var pass2Graph = new MoveGraphService().BuildMoveGraph(currentState, pass2Layout, _metadataService);
+        if (!pass2Graph.IsFeasible || pass2Graph.Operations.Count == 0)
+        {
+            _log.Warning($"[AutoPass2] Pass 2 move graph infeasible or empty: {pass2Graph.InfeasibilityReason}");
+            return false;
+        }
+
+        CurrentPass++;
+        _deferralCounts.Clear();
+        _sourceOverrides.Clear();
+        _sortedPlayerOnFinalExit = false;
+
+        var seqBase = ActiveRun.Entries.Count;
+        var passPrefix = $"p{CurrentPass}_";
+        var pass2Entries = pass2Graph.Operations.Select((op, idx) => new ExecutionJournalEntry
+        {
+            ExecutionId = ActiveRun.ExecutionId,
+            OperationId = $"{passPrefix}{op.OperationId}",
+            SequenceOrder = seqBase + idx,
+            WaveIndex = op.WaveIndex,
+            Kind = op.Kind,
+            ItemId = op.ItemId,
+            IdentityKey = op.IdentityKey,
+            Quantity = op.Quantity,
+            SourceContainerId = op.SourceContainerId,
+            SourceSubContainerKey = op.SourceSubContainerKey,
+            SourceSlotIndex = op.SourceSlotIndex,
+            DestinationContainerId = op.DestinationContainerId,
+            RequiredRetainerId = op.RequiredRetainerId,
+            DependsOnOperationIds = op.DependsOnOperationIds.Select(d => $"{passPrefix}{d}").ToList(),
+            Status = OperationJournalStatus.Pending,
+            TimestampUtc = nowUtc,
+        }).ToList();
+
+        foreach (var entry in pass2Entries)
+        {
+            ActiveRun.Entries.Add(entry);
+            _queue.Add(entry);
+            _journalRepository.UpsertJournalEntry(entry);
+        }
+
+        MacroSteps = ExecutionPlanMacroStepsService.BuildSteps(currentState, pass2Graph);
+        StatusMessage = $"Pass {CurrentPass} verification: moving {pass2Entries.Count} misplaced item(s) to their planned containers.";
+        _log.Info($"[AutoPass{CurrentPass}] {StatusMessage}");
+        return true;
+    }
+
+    private string GetStopContainerId(ExecutionJournalEntry entry)
+    {
+        var src = GetEffectiveSourceContainerId(entry);
+        var dst = entry.DestinationContainerId;
+        if (string.Equals(src, dst, StringComparison.Ordinal))
+        {
+            return src;
+        }
+
+        if (string.Equals(src, _playerContainerId, StringComparison.Ordinal))
+        {
+            return dst;
+        }
+
+        if (string.Equals(dst, _playerContainerId, StringComparison.Ordinal))
+        {
+            return src;
+        }
+
+        return src;
+    }
+
+    private int GetDeferralCount(string opId) => _deferralCounts.GetValueOrDefault(opId);
+
+    private string GetEffectiveSourceContainerId(ExecutionJournalEntry entry)
+        => _sourceOverrides.TryGetValue(entry.OperationId, out var ov) ? ov.SourceContainerId : entry.SourceContainerId;
+
+    private string GetEffectiveSourceSubKey(ExecutionJournalEntry entry)
+        => _sourceOverrides.TryGetValue(entry.OperationId, out var ov) ? ov.SourceSubContainerKey : entry.SourceSubContainerKey;
+
+    private int GetEffectiveSourceSlotIndex(ExecutionJournalEntry entry)
+        => _sourceOverrides.TryGetValue(entry.OperationId, out var ov) ? ov.SourceSlotIndex : entry.SourceSlotIndex;
+
+    private ulong? GetEffectiveRequiredRetainerId(ExecutionJournalEntry entry)
+    {
+        if (_sourceOverrides.TryGetValue(entry.OperationId, out var ov))
+        {
+            if (ov.RequiredRetainerId.HasValue)
+            {
+                return ov.RequiredRetainerId;
+            }
+            var dstSnap = _baselineState?.Containers
+                .Select(c => c.Snapshot)
+                .FirstOrDefault(s => string.Equals(s.ContainerId, entry.DestinationContainerId, StringComparison.Ordinal));
+            return dstSnap?.RetainerId;
+        }
+
+        return entry.RequiredRetainerId;
+    }
+
+    private ExecutionJournalEntry BuildEffectiveEntry(ExecutionJournalEntry entry)
+    {
+        if (!_sourceOverrides.TryGetValue(entry.OperationId, out var ov))
+        {
+            return entry;
+        }
+
+        return new ExecutionJournalEntry
+        {
+            ExecutionId = entry.ExecutionId,
+            OperationId = entry.OperationId,
+            SequenceOrder = entry.SequenceOrder,
+            WaveIndex = entry.WaveIndex,
+            Kind = entry.Kind,
+            ItemId = entry.ItemId,
+            IdentityKey = entry.IdentityKey,
+            Quantity = entry.Quantity,
+            SourceContainerId = ov.SourceContainerId,
+            SourceSubContainerKey = ov.SourceSubContainerKey,
+            SourceSlotIndex = ov.SourceSlotIndex,
+            DestinationContainerId = entry.DestinationContainerId,
+            RequiredRetainerId = GetEffectiveRequiredRetainerId(entry),
+            DependsOnOperationIds = entry.DependsOnOperationIds,
+            Status = entry.Status,
+            TimestampUtc = entry.TimestampUtc,
+        };
+    }
+
+    private static ItemStack? FindMatchingSourceItem(
+        ContainerSnapshot liveSource,
+        ExecutionJournalEntry entry,
+        string sourceSubKey,
+        int sourceSlotIndex)
+    {
+        if (sourceSlotIndex >= 0)
+        {
+            var exact = liveSource.Items.FirstOrDefault(i =>
+                string.Equals(i.SubContainerKey, sourceSubKey, StringComparison.Ordinal)
+                && i.SlotIndex == sourceSlotIndex
+                && i.ItemId == entry.ItemId
+                && i.Quantity == entry.Quantity
+                && string.Equals(NormalizeIdentity(i), entry.IdentityKey, StringComparison.Ordinal));
+            if (exact is not null)
+            {
+                return exact;
+            }
+        }
+
+        return liveSource.Items.FirstOrDefault(i =>
+            i.ItemId == entry.ItemId
+            && i.Quantity == entry.Quantity
+            && string.Equals(NormalizeIdentity(i), entry.IdentityKey, StringComparison.Ordinal));
     }
 
     private static bool IsCompleted(OperationJournalStatus status)

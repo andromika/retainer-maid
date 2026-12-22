@@ -38,12 +38,28 @@ public interface IAdvisoryService
 /// </summary>
 public sealed class AdvisoryService : IAdvisoryService
 {
+    public const long DomanEnclaveWeeklyPayoutCapGil = 20_000;
+    public const long DomanEnclaveWeeklyBaseValueCapGil = 10_000;
+
     private const uint TripleTriadCardActionType = 3357;
     private const int MaxLowQtyCraftMat = 10;
     private const long HighStackMarketDealMinGil = 10_000;
     private const double HighStackMarketDealMinVelocity = 1.0;
 
     private readonly DestructiveActionSafetyService _safetyService = new();
+
+    private sealed record DomanOrNpcCandidate(
+        string SlotKey,
+        ItemStack Item,
+        string ItemName,
+        ItemMetadata Meta,
+        ContainerSnapshot Container,
+        StorageGroup Group,
+        DestructiveActionAssessment DomanAssessment,
+        DestructiveActionAssessment? NpcAssessment,
+        bool IsBadCraftMat,
+        string? CraftMatDetail,
+        bool CanDonateToDoman);
 
     public IReadOnlyList<AdvisoryRecommendation> GenerateAdvisories(
         CharacterInventoryState state,
@@ -59,6 +75,8 @@ public sealed class AdvisoryService : IAdvisoryService
         ArgumentNullException.ThrowIfNull(dispositions);
 
         var recommendations = new List<AdvisoryRecommendation>();
+        var domanCommodityCandidates = new List<DomanOrNpcCandidate>();
+        var npcTrashCandidates = new List<DomanOrNpcCandidate>();
         var allItems = state.Containers
             .Where(c => c.Snapshot.Type is not (ContainerType.Armoire or ContainerType.GlamourDresser))
             .SelectMany(c => c.Snapshot.Items)
@@ -229,8 +247,9 @@ public sealed class AdvisoryService : IAdvisoryService
                     priceEval = null;
                 }
 
+                var referenceTimeUtc = state.EvaluatedAtUtc != default ? state.EvaluatedAtUtc : DateTimeOffset.UtcNow;
                 var isGoodMarketDeal = IsGoodMarketBoardDeal(
-                    item, meta, priceEval, ruleSettings,
+                    item, meta, priceEval, ruleSettings, referenceTimeUtc,
                     out var mbUnitPrice, out var mbNetTotalGil, out var mbVelocity);
 
                 // Check curated rules for duplicate Lv1 glamour and old-content NPC sale.
@@ -252,41 +271,16 @@ public sealed class AdvisoryService : IAdvisoryService
                     }
                 }
 
-                // 4. Good deals for Doman Enclave (2x vendor price, not beaten by Market Board).
-                if (IsDomanEnclaveGoodDeal(item, meta, priceEval, decision, ruleSettings, out var domanGil))
+                // 4. Good deals for Doman Enclave (2x vendor price up to 20,000g/wk cap = 10,000g base value).
+                if (IsDomanEnclaveCommodity(item, meta, priceEval, decision, ruleSettings, referenceTimeUtc))
                 {
                     var assessment = _safetyService.Evaluate(
                         DestructiveActionKind.DomanEnclave, item, container, meta, own, decision, null, ruleSettings, reacquisition);
                     if (assessment.IsAllowed)
                     {
-                        var detail = item.Quantity > 1
-                            ? $"x{item.Quantity} · 2x Doman: {domanGil:N0}g"
-                            : $"2x Doman: {domanGil:N0}g";
-                        var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, "Doman Enclave", "None", domanGil, detail);
-                        recommendations.Add(new AdvisoryRecommendation
-                        {
-                            Category = AdvisoryCategory.DomanEnclave,
-                            SlotKey = slotKey,
-                            ItemId = item.ItemId,
-                            ItemName = itemName,
-                            Quantity = item.Quantity,
-                            ContainerId = container.ContainerId,
-                            ContainerName = container.DisplayName,
-                            SuggestedAction = "Donate (2x Gil)",
-                            Reason = "Donate these commodities to the Doman Enclave for double NPC gil value.",
-                            DiagnosticExplanation = assessment.DiagnosticDetails,
-                            EstimatedBenefit = $"{domanGil:N0}g (2x NPC)",
-                            StorageGroup = group,
-                            DestinationContainerName = "Doman Enclave",
-                            SlotsFreed = 1,
-                            IsSlotImpactKnown = true,
-                            FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
-                            FreesRetainerSlots = container.Type == ContainerType.Retainer,
-                            AffectedStacks = [stack],
-                            SafetyStatus = ToSafetyStatus(assessment.Status),
-                            IsDisposalSuggestion = true,
-                            EstimatedGil = domanGil,
-                        });
+                        domanCommodityCandidates.Add(new DomanOrNpcCandidate(
+                            slotKey, item, itemName, meta, container, group,
+                            assessment, null, false, null, true));
                         continue;
                     }
                 }
@@ -295,10 +289,10 @@ public sealed class AdvisoryService : IAdvisoryService
                     || ownership is null
                     || ownership.GearsetsLoaded;
 
-                // 5. Trash gear: grey gear (Rarity 1, IL > 1) with no gearset -> Desynth or Sell.
+                // 5. Trash gear: grey non-glamour gear (Rarity 1, EquipLevel > 1, IL > 1) with no gearset -> Desynth or Sell.
                 if (armouryGearsetsSafe
-                    && (DispositionService.IsGrayNonGlamArmouryGear(item, meta, ruleSettings.ProtectedItems)
-                        || curatedReview == CuratedTarget.DesynthReview))
+                    && !isGoodMarketDeal
+                    && DispositionService.IsGrayNonGlamArmouryGear(item, meta, ruleSettings.ProtectedItems))
                 {
                     var canDesynth = meta.DesynthLevel > 0;
                     var canVendor = meta.VendorSellPrice > 0;
@@ -321,7 +315,7 @@ public sealed class AdvisoryService : IAdvisoryService
                         ContainerName = container.DisplayName,
                         SuggestedAction = "Desynth or Sell",
                         Reason = "Unassigned grey gear (not in any gearset) can be desynthesized or sold to an NPC.",
-                        DiagnosticExplanation = $"Trash gear (Rarity {meta.Rarity}, IL {meta.ItemLevel}, Desynth {meta.DesynthLevel}, Vendor {meta.VendorSellPrice:N0}g).",
+                        DiagnosticExplanation = $"Trash gear (Rarity {meta.Rarity}, Lv {meta.EquipLevel}, IL {meta.ItemLevel}, Desynth {meta.DesynthLevel}, Vendor {meta.VendorSellPrice:N0}g).",
                         EstimatedBenefit = detail,
                         StorageGroup = group,
                         DestinationContainerName = "Desynth / NPC",
@@ -337,10 +331,10 @@ public sealed class AdvisoryService : IAdvisoryService
                     continue;
                 }
 
-                // 6. Grand Company Turn-In: non-gearset green/blue gear & accessories (unless a strong MB deal).
+                // 6. Grand Company Turn-In: safe non-gearset green / undyeable blue gear & accessories (unless a strong MB deal).
                 if (armouryGearsetsSafe
                     && !isGoodMarketDeal
-                    && (IsGrandCompanyTurnInCandidate(item, meta) || curatedReview == CuratedTarget.GrandCompanyReview))
+                    && IsGrandCompanyTurnInCandidate(item, meta, priceEval, ruleSettings, reacquisition))
                 {
                     var detail = $"IL {meta.ItemLevel} {(meta.Rarity == 3 ? "Blue" : "Green")} gear";
                     var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, "GC Expert Delivery", "None", 0, detail);
@@ -354,8 +348,8 @@ public sealed class AdvisoryService : IAdvisoryService
                         ContainerId = container.ContainerId,
                         ContainerName = container.DisplayName,
                         SuggestedAction = "Turn In (GC)",
-                        Reason = "Turn in unassigned green and blue gear at your Grand Company for Company Seals.",
-                        DiagnosticExplanation = $"GC Expert Delivery candidate (Rarity {meta.Rarity}, IL {meta.ItemLevel}).",
+                        Reason = "Turn in unassigned green and undyeable blue gear at your Grand Company for Company Seals.",
+                        DiagnosticExplanation = $"GC Expert Delivery candidate (Rarity {meta.Rarity}, IL {meta.ItemLevel}, DyeCount {meta.DyeCount}).",
                         EstimatedBenefit = "GC Seals · frees 1 slot",
                         StorageGroup = group,
                         DestinationContainerName = "GC Expert Delivery",
@@ -409,52 +403,30 @@ public sealed class AdvisoryService : IAdvisoryService
                     continue;
                 }
 
-                // 8. Sell to NPC: NPC sale candidates, curated NPC sales, and bad-deal low-qty craft mats.
+                // 8. Low-price NPC trash: route to Doman Enclave first (up to 20,000g/wk cap = 10,000g base), overflow to NPC vendor.
                 var isBadCraftMat = IsBadMarketDealLowQtyCraftMat(item, meta, priceEval, ruleSettings, out var craftMatDetail);
                 if (meta.VendorSellPrice > 0
                     && (decision?.Action == ItemDisposition.PrepareForNpcSale
                         || curatedReview == CuratedTarget.NpcSaleReview
                         || isBadCraftMat))
                 {
-                    var assessment = _safetyService.Evaluate(
+                    var npcAssessment = _safetyService.Evaluate(
                         DestructiveActionKind.NpcSale, item, container, meta, own, decision, null, ruleSettings, reacquisition);
-                    if (assessment.IsAllowed)
+                    if (npcAssessment.IsAllowed)
                     {
-                        var vendorGil = (long)meta.VendorSellPrice * item.Quantity;
-                        var detail = craftMatDetail ?? (item.Quantity > 1
-                            ? $"x{item.Quantity} · {vendorGil:N0}g NPC"
-                            : $"{vendorGil:N0}g NPC");
-                        var stack = MakeAffectedStack(slotKey, item, itemName, meta, container, "NPC Vendor", "None", vendorGil, detail);
-                        recommendations.Add(new AdvisoryRecommendation
-                        {
-                            Category = AdvisoryCategory.NpcSale,
-                            SlotKey = slotKey,
-                            ItemId = item.ItemId,
-                            ItemName = itemName,
-                            Quantity = item.Quantity,
-                            ContainerId = container.ContainerId,
-                            ContainerName = container.DisplayName,
-                            SuggestedAction = "Sell to NPC",
-                            Reason = "Low-value items and low-quantity crafting materials with poor Market Board value can be sold to an NPC.",
-                            DiagnosticExplanation = isBadCraftMat
-                                ? $"Bad MB deal low-qty crafting mat: {craftMatDetail}"
-                                : assessment.DiagnosticDetails,
-                            EstimatedBenefit = $"{vendorGil:N0}g NPC",
-                            StorageGroup = group,
-                            DestinationContainerName = "NPC Vendor",
-                            SlotsFreed = 1,
-                            IsSlotImpactKnown = true,
-                            FreesPlayerInventorySlots = container.Type == ContainerType.PlayerInventory,
-                            FreesRetainerSlots = container.Type == ContainerType.Retainer,
-                            AffectedStacks = [stack],
-                            SafetyStatus = ToSafetyStatus(assessment.Status),
-                            IsDisposalSuggestion = true,
-                            EstimatedGil = vendorGil,
-                        });
+                        var domanAssessment = _safetyService.Evaluate(
+                            DestructiveActionKind.DomanEnclave, item, container, meta, own, decision, null, ruleSettings, reacquisition);
+                        var canDonateToDoman = domanAssessment.IsAllowed
+                            && !IsBeatenByMarketBoardForDoman(item, meta, priceEval, ruleSettings, referenceTimeUtc);
+                        npcTrashCandidates.Add(new DomanOrNpcCandidate(
+                            slotKey, item, itemName, meta, container, group,
+                            domanAssessment, npcAssessment, isBadCraftMat, craftMatDetail, canDonateToDoman));
                     }
                 }
             }
         }
+
+        AllocateDomanEnclaveAndNpcSale(recommendations, npcTrashCandidates, domanCommodityCandidates);
 
         return recommendations
             .OrderBy(r => r.Category)
@@ -463,15 +435,180 @@ public sealed class AdvisoryService : IAdvisoryService
             .ToList();
     }
 
-    private static bool IsDomanEnclaveGoodDeal(
+    private static void AllocateDomanEnclaveAndNpcSale(
+        List<AdvisoryRecommendation> recommendations,
+        List<DomanOrNpcCandidate> npcTrashCandidates,
+        List<DomanOrNpcCandidate> domanCommodityCandidates)
+    {
+        var remainingPayout = DomanEnclaveWeeklyPayoutCapGil;
+
+        // 1. Prioritize low-price NPC trash first so it frees slots while getting 2x gil up to the 20,000g/wk cap (10,000g base).
+        var orderedTrash = npcTrashCandidates
+            .OrderBy(c => c.Meta.VendorSellPrice)
+            .ThenBy(c => c.Item.Quantity)
+            .ThenBy(c => c.ItemName, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var candidate in orderedTrash)
+        {
+            var leftoverQty = candidate.Item.Quantity;
+            if (candidate.CanDonateToDoman && remainingPayout > candidate.Meta.VendorSellPrice)
+            {
+                var donateQty = ComputeDomanDonateQuantity(candidate.Item.Quantity, candidate.Meta.VendorSellPrice, remainingPayout, out var payout);
+                if (donateQty > 0 && payout > 0)
+                {
+                    recommendations.Add(BuildDomanRecommendation(candidate, donateQty, payout, isLowPriceTrash: true));
+                    remainingPayout -= payout;
+                    leftoverQty -= donateQty;
+                }
+            }
+
+            if (leftoverQty > 0)
+            {
+                recommendations.Add(BuildNpcSaleRecommendation(candidate, leftoverQty));
+            }
+        }
+
+        // 2. Top up any remaining weekly Doman Enclave cap with commodities (Allagan pieces, Clear Demimateria, etc.).
+        // Excess commodities beyond the 20,000g/wk cap are kept for next week instead of vendored at 1x.
+        var orderedCommodities = domanCommodityCandidates
+            .OrderByDescending(c => c.Meta.VendorSellPrice)
+            .ThenBy(c => c.ItemName, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var candidate in orderedCommodities)
+        {
+            if (remainingPayout <= candidate.Meta.VendorSellPrice)
+            {
+                continue;
+            }
+
+            var donateQty = ComputeDomanDonateQuantity(candidate.Item.Quantity, candidate.Meta.VendorSellPrice, remainingPayout, out var payout);
+            if (donateQty > 0 && payout > 0)
+            {
+                recommendations.Add(BuildDomanRecommendation(candidate, donateQty, payout, isLowPriceTrash: false));
+                remainingPayout -= payout;
+            }
+        }
+    }
+
+    private static int ComputeDomanDonateQuantity(int availableQuantity, uint vendorSellPrice, long remainingPayout, out long payout)
+    {
+        payout = 0;
+        if (availableQuantity <= 0 || vendorSellPrice == 0 || remainingPayout <= vendorSellPrice)
+        {
+            return 0;
+        }
+
+        var unitDoman = (long)vendorSellPrice * 2;
+        var fullUnits = remainingPayout / unitDoman;
+        var remainder = remainingPayout % unitDoman;
+        var maxProfitableUnits = fullUnits + (remainder > vendorSellPrice ? 1 : 0);
+        var donateQty = (int)Math.Min(availableQuantity, maxProfitableUnits);
+        if (donateQty <= 0)
+        {
+            return 0;
+        }
+
+        payout = Math.Min(remainingPayout, (long)donateQty * unitDoman);
+        return donateQty;
+    }
+
+    private static AdvisoryRecommendation BuildDomanRecommendation(
+        DomanOrNpcCandidate candidate,
+        int donateQty,
+        long domanGil,
+        bool isLowPriceTrash)
+    {
+        var isPartial = donateQty < candidate.Item.Quantity;
+        var prefix = isPartial
+            ? $"Donate {donateQty} of {candidate.Item.Quantity}"
+            : donateQty > 1 ? $"x{donateQty}" : null;
+        var tag = isLowPriceTrash ? "Low-price trash · 2x Doman" : "2x Doman";
+        var detail = prefix is not null
+            ? $"{prefix} · {tag}: {domanGil:N0}g"
+            : $"{tag}: {domanGil:N0}g";
+        var stack = MakeAffectedStack(
+            candidate.SlotKey, candidate.Item, candidate.ItemName, candidate.Meta, candidate.Container,
+            "Doman Enclave", "None", domanGil, detail, quantityOverride: donateQty);
+        var freesSlot = !isPartial;
+        return new AdvisoryRecommendation
+        {
+            Category = AdvisoryCategory.DomanEnclave,
+            SlotKey = candidate.SlotKey,
+            ItemId = candidate.Item.ItemId,
+            ItemName = candidate.ItemName,
+            Quantity = donateQty,
+            ContainerId = candidate.Container.ContainerId,
+            ContainerName = candidate.Container.DisplayName,
+            SuggestedAction = "Donate (2x Gil)",
+            Reason = "Donate low-price trash and commodities to the Doman Enclave for 2x NPC gil (20,000g weekly cap = 10,000g base value).",
+            DiagnosticExplanation = isLowPriceTrash
+                ? $"Low-price trash routed to Doman Enclave (base {(long)candidate.Meta.VendorSellPrice * donateQty:N0}g -> {domanGil:N0}g; cap {DomanEnclaveWeeklyPayoutCapGil:N0}g/wk). {candidate.DomanAssessment.DiagnosticDetails}"
+                : $"Commodity routed to Doman Enclave (base {(long)candidate.Meta.VendorSellPrice * donateQty:N0}g -> {domanGil:N0}g; cap {DomanEnclaveWeeklyPayoutCapGil:N0}g/wk). {candidate.DomanAssessment.DiagnosticDetails}",
+            EstimatedBenefit = $"{domanGil:N0}g (2x NPC)",
+            StorageGroup = candidate.Group,
+            DestinationContainerName = "Doman Enclave",
+            SlotsFreed = freesSlot ? 1 : 0,
+            IsSlotImpactKnown = true,
+            FreesPlayerInventorySlots = freesSlot && candidate.Container.Type == ContainerType.PlayerInventory,
+            FreesRetainerSlots = freesSlot && candidate.Container.Type == ContainerType.Retainer,
+            AffectedStacks = [stack],
+            SafetyStatus = ToSafetyStatus(candidate.DomanAssessment.Status),
+            IsDisposalSuggestion = true,
+            EstimatedGil = domanGil,
+        };
+    }
+
+    private static AdvisoryRecommendation BuildNpcSaleRecommendation(DomanOrNpcCandidate candidate, int sellQty)
+    {
+        var isPartial = sellQty < candidate.Item.Quantity;
+        var vendorGil = (long)candidate.Meta.VendorSellPrice * sellQty;
+        var detail = !isPartial && candidate.CraftMatDetail is not null
+            ? candidate.CraftMatDetail
+            : isPartial
+                ? $"Sell {sellQty} of {candidate.Item.Quantity} · {vendorGil:N0}g NPC"
+                : sellQty > 1
+                    ? $"x{sellQty} · {vendorGil:N0}g NPC"
+                    : $"{vendorGil:N0}g NPC";
+        var stack = MakeAffectedStack(
+            candidate.SlotKey, candidate.Item, candidate.ItemName, candidate.Meta, candidate.Container,
+            "NPC Vendor", "None", vendorGil, detail, quantityOverride: sellQty);
+        var assessment = candidate.NpcAssessment ?? candidate.DomanAssessment;
+        return new AdvisoryRecommendation
+        {
+            Category = AdvisoryCategory.NpcSale,
+            SlotKey = candidate.SlotKey,
+            ItemId = candidate.Item.ItemId,
+            ItemName = candidate.ItemName,
+            Quantity = sellQty,
+            ContainerId = candidate.Container.ContainerId,
+            ContainerName = candidate.Container.DisplayName,
+            SuggestedAction = "Sell to NPC",
+            Reason = "Low-value items and low-quantity crafting materials beyond the Doman Enclave weekly cap can be sold to an NPC.",
+            DiagnosticExplanation = candidate.IsBadCraftMat
+                ? $"Bad MB deal low-qty crafting mat: {detail}"
+                : assessment.DiagnosticDetails,
+            EstimatedBenefit = $"{vendorGil:N0}g NPC",
+            StorageGroup = candidate.Group,
+            DestinationContainerName = "NPC Vendor",
+            SlotsFreed = isPartial ? 0 : 1,
+            IsSlotImpactKnown = true,
+            FreesPlayerInventorySlots = !isPartial && candidate.Container.Type == ContainerType.PlayerInventory,
+            FreesRetainerSlots = !isPartial && candidate.Container.Type == ContainerType.Retainer,
+            AffectedStacks = [stack],
+            SafetyStatus = ToSafetyStatus(assessment.Status),
+            IsDisposalSuggestion = true,
+            EstimatedGil = vendorGil,
+        };
+    }
+
+    private static bool IsDomanEnclaveCommodity(
         ItemStack item,
         ItemMetadata meta,
         MarketPriceEvaluation? priceEval,
         DispositionDecision? decision,
         RuleSettings ruleSettings,
-        out long estimatedDomanGil)
+        DateTimeOffset referenceTimeUtc)
     {
-        estimatedDomanGil = 0;
         if (meta.VendorSellPrice == 0)
         {
             return false;
@@ -492,30 +629,47 @@ public sealed class AdvisoryService : IAdvisoryService
             return false;
         }
 
-        // If tradable and MB net price beats the 2x Doman payout, it's better sold on MB.
+        return !IsBeatenByMarketBoardForDoman(item, meta, priceEval, ruleSettings, referenceTimeUtc);
+    }
+
+    private static bool IsBeatenByMarketBoardForDoman(
+        ItemStack item,
+        ItemMetadata meta,
+        MarketPriceEvaluation? priceEval,
+        RuleSettings ruleSettings,
+        DateTimeOffset referenceTimeUtc)
+    {
+        // If tradable, bought in the last 7 days, and MB net price beats the 2x Doman payout, it's better sold on MB.
         var domanUnitGil = (double)meta.VendorSellPrice * 2.0;
         if (ItemTradeability.CanSellOnMarket(item, meta)
             && priceEval is { Reliability: MarketDataReliability.Fresh or MarketDataReliability.Cached, Record: not null }
-            && priceEval.Record.GetPreferredUnitPrice(item.IsHq) is { } unitPrice)
+            && priceEval.Record.WasPurchasedWithin(MarketPriceRecord.AdvisorRecentPurchaseWindow, referenceTimeUtc)
+            && priceEval.Record.GetEstimatedUnitPrice(item.IsHq) is { } unitPrice)
         {
             var netUnit = unitPrice * (1.0 - ruleSettings.MarketTaxRate);
             if (netUnit > domanUnitGil)
             {
-                return false;
+                return true;
             }
         }
 
-        estimatedDomanGil = (long)meta.VendorSellPrice * 2 * item.Quantity;
-        return estimatedDomanGil > 0;
+        return false;
     }
 
-    private static bool IsGrandCompanyTurnInCandidate(ItemStack item, ItemMetadata meta)
+    private static bool IsGrandCompanyTurnInCandidate(
+        ItemStack item,
+        ItemMetadata meta,
+        MarketPriceEvaluation? priceEval,
+        RuleSettings ruleSettings,
+        ReacquisitionSettings? reacquisition)
     {
         if (!meta.IsEquippable
             || meta.Rarity is not (2 or 3)
             || meta.EquipLevel <= 1
             || meta.ItemLevel <= 1
             || meta.IsArmoireEligible
+            || item.IsHq
+            || meta.IsCraftableResult
             || item.Flags.HasFlag(ItemFlags.Relic))
         {
             return false;
@@ -523,6 +677,35 @@ public sealed class AdvisoryService : IAdvisoryService
 
         if (string.Equals(item.SubContainerKey, SlotLinearMapper.ArmourySoulCrystalKey, StringComparison.Ordinal)
             || string.Equals(meta.UiCategoryName, "Soul Crystal", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Careful with potentially good blue gear:
+        // Dyeable blue gear (normal raid dyeable gear, savage raid gear, augmented tomestone gear,
+        // dyeable alliance/criterion/ultimate/artifact gear) must NOT be offered to GC.
+        // Undyeable normal raid gear (Rarity 3, DyeCount == 0) is OK.
+        if (meta.Rarity == 3
+            && (meta.IsDyeable
+                || meta.Name.StartsWith("Augmented ", StringComparison.OrdinalIgnoreCase)
+                || meta.Name.Contains("Ultimate", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        // Do not offer tradable gear that has meaningful Market Board value to GC.
+        if (ItemTradeability.CanSellOnMarket(item, meta)
+            && priceEval is { Reliability: MarketDataReliability.Fresh or MarketDataReliability.Cached, Record: not null })
+        {
+            var mbPrice = priceEval.Record.GetEstimatedUnitPrice(item.IsHq)
+                ?? priceEval.Record.GetPreferredUnitPrice(item.IsHq);
+            if (mbPrice.HasValue && mbPrice.Value >= ruleSettings.MinMarketPriceGil)
+            {
+                return false;
+            }
+        }
+
+        if (reacquisition?.NotEasyItemIds.Contains(item.ItemId) == true)
         {
             return false;
         }
@@ -535,6 +718,7 @@ public sealed class AdvisoryService : IAdvisoryService
         ItemMetadata meta,
         MarketPriceEvaluation? priceEval,
         RuleSettings ruleSettings,
+        DateTimeOffset referenceTimeUtc,
         out int unitPrice,
         out long netTotalGil,
         out double velocity)
@@ -549,7 +733,13 @@ public sealed class AdvisoryService : IAdvisoryService
             return false;
         }
 
-        var preferred = priceEval.Record.GetPreferredUnitPrice(item.IsHq);
+        // Advisor good deals only consider items that have actually been bought in the last 7 days.
+        if (!priceEval.Record.WasPurchasedWithin(MarketPriceRecord.AdvisorRecentPurchaseWindow, referenceTimeUtc))
+        {
+            return false;
+        }
+
+        var preferred = priceEval.Record.GetEstimatedUnitPrice(item.IsHq);
         if (!preferred.HasValue || preferred.Value <= 0)
         {
             return false;
@@ -629,13 +819,14 @@ public sealed class AdvisoryService : IAdvisoryService
         string? destinationName,
         string protectionState,
         long estimatedGil,
-        string? detail) => new()
+        string? detail,
+        int? quantityOverride = null) => new()
     {
         SlotKey = slotKey,
         ItemId = item.ItemId,
         ItemName = itemName,
         IconId = meta?.IconId,
-        Quantity = item.Quantity,
+        Quantity = quantityOverride ?? item.Quantity,
         IsHq = item.IsHq,
         SourceContainerId = item.ContainerId,
         SourceContainerName = source?.DisplayName ?? item.ContainerId,

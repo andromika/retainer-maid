@@ -138,6 +138,7 @@ public sealed class LuminaMetadataService : IMetadataService
             IsEquippable = row.EquipSlotCategory.RowId > 0,
             DesynthLevel = row.Desynth,
             AetherialReduce = row.AetherialReduce,
+            DyeCount = row.DyeCount,
             IsUnrestrictedNpcVendorItem = tables.UnrestrictedVendorItemIds.Contains(itemId),
             IsNonTimedGatherable = hasGatherLevel,
             GatheringLevel = hasGatherLevel ? gatherLevel : (byte)0,

@@ -70,6 +70,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly FreshnessSettings _freshnessSettings = new();
     private readonly MarketDataSettings _marketSettings = new();
     private readonly AutomatedExecutionSettings _automatedSettings = new();
+    private readonly DalamudMovementAdapter _movementAdapter;
     private readonly AutomatedExecutionStateMachine _automatedStateMachine;
     private readonly NpcSaleSettings _npcSaleSettings = new();
     private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
@@ -119,6 +120,11 @@ public sealed class Plugin : IDalamudPlugin
     private ulong _loadedCharacterId;
     private ReorganizationPlan? _latestPlan;
     private ExecutionRunRecord? _activeGuidedRun;
+    private GuidedExecutionSession? _guidedSession;
+    private bool _guidedHighlightEnabled = true;
+    private bool _guidedInventoryDirty;
+    private DateTimeOffset _lastGuidedTickUtc = DateTimeOffset.MinValue;
+    private static readonly TimeSpan GuidedPollInterval = TimeSpan.FromMilliseconds(200);
     private NpcSaleSession? _npcSaleSession;
     private int _priceFetchRunning;
     private static readonly TimeSpan AutoPriceCheckInterval = TimeSpan.FromSeconds(30);
@@ -186,9 +192,9 @@ public sealed class Plugin : IDalamudPlugin
         _desiredLayout = new DesiredLayoutService(_layoutOptimizer, _moveGraphService, _planValidator, _repository);
         _executionCoordinator = new ExecutionCoordinator(_repository, logSink);
 
-        var movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, _discoveryAdapter, logSink);
+        _movementAdapter = new DalamudMovementAdapter(condition, _playerState, gameGui, objectTable, _discoveryAdapter, logSink);
         _automatedStateMachine = new AutomatedExecutionStateMachine(
-            movementAdapter,
+            _movementAdapter,
             _repository,
             _metadataService,
             _automatedSettings,
@@ -283,9 +289,9 @@ public sealed class Plugin : IDalamudPlugin
             LoadDryRunSession,
             StartGuidedMode,
             TriggerScanOnFrameworkThread,
-            VerifyGuidedStep,
-            SkipGuidedStep,
-            ReconcileGuidedRun,
+            CompleteCurrentGuidedStepManually,
+            SkipCurrentGuidedStep,
+            ToggleGuidedHighlight,
             CancelGuidedRun,
             StartAutomatedExecution,
             ResumeAutomatedExecution,
@@ -608,11 +614,18 @@ public sealed class Plugin : IDalamudPlugin
             _npcSaleStateMachine.EmergencyStop(now);
             RefreshNpcSaleWindowView();
         }
+
+        if (_guidedSession is not null && !_guidedSession.IsFinished)
+        {
+            CancelGuidedRun();
+        }
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
         var now = DateTimeOffset.UtcNow;
+
+        TickGuidedExecution(now);
 
         if (_automatedStateMachine.IsActive)
         {
@@ -669,9 +682,12 @@ public sealed class Plugin : IDalamudPlugin
         _latestUsageProfiles = new Dictionary<uint, ItemUsageProfile>();
         _latestOverrides = new Dictionary<uint, UserItemOverride>();
         _activeGuidedRun = null;
+        _guidedSession = null;
+        _guidedInventoryDirty = false;
+        _stepHighlightService.Clear();
         _npcSaleSession = null;
         _executionView.SetGuidedFeedback(string.Empty, isError: false);
-        _executionView.UpdateGuidedSession(null, null);
+        _executionView.UpdateGuidedSession(null, null, _guidedHighlightEnabled);
         _executionView.SetDryRunSession(null);
 
         PublishPlanToAllViews();
@@ -682,6 +698,10 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (events.Count > 0)
         {
+            if (_guidedSession is not null && !_guidedSession.IsFinished)
+            {
+                _guidedInventoryDirty = true;
+            }
             _scanDebouncer.Debounce();
         }
     }
@@ -900,7 +920,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         RecomputeDispositionsAndPlan(nowUtc, initialStackOverrides, initialLayoutOrder);
-        _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
         RefreshAutomatedWindowView();
         MaybeTriggerAutoPriceFetch(nowUtc);
     }
@@ -1422,7 +1442,11 @@ public sealed class Plugin : IDalamudPlugin
             report.UpdatedRun,
             _automatedStateMachine.StatusMessage,
             _automatedStateMachine.WaitingForRetainerId,
-            report);
+            report,
+            _automatedStateMachine.MacroSteps,
+            _automatedStateMachine.DeferredCount,
+            _automatedStateMachine.SkippedCount,
+            _automatedStateMachine.CurrentPass);
     }
 
     private void RefreshAutomatedWindowView()
@@ -1433,7 +1457,11 @@ public sealed class Plugin : IDalamudPlugin
             _automatedStateMachine.State,
             _automatedStateMachine.ActiveRun,
             _automatedStateMachine.StatusMessage,
-            _automatedStateMachine.WaitingForRetainerId);
+            _automatedStateMachine.WaitingForRetainerId,
+            macroSteps: _automatedStateMachine.MacroSteps,
+            deferredCount: _automatedStateMachine.DeferredCount,
+            skippedCount: _automatedStateMachine.SkippedCount,
+            currentPass: _automatedStateMachine.CurrentPass);
     }
 
     private void LoadDryRunSession()
@@ -1468,69 +1496,207 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!_latestPlan.Validation.IsValid || !_latestPlan.MoveGraph.IsFeasible || _latestPlan.MoveGraph.Operations.Count == 0)
         {
-            _executionView.SetGuidedFeedback("Cannot start Guided Work Order: current plan is invalid or has 0 operations.", isError: true);
+            _executionView.SetGuidedFeedback("Cannot start Guided Mode: current plan is invalid or has 0 operations.", isError: true);
             return;
         }
 
-        _activeGuidedRun = _executionCoordinator.StartGuidedRun(_latestState, _latestPlan, DateTimeOffset.UtcNow);
-        _executionView.SetGuidedFeedback($"Started Guided Work Order ({_activeGuidedRun.Entries.Count} verified step(s)).", isError: false);
-        _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
+        var now = DateTimeOffset.UtcNow;
+        if (_discoveryAdapter.IsCharacterLoaded)
+        {
+            try
+            {
+                _latestState = _snapshotService.ScanAndPersist(now);
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Debug($"[Guided] Pre-start scan skipped: {ex.Message}");
+            }
+        }
+
+        _activeGuidedRun = _executionCoordinator.StartGuidedRun(_latestState, _latestPlan, now);
+        _guidedSession = new GuidedExecutionSession(_latestState, _latestPlan, _activeGuidedRun, _repository);
+        _guidedHighlightEnabled = true;
+        _guidedInventoryDirty = false;
+        _lastGuidedTickUtc = now;
+
+        var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
+        _guidedSession.Evaluate(_latestState, uiState, now);
+        SyncGuidedHighlight();
+
+        _executionView.SetGuidedFeedback(_guidedSession.StatusMessage, isError: false);
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
     }
 
-    private void VerifyGuidedStep(string operationId)
+    private void TickGuidedExecution(DateTimeOffset now)
     {
-        if (_activeGuidedRun is null)
+        if (_guidedSession is null || _guidedSession.IsFinished || _latestState is null)
+        {
+            return;
+        }
+
+        var needsPoll = _guidedInventoryDirty || (now - _lastGuidedTickUtc) >= GuidedPollInterval;
+        if (!needsPoll)
+        {
+            return;
+        }
+
+        _lastGuidedTickUtc = now;
+        var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
+        var wasWaitingForInventory = _guidedSession.Phase == GuidedSessionPhase.WaitingForInventory;
+        var shouldRescan = _guidedInventoryDirty
+            || (wasWaitingForInventory && IsGuidedTargetInventoryOpen(_guidedSession, uiState));
+
+        if (shouldRescan && _discoveryAdapter.IsCharacterLoaded)
+        {
+            _guidedInventoryDirty = false;
+            try
+            {
+                _latestState = _snapshotService.ScanAndPersist(now);
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Debug($"[Guided] Live scan skipped: {ex.Message}");
+            }
+        }
+
+        var prevStepContainerId = _guidedSession.CurrentStep?.Step.ContainerId;
+        var result = _guidedSession.Evaluate(_latestState, uiState, now);
+        if (result.StepAdvanced && !string.IsNullOrEmpty(prevStepContainerId))
+        {
+            SortContainerOnExit(prevStepContainerId);
+            if (_guidedSession.Phase == GuidedSessionPhase.Completed
+                && !string.Equals(prevStepContainerId, DalamudInventoryAdapter.PlayerInventoryId, StringComparison.Ordinal))
+            {
+                _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerInventoryId, out _);
+            }
+        }
+
+        if (result.HighlightNeedsUpdate || _guidedSession.IsFinished)
+        {
+            SyncGuidedHighlight();
+        }
+
+        if (result.Changed)
+        {
+            _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
+            if (result.StepAdvanced)
+            {
+                _executionView.SetGuidedFeedback(result.StatusMessage, isError: false);
+            }
+
+            if (_guidedSession.Phase == GuidedSessionPhase.Completed)
+            {
+                _scanDebouncer.Debounce();
+            }
+        }
+    }
+
+    private static bool IsGuidedTargetInventoryOpen(GuidedExecutionSession session, LiveInventoryUiState uiState)
+    {
+        var current = session.CurrentStep;
+        if (current is null)
+        {
+            return false;
+        }
+
+        return current.Step.ContainerType switch
+        {
+            ContainerType.Retainer => uiState.IsRetainerInventoryOpen
+                && (!current.TargetRetainerId.HasValue || uiState.ActiveRetainerId == current.TargetRetainerId.Value),
+            ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => uiState.IsSaddlebagOpen,
+            ContainerType.ArmouryChest => uiState.IsArmouryOpen,
+            ContainerType.PlayerInventory => uiState.IsPlayerInventoryOpen,
+            _ => true,
+        };
+    }
+
+    private void SortContainerOnExit(string containerId)
+    {
+        if (string.Equals(containerId, "saddlebag:shared", StringComparison.Ordinal))
+        {
+            _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerSaddlebagId, out _);
+            _movementAdapter.TrySortContainer(DalamudInventoryAdapter.PlayerPremiumSaddlebagId, out _);
+            return;
+        }
+
+        _movementAdapter.TrySortContainer(containerId, out _);
+    }
+
+    private void SyncGuidedHighlight()
+    {
+        if (_guidedSession is null
+            || _guidedSession.IsFinished
+            || _guidedSession.CurrentStep is null
+            || !_guidedHighlightEnabled
+            || _latestState is null)
+        {
+            _stepHighlightService.Clear();
+            return;
+        }
+
+        var current = _guidedSession.CurrentStep;
+        var req = StepHighlightRequest.FromMacroStep(_latestState, current.Step, current.RemainingOperations);
+        _stepHighlightService.Highlight(req);
+    }
+
+    private void CompleteCurrentGuidedStepManually()
+    {
+        if (_guidedSession is null || _guidedSession.IsFinished)
         {
             return;
         }
 
         var now = DateTimeOffset.UtcNow;
-        var currentState = _snapshotService.ScanAndPersist(now);
-        PublishStateAndIntelligence(currentState, now);
+        var result = _guidedSession.CompleteCurrentStepManually(now);
+        SyncGuidedHighlight();
+        _executionView.SetGuidedFeedback(result.StatusMessage, isError: false);
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
 
-        var ok = _executionCoordinator.TryVerifyGuidedStep(_activeGuidedRun, operationId, currentState, now, out var feedback);
-        _executionView.SetGuidedFeedback(feedback, isError: !ok);
-        _executionView.UpdateGuidedSession(currentState, _activeGuidedRun);
-    }
-
-    private void SkipGuidedStep(string operationId)
-    {
-        if (_activeGuidedRun is null)
+        if (_guidedSession.Phase == GuidedSessionPhase.Completed)
         {
-            return;
+            _scanDebouncer.Debounce();
         }
-
-        _executionCoordinator.SkipGuidedStep(_activeGuidedRun, operationId, "Skipped by user.", DateTimeOffset.UtcNow);
-        _executionView.SetGuidedFeedback($"Skipped {operationId}.", isError: false);
-        _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
     }
 
-    private void ReconcileGuidedRun()
+    private void SkipCurrentGuidedStep()
     {
-        if (_activeGuidedRun is null)
+        if (_guidedSession is null || _guidedSession.IsFinished)
         {
             return;
         }
 
         var now = DateTimeOffset.UtcNow;
-        var currentState = _snapshotService.ScanAndPersist(now);
-        PublishStateAndIntelligence(currentState, now);
+        var stepNum = _guidedSession.CurrentStep?.Step.StepNumber ?? 0;
+        var result = _guidedSession.SkipCurrentStep("Skipped by user.", now);
+        SyncGuidedHighlight();
+        _executionView.SetGuidedFeedback($"Skipped Step {stepNum}. {result.StatusMessage}", isError: false);
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
 
-        var report = _executionCoordinator.ReconcileRun(_activeGuidedRun, currentState, now);
-        _activeGuidedRun = report.UpdatedRun;
-        _executionView.UpdateGuidedSession(currentState, _activeGuidedRun, report);
+        if (_guidedSession.Phase == GuidedSessionPhase.Completed)
+        {
+            _scanDebouncer.Debounce();
+        }
+    }
+
+    private void ToggleGuidedHighlight()
+    {
+        _guidedHighlightEnabled = !_guidedHighlightEnabled;
+        SyncGuidedHighlight();
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
     }
 
     private void CancelGuidedRun()
     {
-        if (_activeGuidedRun is null)
+        if (_guidedSession is null)
         {
             return;
         }
 
-        _executionCoordinator.CancelRun(_activeGuidedRun, DateTimeOffset.UtcNow);
-        _executionView.SetGuidedFeedback("Guided Work Order cancelled.", isError: true);
-        _executionView.UpdateGuidedSession(_latestState, _activeGuidedRun);
+        _guidedSession.Cancel(DateTimeOffset.UtcNow);
+        _guidedInventoryDirty = false;
+        _stepHighlightService.Clear();
+        _executionView.SetGuidedFeedback("Guided Mode stopped.", isError: true);
+        _executionView.UpdateGuidedSession(_latestState, _guidedSession, _guidedHighlightEnabled);
     }
 
     private void ToggleOffLimits(uint itemId, bool isOffLimits)

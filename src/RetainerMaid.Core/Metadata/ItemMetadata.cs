@@ -36,6 +36,12 @@ public sealed class ItemMetadata
     public ushort DesynthLevel { get; init; }
     public ushort AetherialReduce { get; init; }
 
+    /// <summary>Number of dye channels on this item (0 = undyeable, 1-2 = dyeable).</summary>
+    public byte DyeCount { get; init; }
+
+    /// <summary>True when the item can be dyed (DyeCount > 0).</summary>
+    public bool IsDyeable => DyeCount > 0;
+
     /// <summary>True when purchasable for gil from an unrestricted NPC vendor (no quest/achievement/state/festival gate).</summary>
     public bool IsUnrestrictedNpcVendorItem { get; init; }
 

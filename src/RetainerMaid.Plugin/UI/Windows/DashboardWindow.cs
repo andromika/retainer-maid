@@ -529,7 +529,7 @@ public sealed class DashboardWindow
                         tradableStacks++;
                         if (_prices.TryGetValue(item.ItemId, out var eval)
                             && eval.Record is { } rec
-                            && rec.GetPreferredUnitPrice(item.IsHq) is { } unitPrice)
+                            && rec.GetEstimatedUnitPrice(item.IsHq) is { } unitPrice)
                         {
                             pricedTradableStacks++;
                             marketGil += (long)unitPrice * item.Quantity;

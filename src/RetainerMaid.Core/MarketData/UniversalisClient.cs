@@ -7,6 +7,8 @@ namespace RetainerMaid.Core.MarketData;
 public sealed class UniversalisClient : IUniversalisClient
 {
     private const string BaseUrl = "https://universalis.app/api/v2/aggregated";
+    private const string HistoryBaseUrl = "https://universalis.app/api/v2/history";
+    private const int HistoryEntriesWithinSeconds = 604_800; // 7 days
 
     private readonly HttpClient _httpClient;
     private readonly MarketDataSettings _settings;
@@ -50,9 +52,12 @@ public sealed class UniversalisClient : IUniversalisClient
         foreach (var batch in distinctIds.Chunk(batchSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var idList = string.Join(',', batch);
+            var escapedScope = Uri.EscapeDataString(worldOrDc);
+
             // Use Universalis /api/v2/aggregated (same endpoint as PriceInsight) for true uncapped
-            // dailySaleVelocity, minListing, and averageSalePrice without entries=5 truncation.
-            var url = $"{BaseUrl}/{Uri.EscapeDataString(worldOrDc)}/{string.Join(',', batch)}";
+            // dailySaleVelocity, minListing, recentPurchase, and averageSalePrice.
+            var url = $"{BaseUrl}/{escapedScope}/{idList}";
 
             using var doc = await SendWithRetryAsync(url, cancellationToken).ConfigureAwait(false);
             if (doc is null)
@@ -60,7 +65,23 @@ public sealed class UniversalisClient : IUniversalisClient
                 continue;
             }
 
-            ParseResponse(doc.RootElement, worldOrDc, scope, nowUtc, results);
+            var batchResults = new Dictionary<uint, MarketPriceRecord>();
+            ParseResponse(doc.RootElement, worldOrDc, scope, nowUtc, batchResults);
+
+            // Also fetch 7-day purchase history to compute outlier-filtered 3-day actual purchase
+            // averages and verify whether items were actually bought within the last 7 days.
+            var historyUrl = $"{HistoryBaseUrl}/{escapedScope}/{idList}?entriesWithin={HistoryEntriesWithinSeconds}";
+            using var historyDoc = await SendWithRetryAsync(historyUrl, cancellationToken).ConfigureAwait(false);
+            if (historyDoc is not null)
+            {
+                var historyByItem = ParseHistoryResponse(historyDoc.RootElement);
+                ApplyPurchaseHistory(batchResults, historyByItem, worldOrDc, scope, nowUtc, _settings.MaxOverblownPriceMultiplier);
+            }
+
+            foreach (var (itemId, record) in batchResults)
+            {
+                results[itemId] = record;
+            }
         }
 
         return results;
@@ -200,6 +221,10 @@ public sealed class UniversalisClient : IUniversalisClient
         var avgHq = hasHq ? ReadNestedPositiveDouble(hqElem, "averageSalePrice", scopeKey, "price") : null;
         var avg = avgNq ?? avgHq;
 
+        var recentPurchaseNqTs = hasNq ? ReadNestedTimestampUtc(nqElem, "recentPurchase", scopeKey, "timestamp") : null;
+        var recentPurchaseHqTs = hasHq ? ReadNestedTimestampUtc(hqElem, "recentPurchase", scopeKey, "timestamp") : null;
+        var lastPurchase = MaxTimestamp(recentPurchaseNqTs, recentPurchaseHqTs);
+
         var nqVel = hasNq ? ReadNestedNonNegativeDouble(nqElem, "dailySaleVelocity", scopeKey, "quantity") : null;
         var hqVel = hasHq ? ReadNestedNonNegativeDouble(hqElem, "dailySaleVelocity", scopeKey, "quantity") : null;
         double? regVel = (nqVel.HasValue || hqVel.HasValue)
@@ -235,6 +260,7 @@ public sealed class UniversalisClient : IUniversalisClient
             MinPriceNq = minNq,
             MinPriceHq = minHq,
             CurrentAveragePrice = avg,
+            LastPurchaseTimeUtc = lastPurchase,
             RegularSaleVelocity = regVel,
             NqSaleVelocity = nqVel,
             HqSaleVelocity = hqVel,
@@ -242,6 +268,167 @@ public sealed class UniversalisClient : IUniversalisClient
             FetchedAtUtc = fetchedAtUtc,
         };
     }
+
+    private static Dictionary<uint, List<MarketPurchaseEntry>> ParseHistoryResponse(JsonElement root)
+    {
+        var byItem = new Dictionary<uint, List<MarketPurchaseEntry>>();
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return byItem;
+        }
+
+        if (root.TryGetProperty("items", out var itemsElem) && itemsElem.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in itemsElem.EnumerateObject())
+            {
+                if (uint.TryParse(prop.Name, out var itemId) && prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    byItem[itemId] = ParseHistoryEntries(prop.Value);
+                }
+            }
+            return byItem;
+        }
+
+        if (root.TryGetProperty("itemID", out var idProp) && idProp.TryGetUInt32(out var singleItemId))
+        {
+            byItem[singleItemId] = ParseHistoryEntries(root);
+        }
+
+        return byItem;
+    }
+
+    private static List<MarketPurchaseEntry> ParseHistoryEntries(JsonElement itemElem)
+    {
+        var list = new List<MarketPurchaseEntry>();
+        if (!itemElem.TryGetProperty("entries", out var entriesElem) || entriesElem.ValueKind != JsonValueKind.Array)
+        {
+            return list;
+        }
+
+        foreach (var entry in entriesElem.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var price = ReadPositiveInt(entry, "pricePerUnit");
+            if (!price.HasValue)
+            {
+                continue;
+            }
+
+            var ts = ReadTimestampUtc(entry, "timestamp");
+            if (!ts.HasValue)
+            {
+                continue;
+            }
+
+            var isHq = entry.TryGetProperty("hq", out var hqProp) && hqProp.ValueKind == JsonValueKind.True;
+            var qty = ReadPositiveInt(entry, "quantity") ?? 1;
+            list.Add(new MarketPurchaseEntry(isHq, price.Value, qty, ts.Value));
+        }
+
+        return list;
+    }
+
+    private static void ApplyPurchaseHistory(
+        Dictionary<uint, MarketPriceRecord> batchResults,
+        Dictionary<uint, List<MarketPurchaseEntry>> historyByItem,
+        string scopeName,
+        MarketScope scope,
+        DateTimeOffset nowUtc,
+        double maxOverblownMultiplier)
+    {
+        foreach (var (itemId, entries) in historyByItem)
+        {
+            batchResults.TryGetValue(itemId, out var existing);
+            var stats = MarketPurchaseStats.Compute(
+                entries,
+                nowUtc,
+                existing?.CurrentAveragePrice,
+                existing?.CurrentAveragePrice,
+                maxOverblownMultiplier);
+
+            if (existing is null)
+            {
+                if (!stats.AveragePurchasePrice3Days.HasValue && !stats.FilteredAveragePrice7Days.HasValue)
+                {
+                    continue;
+                }
+
+                batchResults[itemId] = new MarketPriceRecord
+                {
+                    ItemId = itemId,
+                    Scope = scope,
+                    ScopeName = scopeName,
+                    CurrentAveragePrice = stats.FilteredAveragePrice7Days,
+                    AveragePurchasePrice3DaysNq = stats.AveragePurchasePrice3DaysNq,
+                    AveragePurchasePrice3DaysHq = stats.AveragePurchasePrice3DaysHq,
+                    AveragePurchasePrice3Days = stats.AveragePurchasePrice3Days,
+                    LastPurchaseTimeUtc = stats.LastPurchaseTimeUtc,
+                    FetchedAtUtc = nowUtc,
+                };
+                continue;
+            }
+
+            // If history returned actual entries in the 7-day window, prefer the filtered stats;
+            // otherwise retain any older recentPurchase timestamp from the aggregated response.
+            var lastPurchase = entries.Count > 0
+                ? stats.LastPurchaseTimeUtc
+                : existing.LastPurchaseTimeUtc;
+
+            batchResults[itemId] = new MarketPriceRecord
+            {
+                ItemId = existing.ItemId,
+                Scope = existing.Scope,
+                ScopeName = existing.ScopeName,
+                MinPriceNq = existing.MinPriceNq,
+                MinPriceHq = existing.MinPriceHq,
+                CurrentAveragePrice = stats.FilteredAveragePrice7Days ?? existing.CurrentAveragePrice,
+                AveragePurchasePrice3DaysNq = stats.AveragePurchasePrice3DaysNq,
+                AveragePurchasePrice3DaysHq = stats.AveragePurchasePrice3DaysHq,
+                AveragePurchasePrice3Days = stats.AveragePurchasePrice3Days,
+                LastPurchaseTimeUtc = lastPurchase,
+                RegularSaleVelocity = existing.RegularSaleVelocity,
+                NqSaleVelocity = existing.NqSaleVelocity,
+                HqSaleVelocity = existing.HqSaleVelocity,
+                LastUploadTimeUtc = existing.LastUploadTimeUtc,
+                FetchedAtUtc = existing.FetchedAtUtc,
+            };
+        }
+    }
+
+    private static DateTimeOffset? ReadNestedTimestampUtc(JsonElement parent, string section, string scopeKey, string field)
+    {
+        if (!TryGetNestedProperty(parent, section, scopeKey, out var scopeElem))
+        {
+            return null;
+        }
+
+        return ReadTimestampUtc(scopeElem, field);
+    }
+
+    private static DateTimeOffset? ReadTimestampUtc(JsonElement elem, string propName)
+    {
+        if (!elem.TryGetProperty(propName, out var prop) || prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt64(out var raw) || raw <= 0)
+        {
+            return null;
+        }
+
+        // Universalis aggregated recentPurchase uses Unix milliseconds, while history entries use Unix seconds.
+        return raw >= 100_000_000_000L
+            ? DateTimeOffset.FromUnixTimeMilliseconds(raw)
+            : DateTimeOffset.FromUnixTimeSeconds(raw);
+    }
+
+    private static DateTimeOffset? MaxTimestamp(DateTimeOffset? a, DateTimeOffset? b) => (a, b) switch
+    {
+        (null, null) => null,
+        (not null, null) => a,
+        (null, not null) => b,
+        (not null, not null) => a.Value >= b.Value ? a : b,
+    };
 
     private static int? ReadNestedPositiveInt(JsonElement parent, string section, string scopeKey, string field)
     {

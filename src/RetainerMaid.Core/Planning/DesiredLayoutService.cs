@@ -1795,8 +1795,8 @@ public sealed class DesiredLayoutService
             .ThenBy(k => k, StringComparer.Ordinal)
             .ToList();
         // Partial drafts cannot be validated against occupied source slots yet.
-        var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout) : new MoveGraph { IsFeasible = true };
-        var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions) : new PlanValidationResult();
+        var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout, _metadataService) : new MoveGraph { IsFeasible = true };
+        var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions, _metadataService) : new PlanValidationResult();
 
         _currentPlan = new ReorganizationPlan
         {

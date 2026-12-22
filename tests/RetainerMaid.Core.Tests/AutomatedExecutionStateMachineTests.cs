@@ -88,22 +88,29 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Equal(AutomatedExecutionState.Running, machine.State);
         Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun!.Entries[0].Status);
 
-        // 4. Cooldown expires -> auto-navigates to Retainer 2
+        // 4. Cooldown expires -> sorts Retainer 1 on exit, then auto-navigates to Retainer 2
         machine.Tick(now.AddSeconds(2));
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Equal(new[] { "retainer:1" }, driver.SortedContainers);
+
+        machine.Tick(now.AddSeconds(3));
         Assert.Equal(AutomatedExecutionState.WaitingForRetainer, machine.State);
         Assert.Equal(2UL, machine.WaitingForRetainerId);
 
-        // 5. Driver finishes opening Retainer 2 -> issues op_0002 -> server commits -> verified & completed!
-        machine.Tick(now.AddSeconds(3));
+        // 5. Driver finishes opening Retainer 2 -> issues op_0002 -> server commits -> sorts Retainer 2 + Player Inventory -> completed!
+        machine.Tick(now.AddSeconds(4));
         Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
         Assert.Equal(2, driver.IssuedMoves.Count);
 
         driver.CommitPendingMove();
-        machine.Tick(now.AddSeconds(3).AddMilliseconds(50));
-        machine.Tick(now.AddSeconds(4));
+        machine.Tick(now.AddSeconds(4).AddMilliseconds(50));
+        machine.Tick(now.AddSeconds(5)); // sort retainer:2 on exit
+        machine.Tick(now.AddSeconds(6)); // sort player:inventory on final exit
+        machine.Tick(now.AddSeconds(7)); // complete
 
         Assert.Equal(AutomatedExecutionState.Completed, machine.State);
         Assert.Equal(ExecutionRunStatus.Completed, machine.ActiveRun.Status);
+        Assert.Equal(new[] { "retainer:1", "retainer:2", "player:inventory" }, driver.SortedContainers);
         Assert.All(machine.ActiveRun.Entries, e => Assert.Equal(OperationJournalStatus.VerifiedAfter, e.Status));
     }
 
@@ -158,7 +165,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
-    public void AckTimeout_TransitionsToHaltedUncertain_AndNeverBlindlyRetries()
+    public void AckTimeout_DoesNotHalt_SkipsAndCompletesCleanly()
     {
         var now = DateTimeOffset.UtcNow;
         var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
@@ -171,6 +178,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             {
                 EnableAutomatedMode = true,
                 AckTimeout = TimeSpan.FromSeconds(2),
+                OperationCooldown = TimeSpan.FromMilliseconds(50),
             });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
@@ -178,15 +186,18 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
         Assert.Single(driver.IssuedMoves);
 
-        // Do NOT commit pending move; advance past AckTimeout
-        machine.Tick(now.AddSeconds(3));
-        Assert.Equal(AutomatedExecutionState.HaltedUncertain, machine.State);
-        Assert.Equal(ExecutionRunStatus.Interrupted, machine.ActiveRun!.Status);
-        Assert.Equal(OperationJournalStatus.Failed, machine.ActiveRun.Entries[0].Status);
+        // Do NOT commit pending move; advance past AckTimeout -> must NOT halt!
+        var t = now.AddSeconds(3);
+        for (var i = 0; i < 40 && machine.IsActive; i++)
+        {
+            machine.Tick(t);
+            t = t.AddSeconds(3);
+        }
 
-        // Further ticks must never retry automatically
-        machine.Tick(now.AddSeconds(10));
-        Assert.Single(driver.IssuedMoves);
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.True(machine.SkippedCount > 0);
+        Assert.NotEqual(AutomatedExecutionState.HaltedUncertain, machine.State);
+        Assert.NotEqual(AutomatedExecutionState.HaltedError, machine.State);
     }
 
     [Fact]
@@ -339,29 +350,815 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
-    public void StageToPlayer_WhenLivePlayerInventoryIsFull_HaltsWithInsufficientSpaceWithoutIssuingMove()
+    public void StageToPlayer_WhenLivePlayerInventoryIsFull_MovesToNextDepositStepAndDefers_NeverHalts()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Retainer Item", StackSize = 999 },
+            [20] = new() { ItemId = 20, Name = "Player Item", StackSize = 999 },
+        });
+
+        // Player Inventory capacity = 1 and currently holds Item 20 (0 free slots!).
+        // Plan has: op_1 grab Item 10 from Retainer 1 -> Player, op_2 deposit Item 20 from Player -> Retainer 2.
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 1, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "player:inventory",
+                        SubContainerKey = "Inventory1",
+                        SlotIndex = 0,
+                        ItemId = 20,
+                        Quantity = 1,
+                        CapturedAtUtc = now,
+                        IdentityKey = "stack:20:0",
+                    },
+                ]),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "retainer:1",
+                        SubContainerKey = "RetainerPage1",
+                        SlotIndex = 0,
+                        ItemId = 10,
+                        Quantity = 1,
+                        CapturedAtUtc = now,
+                        IdentityKey = "stack:10:0",
+                    },
+                ], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, true, now, [], retainerId: 2),
+            ],
+        };
+
+        var graph = new MoveGraph
+        {
+            IsFeasible = true,
+            Operations =
+            [
+                new MoveOperation
+                {
+                    OperationId = "op_0001",
+                    Kind = MoveOperationKind.DirectMove,
+                    ItemId = 10,
+                    IdentityKey = "stack:10:0",
+                    Quantity = 1,
+                    SourceContainerId = "retainer:1",
+                    SourceSubContainerKey = "RetainerPage1",
+                    SourceSlotIndex = 0,
+                    DestinationContainerId = "player:inventory",
+                    RequiredRetainerId = 1,
+                    WaveIndex = 0,
+                },
+                new MoveOperation
+                {
+                    OperationId = "op_0002",
+                    Kind = MoveOperationKind.DirectMove,
+                    ItemId = 20,
+                    IdentityKey = "stack:20:0",
+                    Quantity = 1,
+                    SourceContainerId = "player:inventory",
+                    SourceSubContainerKey = "Inventory1",
+                    SourceSlotIndex = 0,
+                    DestinationContainerId = "retainer:2",
+                    RequiredRetainerId = 2,
+                    WaveIndex = 0,
+                },
+            ],
+        };
+
+        var plan = new ReorganizationPlan
+        {
+            Layout = new ProposedLayout { CharacterContentId = 7777, GeneratedAtUtc = now, Placements = [] },
+            MoveGraph = graph,
+            Validation = new PlanValidationResult(),
+        };
+
+        var driver = new FakeLiveMovementDriver(state) { ActiveRetainerId = 1 };
+        var machine = new AutomatedExecutionStateMachine(
+            driver,
+            _repository,
+            metadata,
+            new AutomatedExecutionSettings { EnableAutomatedMode = true, OperationCooldown = TimeSpan.FromMilliseconds(50) });
+
+        Assert.True(machine.Start(state, plan, new Dictionary<string, DispositionDecision>(), now));
+
+        var t = now;
+        for (var i = 0; i < 20 && machine.IsActive; i++)
+        {
+            machine.Tick(t);
+            if (machine.State == AutomatedExecutionState.WaitingForAck)
+            {
+                driver.CommitPendingMove();
+                t = t.AddMilliseconds(25);
+                machine.Tick(t);
+            }
+            t = t.AddMilliseconds(100);
+        }
+
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.True(machine.DeferredCount >= 1);
+        Assert.Equal(2, driver.IssuedMoves.Count);
+        // Deposit (item 20 -> retainer:2) ran FIRST to free space, then deferred grab (item 10 -> player:inventory) succeeded!
+        Assert.Equal(20u, driver.IssuedMoves[0].ExpectedItemId);
+        Assert.Equal("retainer:2", driver.IssuedMoves[0].DestinationContainerId);
+        Assert.Equal(10u, driver.IssuedMoves[1].ExpectedItemId);
+        Assert.Equal("player:inventory", driver.IssuedMoves[1].DestinationContainerId);
+    }
+
+    [Fact]
+    public void MissingSourceItem_FoundInAnotherContainer_RetargetsDefersAndCompletes()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [10] = new() { ItemId = 10, Name = "Misplaced Gem", StackSize = 999 },
+        });
+
+        // Plan expects item 10 in retainer:1, but in live state it is actually in player:saddlebag!
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, []),
+                MakeContainer("player:saddlebag", "Chocobo Saddlebag", ContainerType.Saddlebag, 70, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "player:saddlebag",
+                        SubContainerKey = "SaddleBag1",
+                        SlotIndex = 0,
+                        ItemId = 10,
+                        Quantity = 3,
+                        CapturedAtUtc = now,
+                        IdentityKey = "stack:10:0",
+                    },
+                ]),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now, [], retainerId: 1),
+            ],
+        };
+
+        var graph = new MoveGraph
+        {
+            IsFeasible = true,
+            Operations =
+            [
+                new MoveOperation
+                {
+                    OperationId = "op_0001",
+                    Kind = MoveOperationKind.DirectMove,
+                    ItemId = 10,
+                    IdentityKey = "stack:10:0",
+                    Quantity = 3,
+                    SourceContainerId = "retainer:1",
+                    SourceSubContainerKey = "RetainerPage1",
+                    SourceSlotIndex = 0,
+                    DestinationContainerId = "player:inventory",
+                    RequiredRetainerId = 1,
+                    WaveIndex = 0,
+                },
+            ],
+        };
+
+        var plan = new ReorganizationPlan
+        {
+            Layout = new ProposedLayout { CharacterContentId = 7777, GeneratedAtUtc = now, Placements = [] },
+            MoveGraph = graph,
+            Validation = new PlanValidationResult(),
+        };
+
+        var driver = new FakeLiveMovementDriver(state) { ActiveRetainerId = 1 };
+        var machine = new AutomatedExecutionStateMachine(
+            driver,
+            _repository,
+            metadata,
+            new AutomatedExecutionSettings { EnableAutomatedMode = true, OperationCooldown = TimeSpan.FromMilliseconds(50) });
+
+        Assert.True(machine.Start(state, plan, new Dictionary<string, DispositionDecision>(), now));
+
+        var t = now;
+        for (var i = 0; i < 15 && machine.IsActive; i++)
+        {
+            machine.Tick(t);
+            if (machine.State == AutomatedExecutionState.WaitingForAck)
+            {
+                driver.CommitPendingMove();
+                t = t.AddMilliseconds(25);
+                machine.Tick(t);
+            }
+            t = t.AddMilliseconds(100);
+        }
+
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.Equal(1, machine.DeferredCount);
+        Assert.Single(driver.IssuedMoves);
+        Assert.Equal("player:saddlebag", driver.IssuedMoves[0].SourceContainerId);
+        Assert.Equal("player:inventory", driver.IssuedMoves[0].DestinationContainerId);
+    }
+
+    [Fact]
+    public void UniqueItemDuplicate_ProhibitedAtRuntime_DefersUntilClearedAndNeverDuplicates()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Ring", StackSize = 1, IsUnique = true },
+        });
+
+        // Player holds Unique Ring #800 (bound for Retainer 2), Retainer 1 holds another Unique Ring #800 (bound for Player).
+        // Plan tries grabbing Retainer 1's copy FIRST -> prohibited because Player already has #800!
+        // State machine must defer op_1, execute op_2 (deposit Player's #800 -> Retainer 2), then execute op_1!
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "player:inventory",
+                        SubContainerKey = "Inventory1",
+                        SlotIndex = 0,
+                        ItemId = 800,
+                        Quantity = 1,
+                        CapturedAtUtc = now,
+                        IdentityKey = "inst:800:player",
+                    },
+                ]),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now, [
+                    new ItemStack
+                    {
+                        ContainerId = "retainer:1",
+                        SubContainerKey = "RetainerPage1",
+                        SlotIndex = 0,
+                        ItemId = 800,
+                        Quantity = 1,
+                        CapturedAtUtc = now,
+                        IdentityKey = "inst:800:ret1",
+                    },
+                ], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, true, now, [], retainerId: 2),
+            ],
+        };
+
+        var graph = new MoveGraph
+        {
+            IsFeasible = true,
+            Operations =
+            [
+                new MoveOperation
+                {
+                    OperationId = "op_0001",
+                    Kind = MoveOperationKind.DirectMove,
+                    ItemId = 800,
+                    IdentityKey = "inst:800:ret1",
+                    Quantity = 1,
+                    SourceContainerId = "retainer:1",
+                    SourceSubContainerKey = "RetainerPage1",
+                    SourceSlotIndex = 0,
+                    DestinationContainerId = "player:inventory",
+                    RequiredRetainerId = 1,
+                    WaveIndex = 0,
+                },
+                new MoveOperation
+                {
+                    OperationId = "op_0002",
+                    Kind = MoveOperationKind.DirectMove,
+                    ItemId = 800,
+                    IdentityKey = "inst:800:player",
+                    Quantity = 1,
+                    SourceContainerId = "player:inventory",
+                    SourceSubContainerKey = "Inventory1",
+                    SourceSlotIndex = 0,
+                    DestinationContainerId = "retainer:2",
+                    RequiredRetainerId = 2,
+                    WaveIndex = 0,
+                },
+            ],
+        };
+
+        var plan = new ReorganizationPlan
+        {
+            Layout = new ProposedLayout { CharacterContentId = 7777, GeneratedAtUtc = now, Placements = [] },
+            MoveGraph = graph,
+            Validation = new PlanValidationResult(),
+        };
+
+        var driver = new FakeLiveMovementDriver(state) { ActiveRetainerId = 1 };
+        var machine = new AutomatedExecutionStateMachine(
+            driver,
+            _repository,
+            metadata,
+            new AutomatedExecutionSettings { EnableAutomatedMode = true, OperationCooldown = TimeSpan.FromMilliseconds(50) });
+
+        Assert.True(machine.Start(state, plan, new Dictionary<string, DispositionDecision>(), now));
+
+        var t = now;
+        for (var i = 0; i < 20 && machine.IsActive; i++)
+        {
+            machine.Tick(t);
+            if (machine.State == AutomatedExecutionState.WaitingForAck)
+            {
+                driver.CommitPendingMove();
+                t = t.AddMilliseconds(25);
+                machine.Tick(t);
+            }
+            t = t.AddMilliseconds(100);
+        }
+
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.Equal(2, driver.IssuedMoves.Count);
+        // Must have deposited player's unique ring to retainer:2 FIRST before grabbing retainer:1's copy into player!
+        Assert.Equal("player:inventory", driver.IssuedMoves[0].SourceContainerId);
+        Assert.Equal("retainer:2", driver.IssuedMoves[0].DestinationContainerId);
+        Assert.Equal("retainer:1", driver.IssuedMoves[1].SourceContainerId);
+        Assert.Equal("player:inventory", driver.IssuedMoves[1].DestinationContainerId);
+    }
+
+    [Fact]
+    public void Planner_MoveGraphAndValidator_PreventDuplicateUniqueItemsInIntermediateStates()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Ring", StackSize = 1, IsUnique = true },
+        });
+
+        var playerCopy = new ItemStack
+        {
+            ContainerId = "player:inventory",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:p",
+        };
+        var ret1Copy = new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:r1",
+        };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 20, true, now, [playerCopy]),
+                MakeContainer("retainer:1", "Retainer 1", ContainerType.Retainer, 20, true, now, [ret1Copy], retainerId: 1),
+                MakeContainer("retainer:2", "Retainer 2", ContainerType.Retainer, 20, true, now, [], retainerId: 2),
+                MakeContainer("retainer:3", "Retainer 3", ContainerType.Retainer, 20, true, now, [], retainerId: 3),
+            ],
+        };
+
+        // Player's unique copy -> Retainer 2; Retainer 1's unique copy -> Retainer 3.
+        // MoveGraphService MUST deposit Player's copy to Retainer 2 BEFORE staging Retainer 1's copy into Player!
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 7777,
+            GeneratedAtUtc = now,
+            Placements =
+            [
+                new PlannedItemPlacement
+                {
+                    OriginalStack = playerCopy,
+                    SourceContainerId = "player:inventory",
+                    TargetContainerId = "retainer:2",
+                    PlannedQuantity = 1,
+                    ChangeKind = PlannedChangeKind.Moved,
+                    Reason = "Move player unique copy",
+                },
+                new PlannedItemPlacement
+                {
+                    OriginalStack = ret1Copy,
+                    SourceContainerId = "retainer:1",
+                    TargetContainerId = "retainer:3",
+                    PlannedQuantity = 1,
+                    ChangeKind = PlannedChangeKind.Moved,
+                    Reason = "Move retainer 1 unique copy",
+                },
+            ],
+        };
+
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+        var validation = new PlanValidationService().Validate(state, layout, graph, new Dictionary<string, DispositionDecision>(), metadata);
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        Assert.Equal(3, graph.Operations.Count);
+        // Op 1 must move Player's copy out to Retainer 2 first!
+        Assert.Equal("player:inventory", graph.Operations[0].SourceContainerId);
+        Assert.Equal("retainer:2", graph.Operations[0].DestinationContainerId);
+        // Op 2 can now safely stage Retainer 1's copy into Player!
+        Assert.Equal("retainer:1", graph.Operations[1].SourceContainerId);
+        Assert.Equal("player:inventory", graph.Operations[1].DestinationContainerId);
+        // Op 3 deposits it into Retainer 3!
+        Assert.Equal("player:inventory", graph.Operations[2].SourceContainerId);
+        Assert.Equal("retainer:3", graph.Operations[2].DestinationContainerId);
+    }
+
+    [Fact]
+    public void Planner_CrossRetainerUniqueMove_WhenUnchangedCopyInPlayerInventory_TemporarilyParksPlayerCopyWithoutDeadlock()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Ring", StackSize = 1, IsUnique = true },
+        });
+
+        var playerCopy = new ItemStack
+        {
+            ContainerId = "player:inventory",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:p",
+        };
+        var ret1Copy = new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:r1",
+        };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [playerCopy]),
+                MakeContainer("retainer:1", "Djaba", ContainerType.Retainer, 175, true, now, [ret1Copy], retainerId: 1),
+                MakeContainer("retainer:2", "Totallynotmika", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+                MakeContainer("retainer:3", "Helper Retainer", ContainerType.Retainer, 175, true, now, [], retainerId: 3),
+            ],
+        };
+
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 7777,
+            GeneratedAtUtc = now,
+            Placements =
+            [
+                new PlannedItemPlacement
+                {
+                    OriginalStack = playerCopy,
+                    SourceContainerId = "player:inventory",
+                    TargetContainerId = "player:inventory",
+                    PlannedQuantity = 1,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                    Reason = "Keep in player inventory",
+                },
+                new PlannedItemPlacement
+                {
+                    OriginalStack = ret1Copy,
+                    SourceContainerId = "retainer:1",
+                    TargetContainerId = "retainer:2",
+                    PlannedQuantity = 1,
+                    ChangeKind = PlannedChangeKind.Moved,
+                    Reason = "Move Djaba -> Totallynotmika",
+                },
+            ],
+        };
+
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+        var validation = new PlanValidationService().Validate(state, layout, graph, new Dictionary<string, DispositionDecision>(), metadata);
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        Assert.Equal(4, graph.Operations.Count);
+        Assert.Equal("player:inventory", graph.Operations[0].SourceContainerId);
+        Assert.Equal("retainer:3", graph.Operations[0].DestinationContainerId);
+        Assert.Equal("retainer:1", graph.Operations[1].SourceContainerId);
+        Assert.Equal("player:inventory", graph.Operations[1].DestinationContainerId);
+        Assert.Equal("player:inventory", graph.Operations[2].SourceContainerId);
+        Assert.Equal("retainer:2", graph.Operations[2].DestinationContainerId);
+        Assert.Equal("retainer:3", graph.Operations[3].SourceContainerId);
+        Assert.Equal("player:inventory", graph.Operations[3].DestinationContainerId);
+    }
+
+    [Fact]
+    public void LayoutOptimizer_UniqueItemAlreadyEquipped_KeepsRetainerCopyInPlaceToAvoidDeadlock()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Raid Sword", StackSize = 1, IsUnique = true, IsEquippable = true, UiCategoryName = "Gladiator's Arm" },
+        });
+
+        var equippedCopy = new ItemStack
+        {
+            ContainerId = "player:equipped",
+            SubContainerKey = "EquippedItems",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:eq",
+        };
+        var ret1Copy = new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:r1",
+        };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+                MakeContainer("player:equipped", "Equipped Gear", ContainerType.Equipped, 14, true, now, [equippedCopy]),
+                MakeContainer("retainer:1", "Djaba", ContainerType.Retainer, 175, true, now, [ret1Copy], retainerId: 1),
+                MakeContainer("retainer:2", "Totallynotmika", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+            ],
+        };
+
+        var settings = new PlanningSettings { PlayerInventoryFreeSlotReserve = 35, DefaultMaxUtilization = 1.0 };
+        settings.RetainerRoles["retainer:2"] = new RetainerRoleConfig
+        {
+            ContainerId = "retainer:2",
+            RoleName = "Gear",
+            PreferredUiCategories = ["Gladiator's Arm"],
+        };
+
+        var layout = new LayoutOptimizationService().GenerateLayout(
+            state, metadata, new Dictionary<string, DispositionDecision>(), new Dictionary<uint, UserItemOverride>(), settings, now);
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+        var validation = new PlanValidationService().Validate(state, layout, graph, new Dictionary<string, DispositionDecision>(), metadata);
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
+        var retPlacement = Assert.Single(layout.Placements, p => p.SourceContainerId == "retainer:1");
+        Assert.Equal("retainer:1", retPlacement.TargetContainerId);
+    }
+
+    [Fact]
+    public void Planner_DuplicateUniqueInPlayerInventory_DepositedToDestinationAsapBeforeBulkGrabs()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Ring", StackSize = 1, IsUnique = true },
+            [10] = new() { ItemId = 10, Name = "Ore A", StackSize = 999 },
+            [11] = new() { ItemId = 11, Name = "Ore B", StackSize = 999 },
+            [12] = new() { ItemId = 12, Name = "Ore C", StackSize = 999 },
+            [13] = new() { ItemId = 13, Name = "Ore D", StackSize = 999 },
+        });
+
+        var playerUnique = new ItemStack
+        {
+            ContainerId = "player:inventory",
+            SubContainerKey = "Inventory1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:p",
+        };
+        var ret3Unique = new ItemStack
+        {
+            ContainerId = "retainer:3",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:r3",
+        };
+        var bulkItems = new[] { 10u, 11u, 12u, 13u }.Select((id, idx) => new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = idx,
+            ItemId = id,
+            Quantity = 10,
+            CapturedAtUtc = now,
+            IdentityKey = $"stack:{id}:0",
+        }).ToList();
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [playerUnique]),
+                MakeContainer("retainer:1", "Bulk Retainer", ContainerType.Retainer, 175, true, now, bulkItems, retainerId: 1),
+                MakeContainer("retainer:2", "Unique Dest", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+                MakeContainer("retainer:3", "Other Retainer", ContainerType.Retainer, 175, true, now, [ret3Unique], retainerId: 3),
+            ],
+        };
+
+        var placements = new List<PlannedItemPlacement>
+        {
+            new()
+            {
+                OriginalStack = playerUnique,
+                SourceContainerId = "player:inventory",
+                TargetContainerId = "retainer:2",
+                PlannedQuantity = 1,
+                ChangeKind = PlannedChangeKind.Moved,
+                Reason = "Deposit duplicate unique asap",
+            },
+            new()
+            {
+                OriginalStack = ret3Unique,
+                SourceContainerId = "retainer:3",
+                TargetContainerId = "retainer:1",
+                PlannedQuantity = 1,
+                ChangeKind = PlannedChangeKind.Moved,
+                Reason = "Move second unique copy",
+            },
+        };
+        foreach (var b in bulkItems)
+        {
+            placements.Add(new PlannedItemPlacement
+            {
+                OriginalStack = b,
+                SourceContainerId = "retainer:1",
+                TargetContainerId = "retainer:3",
+                PlannedQuantity = b.Quantity,
+                ChangeKind = PlannedChangeKind.Moved,
+                Reason = "Bulk move",
+            });
+        }
+
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 7777,
+            GeneratedAtUtc = now,
+            Placements = placements,
+        };
+
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+
+        Assert.True(graph.IsFeasible, graph.InfeasibilityReason);
+        // Very first operation must deposit the duplicate Unique item from Player Inventory to Retainer 2 ASAP!
+        Assert.Equal(800u, graph.Operations[0].ItemId);
+        Assert.Equal("player:inventory", graph.Operations[0].SourceContainerId);
+        Assert.Equal("retainer:2", graph.Operations[0].DestinationContainerId);
+    }
+
+    [Fact]
+    public void Deadlock_UniqueConflictWithEquippedCopy_PopulatesBlockedItemsWithSlotKeys()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [800] = new() { ItemId = 800, Name = "Unique Sword", StackSize = 1, IsUnique = true },
+        });
+
+        var equippedCopy = new ItemStack
+        {
+            ContainerId = "player:equipped",
+            SubContainerKey = "EquippedItems",
+            SlotIndex = 0,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:eq",
+        };
+        var ret1Copy = new ItemStack
+        {
+            ContainerId = "retainer:1",
+            SubContainerKey = "RetainerPage1",
+            SlotIndex = 3,
+            ItemId = 800,
+            Quantity = 1,
+            CapturedAtUtc = now,
+            IdentityKey = "inst:800:r1",
+        };
+
+        var state = new CharacterInventoryState
+        {
+            CharacterContentId = 7777,
+            CharacterName = "WoL",
+            HomeWorld = "Gilgamesh",
+            EvaluatedAtUtc = now,
+            Containers =
+            [
+                MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, []),
+                MakeContainer("player:equipped", "Equipped Gear", ContainerType.Equipped, 14, true, now, [equippedCopy]),
+                MakeContainer("retainer:1", "Djaba", ContainerType.Retainer, 175, true, now, [ret1Copy], retainerId: 1),
+                MakeContainer("retainer:2", "Totallynotmika", ContainerType.Retainer, 175, true, now, [], retainerId: 2),
+            ],
+        };
+
+        var layout = new ProposedLayout
+        {
+            CharacterContentId = 7777,
+            GeneratedAtUtc = now,
+            Placements =
+            [
+                new PlannedItemPlacement
+                {
+                    OriginalStack = ret1Copy,
+                    SourceContainerId = "retainer:1",
+                    TargetContainerId = "retainer:2",
+                    PlannedQuantity = 1,
+                    ChangeKind = PlannedChangeKind.Moved,
+                    Reason = "Manual move",
+                },
+            ],
+        };
+
+        var graph = new MoveGraphService().BuildMoveGraph(state, layout, metadata);
+
+        Assert.False(graph.IsFeasible);
+        Assert.NotNull(graph.Deadlock);
+        var blocked = Assert.Single(graph.Deadlock!.BlockedItems);
+        Assert.Equal(800u, blocked.ItemId);
+        Assert.True(blocked.IsUniqueConflict);
+        Assert.Equal("retainer:1|RetainerPage1|3", blocked.OriginSlotKey);
+        Assert.Equal("player:equipped|EquippedItems|0", blocked.ConflictingSlotKey);
+        Assert.Equal("Equipped Gear", blocked.ConflictingScopeContainerName);
+    }
+
+    [Fact]
+    public void SecondPassVerification_WhenPass1MissesAnItem_FindsAndMovesItToPlannedDestination()
     {
         var now = DateTimeOffset.UtcNow;
         var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
-
         var driver = new FakeLiveMovementDriver(state)
         {
             ActiveRetainerId = 1,
-            SimulateFullLivePlayerBag = true,
+            FailFirstMoveAttempts = 4, // Exhaust Pass 1 deferrals so op_1 is skipped in Pass 1 -> caught & fixed in Pass 2!
         };
 
         var machine = new AutomatedExecutionStateMachine(
             driver,
             _repository,
             metadata,
-            new AutomatedExecutionSettings { EnableAutomatedMode = true });
+            new AutomatedExecutionSettings
+            {
+                EnableAutomatedMode = true,
+                OperationCooldown = TimeSpan.FromMilliseconds(50),
+                AckTimeout = TimeSpan.FromSeconds(2),
+            });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
-        machine.Tick(now);
 
-        Assert.Equal(AutomatedExecutionState.HaltedError, machine.State);
-        Assert.Contains("Insufficient live free space", machine.StatusMessage);
-        Assert.Empty(driver.IssuedMoves);
+        var t = now;
+        for (var i = 0; i < 40 && machine.IsActive; i++)
+        {
+            machine.Tick(t);
+            if (machine.State == AutomatedExecutionState.WaitingForAck)
+            {
+                driver.CommitPendingMove();
+                t = t.AddMilliseconds(25);
+                machine.Tick(t);
+            }
+            t = t.AddMilliseconds(100);
+        }
+
+        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.Equal(2, machine.CurrentPass);
+
+        // Verify item #10 actually landed in retainer:2 after Pass 2!
+        driver.ActiveRetainerId = 2;
+        var ret2 = driver.ReadLiveContainer("retainer:2", t);
+        Assert.NotNull(ret2);
+        Assert.Contains(ret2!.Items, i => i.ItemId == 10 && i.Quantity == 5);
     }
 
     [Fact]
@@ -458,8 +1255,11 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
 
         driver.CommitPendingMove();
         machine.Tick(now.AddSeconds(2).AddMilliseconds(50));
-        machine.Tick(now.AddSeconds(3));
+        machine.Tick(now.AddSeconds(3)); // sort player:saddlebag on exit
+        machine.Tick(now.AddSeconds(4)); // sort player:inventory on final exit
+        machine.Tick(now.AddSeconds(5)); // complete
         Assert.Equal(AutomatedExecutionState.Completed, machine.State);
+        Assert.Equal(new[] { "player:saddlebag", "player:inventory" }, driver.SortedContainers);
     }
 
     private static (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)
@@ -580,10 +1380,12 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         public ulong? ActiveRetainerId { get; set; }
         public bool BellInRange { get; set; } = true;
         public bool SimulateFullLivePlayerBag { get; set; }
+        public int FailFirstMoveAttempts { get; set; }
         public Dictionary<string, bool> OpenWindowOverrides { get; set; } = new(StringComparer.Ordinal);
         public List<MovementCommand> IssuedMoves { get; } = [];
         public List<ulong> OpenedRetainerSequence { get; } = [];
         public List<string> OpenedContainerWindows { get; } = [];
+        public List<string> SortedContainers { get; } = [];
 
         public FakeLiveMovementDriver(CharacterInventoryState initialState)
         {
@@ -706,8 +1508,22 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
 
         public bool TryIssueMove(MovementCommand command, out string? errorMessage)
         {
+            if (FailFirstMoveAttempts > 0)
+            {
+                FailFirstMoveAttempts--;
+                errorMessage = "Simulated transient move failure.";
+                return false;
+            }
+
             IssuedMoves.Add(command);
             _pendingCommit = command;
+            errorMessage = null;
+            return true;
+        }
+
+        public bool TrySortContainer(string containerId, out string? errorMessage)
+        {
+            SortedContainers.Add(containerId);
             errorMessage = null;
             return true;
         }

@@ -208,6 +208,55 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             }
         }
 
+        // Precompute Unique item IDs that are fixed in the player's personal uniqueness scope
+        // (Equipped Gear, or Armoury Chest items staying in Armoury Chest). FFXIV forbids staging
+        // a second copy of any Unique item through Player Inventory while one is already in that scope.
+        var playerScopeFixedUniqueIds = new HashSet<uint>();
+        foreach (var c in state.Containers)
+        {
+            if (c.Snapshot.Type == ContainerType.Equipped)
+            {
+                foreach (var it in c.Snapshot.Items)
+                {
+                    if (metadataById.TryGetValue(it.ItemId, out var m) && m.IsUnique)
+                    {
+                        playerScopeFixedUniqueIds.Add(it.ItemId);
+                    }
+                }
+            }
+            else if (c.Snapshot.Type == ContainerType.ArmouryChest)
+            {
+                foreach (var it in c.Snapshot.Items)
+                {
+                    if (!metadataById.TryGetValue(it.ItemId, out var m) || !m.IsUnique)
+                    {
+                        continue;
+                    }
+
+                    var sk = $"{c.Snapshot.ContainerId}|{it.SubContainerKey}|{it.SlotIndex}";
+                    dispositions.TryGetValue(sk, out var dec);
+                    overrides.TryGetValue(it.ItemId, out var uo);
+                    StackLayoutOverride? so = null;
+                    if (stackOverrides is not null && stackOverrides.TryGetValue(sk, out var candSo) && !candSo.IsAmbiguous)
+                    {
+                        so = candSo;
+                    }
+                    var pinnedId = !string.IsNullOrWhiteSpace(so?.TargetContainerId) ? so.TargetContainerId : uo?.PinnedContainerId;
+                    var hasPin = !string.IsNullOrWhiteSpace(pinnedId)
+                        && containerMeta.TryGetValue(pinnedId, out var pm)
+                        && pm.Tier != StorageTier.Excluded;
+                    var isGearset = IsGearsetAssigned(sk, gearsetLockedKeys, dec);
+                    var isRelicItem = StorageGroupResolver.IsRelicItem(it, m);
+                    var isDispAcc = !isGearset && DispositionService.IsDisposableArmouryAccessory(it, m);
+
+                    if (isGearset || (!hasPin && !isRelicItem && !isDispAcc))
+                    {
+                        playerScopeFixedUniqueIds.Add(it.ItemId);
+                    }
+                }
+            }
+        }
+
         // Step 1: Keep excluded containers, user-protected stacks, NPC-sale items and static dispositions in place.
         foreach (var slot in allSlots)
         {
@@ -324,6 +373,30 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                     plannedImmediateSaleSlots[cInfo.ContainerId]++;
                 }
                 RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
+                continue;
+            }
+
+            // Unique items stored in a retainer/saddlebag cannot be staged through Player Inventory
+            // if the player already holds a fixed copy in Equipped Gear or Armoury Chest.
+            if (itemMeta?.IsUnique == true
+                && cInfo.Type is not (ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped)
+                && !hasValidPin
+                && playerScopeFixedUniqueIds.Contains(slot.Item.ItemId))
+            {
+                placements[slot.SlotKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = slot.Item,
+                    SourceContainerId = cInfo.ContainerId,
+                    TargetContainerId = cInfo.ContainerId,
+                    PlannedQuantity = slot.Item.Quantity,
+                    ChangeKind = PlannedChangeKind.Unchanged,
+                    Disposition = dispAction,
+                    Reason = "Kept in place: another copy of this Unique item is already in Equipped Gear or Armoury Chest.",
+                    IsProtected = false,
+                };
+                plannedSlotsUsed[cInfo.ContainerId]++;
+                RecordPlacedCategory(cInfo.ContainerId, itemMeta, 1, slot.Item.ItemId);
+                RecordFixedCohesion(cInfo.ContainerId, itemMeta, slot.Item.ItemId);
                 continue;
             }
 

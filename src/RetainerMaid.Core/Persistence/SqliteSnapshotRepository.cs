@@ -12,7 +12,7 @@ namespace RetainerMaid.Core.Persistence;
 
 public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPriceRepository, IOwnershipCacheRepository, IOverrideRepository, IExecutionJournalRepository, INpcSaleAuditRepository, IUsageStatsRepository, IRetainerRoleRepository, IStackLayoutOverrideRepository, IPluginSettingsRepository
 {
-    private const int CurrentSchemaVersion = 14;
+    private const int CurrentSchemaVersion = 15;
 
     private readonly string _connectionString;
     private readonly Lock _gate = new();
@@ -128,7 +128,35 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             {
                 ApplyMigrationV14(conn);
             }
+
+            if (existingVersion < 15)
+            {
+                ApplyMigrationV15(conn);
+            }
         }
+    }
+
+    private static void ApplyMigrationV15(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        TryAddColumn(conn, tx, "market_prices", "avg_purchase_3d_nq", "REAL NULL");
+        TryAddColumn(conn, tx, "market_prices", "avg_purchase_3d_hq", "REAL NULL");
+        TryAddColumn(conn, tx, "market_prices", "avg_purchase_3d", "REAL NULL");
+        TryAddColumn(conn, tx, "market_prices", "last_purchase_utc", "TEXT NULL");
+
+        // Invalidate cached market prices fetched before 3-day actual purchase averages and
+        // 7-day purchase timestamps were tracked so fresh history data is populated.
+        ExecuteNonQuery(conn, "DELETE FROM market_prices;", tx);
+
+        using var markCmd = conn.CreateCommand();
+        markCmd.Transaction = tx;
+        markCmd.CommandText = "INSERT INTO schema_migrations (version, applied_at_utc) VALUES ($v, $now);";
+        markCmd.Parameters.AddWithValue("$v", 15);
+        markCmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        markCmd.ExecuteNonQuery();
+
+        tx.Commit();
     }
 
     private static void ApplyMigrationV14(SqliteConnection conn)
@@ -557,11 +585,15 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 INSERT INTO market_prices (
                     scope_type, scope_name, item_id,
                     min_price_nq, min_price_hq, current_average_price,
+                    avg_purchase_3d_nq, avg_purchase_3d_hq, avg_purchase_3d,
+                    last_purchase_utc,
                     regular_velocity, nq_velocity, hq_velocity,
                     last_upload_utc, fetched_at_utc
                 ) VALUES (
                     $scopeType, $scopeName, $itemId,
                     $minNq, $minHq, $avgPrice,
+                    $avg3dNq, $avg3dHq, $avg3d,
+                    $lastPurchase,
                     $regVel, $nqVel, $hqVel,
                     $lastUpload, $fetchedAt
                 )
@@ -569,6 +601,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     min_price_nq = excluded.min_price_nq,
                     min_price_hq = excluded.min_price_hq,
                     current_average_price = excluded.current_average_price,
+                    avg_purchase_3d_nq = excluded.avg_purchase_3d_nq,
+                    avg_purchase_3d_hq = excluded.avg_purchase_3d_hq,
+                    avg_purchase_3d = excluded.avg_purchase_3d,
+                    last_purchase_utc = excluded.last_purchase_utc,
                     regular_velocity = excluded.regular_velocity,
                     nq_velocity = excluded.nq_velocity,
                     hq_velocity = excluded.hq_velocity,
@@ -582,6 +618,10 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             var pMinNq = cmd.Parameters.Add("$minNq", SqliteType.Integer);
             var pMinHq = cmd.Parameters.Add("$minHq", SqliteType.Integer);
             var pAvgPrice = cmd.Parameters.Add("$avgPrice", SqliteType.Real);
+            var pAvg3dNq = cmd.Parameters.Add("$avg3dNq", SqliteType.Real);
+            var pAvg3dHq = cmd.Parameters.Add("$avg3dHq", SqliteType.Real);
+            var pAvg3d = cmd.Parameters.Add("$avg3d", SqliteType.Real);
+            var pLastPurchase = cmd.Parameters.Add("$lastPurchase", SqliteType.Text);
             var pRegVel = cmd.Parameters.Add("$regVel", SqliteType.Real);
             var pNqVel = cmd.Parameters.Add("$nqVel", SqliteType.Real);
             var pHqVel = cmd.Parameters.Add("$hqVel", SqliteType.Real);
@@ -596,6 +636,12 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                 pMinNq.Value = r.MinPriceNq.HasValue ? r.MinPriceNq.Value : DBNull.Value;
                 pMinHq.Value = r.MinPriceHq.HasValue ? r.MinPriceHq.Value : DBNull.Value;
                 pAvgPrice.Value = r.CurrentAveragePrice.HasValue ? r.CurrentAveragePrice.Value : DBNull.Value;
+                pAvg3dNq.Value = r.AveragePurchasePrice3DaysNq.HasValue ? r.AveragePurchasePrice3DaysNq.Value : DBNull.Value;
+                pAvg3dHq.Value = r.AveragePurchasePrice3DaysHq.HasValue ? r.AveragePurchasePrice3DaysHq.Value : DBNull.Value;
+                pAvg3d.Value = r.AveragePurchasePrice3Days.HasValue ? r.AveragePurchasePrice3Days.Value : DBNull.Value;
+                pLastPurchase.Value = r.LastPurchaseTimeUtc.HasValue
+                    ? r.LastPurchaseTimeUtc.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+                    : DBNull.Value;
                 pRegVel.Value = r.RegularSaleVelocity.HasValue ? r.RegularSaleVelocity.Value : DBNull.Value;
                 pNqVel.Value = r.NqSaleVelocity.HasValue ? r.NqSaleVelocity.Value : DBNull.Value;
                 pHqVel.Value = r.HqSaleVelocity.HasValue ? r.HqSaleVelocity.Value : DBNull.Value;
@@ -638,6 +684,7 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT item_id, min_price_nq, min_price_hq, current_average_price,
+                       avg_purchase_3d_nq, avg_purchase_3d_hq, avg_purchase_3d, last_purchase_utc,
                        regular_velocity, nq_velocity, hq_velocity, last_upload_utc, fetched_at_utc
                 FROM market_prices
                 WHERE scope_type = $scopeType AND scope_name = $scopeName;
@@ -662,13 +709,19 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
                     MinPriceNq = reader.IsDBNull(1) ? null : reader.GetInt32(1),
                     MinPriceHq = reader.IsDBNull(2) ? null : reader.GetInt32(2),
                     CurrentAveragePrice = reader.IsDBNull(3) ? null : reader.GetDouble(3),
-                    RegularSaleVelocity = reader.IsDBNull(4) ? null : reader.GetDouble(4),
-                    NqSaleVelocity = reader.IsDBNull(5) ? null : reader.GetDouble(5),
-                    HqSaleVelocity = reader.IsDBNull(6) ? null : reader.GetDouble(6),
-                    LastUploadTimeUtc = reader.IsDBNull(7)
+                    AveragePurchasePrice3DaysNq = reader.IsDBNull(4) ? null : reader.GetDouble(4),
+                    AveragePurchasePrice3DaysHq = reader.IsDBNull(5) ? null : reader.GetDouble(5),
+                    AveragePurchasePrice3Days = reader.IsDBNull(6) ? null : reader.GetDouble(6),
+                    LastPurchaseTimeUtc = reader.IsDBNull(7)
                         ? null
                         : DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-                    FetchedAtUtc = DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    RegularSaleVelocity = reader.IsDBNull(8) ? null : reader.GetDouble(8),
+                    NqSaleVelocity = reader.IsDBNull(9) ? null : reader.GetDouble(9),
+                    HqSaleVelocity = reader.IsDBNull(10) ? null : reader.GetDouble(10),
+                    LastUploadTimeUtc = reader.IsDBNull(11)
+                        ? null
+                        : DateTimeOffset.Parse(reader.GetString(11), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    FetchedAtUtc = DateTimeOffset.Parse(reader.GetString(12), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                 };
             }
 

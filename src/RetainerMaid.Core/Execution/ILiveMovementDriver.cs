@@ -47,4 +47,5 @@ public interface ILiveMovementDriver
         ContainerSnapshot liveDest,
         int maxStackSize);
     bool TryIssueMove(MovementCommand command, out string? errorMessage);
+    bool TrySortContainer(string containerId, out string? errorMessage);
 }

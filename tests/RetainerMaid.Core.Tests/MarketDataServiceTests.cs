@@ -166,6 +166,41 @@ public sealed class MarketDataServiceTests : IDisposable
         Assert.Equal(MarketDataReliability.Fresh, lowVel.Reliability);
     }
 
+    [Fact]
+    public void Repository_RoundTrips3DayPurchaseAveragesAndLastPurchaseTimestamp()
+    {
+        var fetchedAt = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var lastPurchase = fetchedAt.AddHours(-18);
+
+        _repository.UpsertMarketPrices([
+            new MarketPriceRecord
+            {
+                ItemId = 9001,
+                Scope = MarketScope.HomeWorld,
+                ScopeName = "Cactuar",
+                MinPriceNq = 999_999,
+                MinPriceHq = 1_500_000,
+                CurrentAveragePrice = 1200.5,
+                AveragePurchasePrice3DaysNq = 1150.25,
+                AveragePurchasePrice3DaysHq = 2400.75,
+                AveragePurchasePrice3Days = 1400.0,
+                LastPurchaseTimeUtc = lastPurchase,
+                RegularSaleVelocity = 8.5,
+                FetchedAtUtc = fetchedAt,
+            },
+        ]);
+
+        var loaded = _repository.GetMarketPrice(MarketScope.HomeWorld, "Cactuar", 9001);
+        Assert.NotNull(loaded);
+        Assert.Equal(1150.25, loaded.AveragePurchasePrice3DaysNq);
+        Assert.Equal(2400.75, loaded.AveragePurchasePrice3DaysHq);
+        Assert.Equal(1400.0, loaded.AveragePurchasePrice3Days);
+        Assert.Equal(lastPurchase, loaded.LastPurchaseTimeUtc);
+        Assert.Equal(1150, loaded.GetEstimatedUnitPrice(preferHq: false));
+        Assert.Equal(2401, loaded.GetEstimatedUnitPrice(preferHq: true));
+        Assert.True(loaded.WasPurchasedWithin(TimeSpan.FromDays(7), fetchedAt));
+    }
+
     private sealed class FakeMetadataService(Dictionary<uint, ItemMetadata> items) : IMetadataService
     {
         public ItemMetadata? GetItemMetadata(uint itemId) => items.GetValueOrDefault(itemId);

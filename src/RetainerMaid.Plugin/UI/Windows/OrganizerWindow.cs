@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Plugin.UI.Assets;
@@ -55,6 +56,7 @@ public sealed class OrganizerWindow
     private readonly PlannerWizardPanel _smartPlanner = new();
     private bool _splitView;
     private bool _showExecutionStepsPane;
+    private bool _showReviewIssuesPane;
 
     private bool _showFilterDrawer;
 
@@ -189,7 +191,7 @@ public sealed class OrganizerWindow
         var splitHeight = MathF.Max(100f * s.Scale, availRegion.Y - footerReserve - tableChrome);
 
         var hasLeftPane = _splitView;
-        var hasRightPane = _smartPlanner.IsOpen || _showExecutionStepsPane;
+        var hasRightPane = _smartPlanner.IsOpen || _showExecutionStepsPane || _showReviewIssuesPane;
         var colCount = 1 + (hasLeftPane ? 1 : 0) + (hasRightPane ? 1 : 0);
 
         _organizerState.BeginBoxSelectFrame();
@@ -209,8 +211,9 @@ public sealed class OrganizerWindow
 
             if (hasRightPane)
             {
-                var maxRightWidth = _showExecutionStepsPane ? 400f * s.Scale : 340f * s.Scale;
-                var minRightWidth = _showExecutionStepsPane ? 260f * s.Scale : 220f * s.Scale;
+                var wideRight = _showExecutionStepsPane || _showReviewIssuesPane;
+                var maxRightWidth = wideRight ? 400f * s.Scale : 340f * s.Scale;
+                var minRightWidth = wideRight ? 260f * s.Scale : 220f * s.Scale;
                 var rightWidth = MathF.Min(
                     maxRightWidth,
                     MathF.Max(minRightWidth, availRegion.X * (hasLeftPane ? 0.34f : 0.45f)));
@@ -330,7 +333,12 @@ public sealed class OrganizerWindow
             if (hasRightPane)
             {
                 ImGui.TableNextColumn();
-                if (_showExecutionStepsPane)
+                if (_showReviewIssuesPane)
+                {
+                    _organizerState.SetWizardNonMainContainers(null);
+                    DrawReviewIssuesPane(plan, splitHeight, theme);
+                }
+                else if (_showExecutionStepsPane)
                 {
                     _organizerState.SetWizardNonMainContainers(null);
                     _executionPlanSteps.DrawPane(splitHeight, () => _showExecutionStepsPane = false);
@@ -964,12 +972,199 @@ public sealed class OrganizerWindow
             ready ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.ExclamationTriangle,
             ready ? MaidColors.StatusFresh : MaidColors.StatusReview,
             ready ? "Plan analysis complete" : "Plan analysis found items to review");
+        if (!ready)
+        {
+            var blockedCount = plan.MoveGraph.Deadlock?.BlockedItems.Count ?? 0;
+            var btnLabel = blockedCount > 0
+                ? $"Review Problematic Items ({blockedCount})"
+                : "Review Problematic Items";
+            ImGui.SameLine(0, 8f * theme.Style.Scale);
+            if (MaidButton.Small(
+                FontAwesomeIcon.Search,
+                btnLabel,
+                theme,
+                active: _showReviewIssuesPane,
+                id: "reviewProblematicItemsBtn"))
+            {
+                _showReviewIssuesPane = !_showReviewIssuesPane;
+                if (_showReviewIssuesPane)
+                {
+                    _showExecutionStepsPane = false;
+                    _smartPlanner.Close(_organizerState);
+                }
+            }
+        }
         ImGui.SameLine(0, 8f * theme.Style.Scale);
         ImGui.TextColored(p.TextMuted, "Protected items checked → categories matched → duplicates grouped → space balanced → move order checked");
         ImGui.TextColored(p.TextSecondary,
             ready
                 ? "The plan follows your receiver priorities where space and safety allow. Review the highlighted changes before starting."
                 : plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Review the notices below before starting.");
+    }
+
+    private void DrawReviewIssuesPane(ReorganizationPlan plan, float height, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var pane = ImRaii.Child(
+            "##ReviewIssuesPane",
+            new Vector2(0, height),
+            true,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!pane)
+        {
+            return;
+        }
+
+        var rightEdge = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        ImGui.AlignTextToFramePadding();
+        MaidIcon.DrawInline(FontAwesomeIcon.ExclamationTriangle, MaidColors.StatusReview, "Problematic Items");
+
+        var closeIconSize = MaidIcon.CalcSize(FontAwesomeIcon.Times);
+        var closeSide = MathF.Max(
+            MaidButton.MinButtonHeight * s.Scale,
+            MathF.Max(closeIconSize.X + (16f * s.Scale), closeIconSize.Y + (8f * s.Scale)));
+        ImGui.SameLine();
+        var closeX = rightEdge - closeSide;
+        if (closeX > ImGui.GetCursorPosX())
+        {
+            ImGui.SetCursorPosX(closeX);
+        }
+
+        if (MaidButton.Icon(FontAwesomeIcon.Times, theme, "closeReviewIssuesPane", "Close"))
+        {
+            _showReviewIssuesPane = false;
+            return;
+        }
+
+        MaidPanel.DrawLaceSeparator(theme);
+
+        using var scroll = ImRaii.Child("##ReviewIssuesScroll", new Vector2(0, -1), false);
+        if (!scroll)
+        {
+            return;
+        }
+
+        var deadlock = plan.MoveGraph.Deadlock;
+        if (deadlock is not null)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusError);
+            ImGui.TextWrapped(deadlock.Reason);
+            ImGui.PopStyleColor();
+            ImGui.Spacing();
+        }
+
+        if (plan.Validation.Errors.Count > 0)
+        {
+            foreach (var err in plan.Validation.Errors)
+            {
+                if (deadlock is not null && string.Equals(err, deadlock.Reason, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusError);
+                ImGui.TextWrapped($"• {err}");
+                ImGui.PopStyleColor();
+            }
+            ImGui.Spacing();
+        }
+
+        var blockedItems = deadlock?.BlockedItems ?? [];
+        if (blockedItems.Count == 0)
+        {
+            if (plan.Validation.IsValid && plan.MoveGraph.IsFeasible)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusSuccess);
+                ImGui.TextWrapped("All deadlock and validation issues have been resolved.");
+                ImGui.PopStyleColor();
+            }
+            else
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
+                ImGui.TextWrapped("No specific blocked items were reported. Check the errors above.");
+                ImGui.PopStyleColor();
+            }
+            return;
+        }
+
+        ImGui.TextColored(p.TextSecondary, $"{blockedItems.Count} item(s) causing deadlock — click an item to locate and highlight it:");
+        ImGui.Spacing();
+
+        for (var i = 0; i < blockedItems.Count; i++)
+        {
+            var item = blockedItems[i];
+            using var idScope = ImRaii.PushId(i);
+            using var borderCol = ImRaii.PushColor(
+                ImGuiCol.Border,
+                item.IsUniqueConflict ? MaidColors.StatusReview : MaidColors.StatusError);
+            using var card = MaidPanel.BeginSubtlePanel($"##BlockedItemCard_{i}", theme, Vector2.Zero, border: true);
+
+            var meta = _metadataService.GetItemMetadata(item.ItemId);
+            var itemName = meta?.Name ?? $"Item #{item.ItemId}";
+
+            if (meta is not null && _assets.TryGetItemIcon(meta.IconId, isHq: false, out var tex) && tex is not null)
+            {
+                ImGui.Image(tex.Handle, new Vector2(s.SmallIconSize, s.SmallIconSize));
+                ImGui.SameLine(0, 6f * s.Scale);
+            }
+
+            if (ImGui.Selectable($"{itemName} ×{item.Quantity}##locateBlocked_{i}", false, ImGuiSelectableFlags.None))
+            {
+                FocusProblematicSlot(item.OriginSlotKey, item.DestinationContainerId);
+            }
+
+            MaidBadge.Draw(
+                item.IsUniqueConflict ? FontAwesomeIcon.Clone : FontAwesomeIcon.Ban,
+                item.IsUniqueConflict ? "Unique Conflict" : "Capacity Blocked",
+                item.IsUniqueConflict ? MaidColors.StatusReview : MaidColors.StatusError,
+                theme);
+
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
+            ImGui.TextWrapped($"{item.SourceContainerName} → {item.DestinationContainerName}");
+            ImGui.PopStyleColor();
+
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+            ImGui.TextWrapped(item.Reason);
+            ImGui.PopStyleColor();
+
+            if (!string.IsNullOrWhiteSpace(item.ConflictingSlotKey) && !string.IsNullOrWhiteSpace(item.ConflictingScopeContainerName))
+            {
+                if (MaidButton.Small(
+                    FontAwesomeIcon.Crosshairs,
+                    $"Locate copy in {item.ConflictingScopeContainerName}",
+                    theme,
+                    id: $"locateDup_{i}"))
+                {
+                    FocusProblematicSlot(item.ConflictingSlotKey, null);
+                }
+            }
+
+            ImGui.Dummy(new Vector2(0, 4f * s.Scale));
+        }
+    }
+
+    private void FocusProblematicSlot(string slotKey, string? destinationContainerId)
+    {
+        if (!SlotKeyReference.TryParse(slotKey, out var slotRef))
+        {
+            return;
+        }
+
+        // Ensure both source and planned destination containers are expanded so the cell is visible
+        // regardless of whether the user is viewing Original, Planned, or Diff mode.
+        _organizerState.CollapsedContainerIds.Remove(slotRef.ContainerId);
+        _organizerState.PoppedOutContainerIds.Remove(slotRef.ContainerId);
+        if (!string.IsNullOrWhiteSpace(destinationContainerId))
+        {
+            _organizerState.CollapsedContainerIds.Remove(destinationContainerId);
+            _organizerState.PoppedOutContainerIds.Remove(destinationContainerId);
+        }
+
+        var targetView = _organizerState.ViewMode == OrganizerViewMode.Original
+            ? OrganizerViewMode.Original
+            : OrganizerViewMode.Planned;
+        _organizerState.FocusSlotKey(slotRef, destinationContainerId, targetView);
     }
 
     private void DrawSummaryToolbar(ReorganizationPlan plan, MaidTheme theme)
@@ -1060,6 +1255,7 @@ public sealed class OrganizerWindow
                 _showExecutionStepsPane = !_showExecutionStepsPane;
                 if (_showExecutionStepsPane)
                 {
+                    _showReviewIssuesPane = false;
                     _smartPlanner.Close(_organizerState);
                 }
             }
@@ -1142,12 +1338,14 @@ public sealed class OrganizerWindow
             if (ImGui.Selectable("Organizer", _smartPlanner.Mode == SmartPlannerMode.Organizer))
             {
                 _showExecutionStepsPane = false;
+                _showReviewIssuesPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.Organizer, _organizerState);
             }
 
             if (ImGui.Selectable("Reduce Retainers", _smartPlanner.Mode == SmartPlannerMode.ReduceRetainers))
             {
                 _showExecutionStepsPane = false;
+                _showReviewIssuesPane = false;
                 _smartPlanner.SelectModeAndOpen(SmartPlannerMode.ReduceRetainers, _organizerState);
             }
         }

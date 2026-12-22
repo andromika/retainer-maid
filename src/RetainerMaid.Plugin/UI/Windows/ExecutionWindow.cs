@@ -37,9 +37,9 @@ public sealed class ExecutionWindow
     // Guided callbacks
     private readonly Action _onStartGuided;
     private readonly Action _onRefreshLiveScan;
-    private readonly Action<string> _onVerifyGuidedStep;
-    private readonly Action<string> _onSkipGuidedStep;
-    private readonly Action _onReconcileGuided;
+    private readonly Action _onCompleteGuidedStep;
+    private readonly Action _onSkipGuidedStep;
+    private readonly Action _onToggleGuidedHighlight;
     private readonly Action _onCancelGuided;
 
     // Automated callbacks
@@ -58,16 +58,20 @@ public sealed class ExecutionWindow
     private DryRunSimulationSession? _dryRunSession;
 
     // Guided state
-    private ExecutionRunRecord? _guidedRun;
-    private ReconciliationReport? _guidedReconciliation;
+    private GuidedExecutionSession? _guidedSession;
+    private bool _guidedHighlightEnabled = true;
     private string _guidedFeedback = string.Empty;
     private bool _guidedFeedbackIsError;
 
     // Automated state
     private AutomatedExecutionState _autoState = AutomatedExecutionState.Idle;
     private ExecutionRunRecord? _autoRun;
+    private IReadOnlyList<ExecutionMacroStep> _autoMacroSteps = [];
     private string _autoStatusMessage = "Idle.";
     private ulong? _autoWaitingRetainerId;
+    private int _autoCurrentPass = 1;
+    private int _autoDeferredCount;
+    private int _autoSkippedCount;
     private ReconciliationReport? _autoReconciliation;
 
     public ExecutionWindow(
@@ -78,9 +82,9 @@ public sealed class ExecutionWindow
         Action onLoadDryRun,
         Action onStartGuided,
         Action onRefreshLiveScan,
-        Action<string> onVerifyGuidedStep,
-        Action<string> onSkipGuidedStep,
-        Action onReconcileGuided,
+        Action onCompleteGuidedStep,
+        Action onSkipGuidedStep,
+        Action onToggleGuidedHighlight,
         Action onCancelGuided,
         Action onStartAutomated,
         Action onResumeAutomated,
@@ -95,9 +99,9 @@ public sealed class ExecutionWindow
         _onLoadDryRun = onLoadDryRun;
         _onStartGuided = onStartGuided;
         _onRefreshLiveScan = onRefreshLiveScan;
-        _onVerifyGuidedStep = onVerifyGuidedStep;
+        _onCompleteGuidedStep = onCompleteGuidedStep;
         _onSkipGuidedStep = onSkipGuidedStep;
-        _onReconcileGuided = onReconcileGuided;
+        _onToggleGuidedHighlight = onToggleGuidedHighlight;
         _onCancelGuided = onCancelGuided;
         _onStartAutomated = onStartAutomated;
         _onResumeAutomated = onResumeAutomated;
@@ -127,14 +131,14 @@ public sealed class ExecutionWindow
         _dryRunSession = session;
     }
 
-    public void UpdateGuidedSession(CharacterInventoryState? state, ExecutionRunRecord? run, ReconciliationReport? reconciliation = null)
+    public void UpdateGuidedSession(
+        CharacterInventoryState? state,
+        GuidedExecutionSession? session,
+        bool highlightEnabled = true)
     {
         _state = state;
-        _guidedRun = run;
-        if (reconciliation is not null)
-        {
-            _guidedReconciliation = reconciliation;
-        }
+        _guidedSession = session;
+        _guidedHighlightEnabled = highlightEnabled;
     }
 
     public void SetGuidedFeedback(string message, bool isError)
@@ -150,7 +154,11 @@ public sealed class ExecutionWindow
         ExecutionRunRecord? run,
         string statusMessage,
         ulong? waitingRetainerId,
-        ReconciliationReport? reconciliation = null)
+        ReconciliationReport? reconciliation = null,
+        IReadOnlyList<ExecutionMacroStep>? macroSteps = null,
+        int deferredCount = 0,
+        int skippedCount = 0,
+        int currentPass = 1)
     {
         _state = state;
         _plan = plan;
@@ -158,6 +166,13 @@ public sealed class ExecutionWindow
         _autoRun = run;
         _autoStatusMessage = statusMessage;
         _autoWaitingRetainerId = waitingRetainerId;
+        if (macroSteps is not null)
+        {
+            _autoMacroSteps = macroSteps;
+        }
+        _autoDeferredCount = deferredCount;
+        _autoSkippedCount = skippedCount;
+        _autoCurrentPass = currentPass;
         if (reconciliation is not null)
         {
             _autoReconciliation = reconciliation;
@@ -278,7 +293,7 @@ public sealed class ExecutionWindow
             _onEmergencyStopAutomated();
         }
 
-        if (_guidedRun is not null && _guidedRun.Status is not (ExecutionRunStatus.Completed or ExecutionRunStatus.Cancelled))
+        if (_guidedSession is not null && !_guidedSession.IsFinished)
         {
             _onCancelGuided();
         }
@@ -427,89 +442,384 @@ public sealed class ExecutionWindow
     private void DrawGuidedView(MaidTheme theme)
     {
         var p = theme.Palette;
-        ImGui.TextColored(p.AccentSecondary, "GUIDED WORK ORDER — Perform each step manually in-game, then click Verify Step to confirm against live FFXIV inventory memory.");
+        var s = theme.Style;
+        ImGui.TextColored(
+            p.AccentSecondary,
+            "GUIDED MODE — Follows the Execution Plan Steps with the in-game highlighter. Starts at Step 1, waits for you to open each inventory, and advances automatically as you grab and deposit items.");
 
         var canStart = _plan is { IsComplete: true } && _plan.Validation.IsValid && _plan.MoveGraph.IsFeasible && _plan.MoveGraph.Operations.Count > 0;
+        var isRunning = _guidedSession is not null && !_guidedSession.IsFinished;
         using (ImRaii.Disabled(!canStart))
         {
-            if (MaidButton.Primary("Start New Guided Work Order", theme))
+            if (MaidButton.Primary(
+                FontAwesomeIcon.Play,
+                isRunning ? "Restart Guided Mode" : "Start Guided Mode",
+                theme,
+                id: "startGuidedMode"))
             {
                 _onStartGuided();
             }
         }
 
-        if (_guidedRun is null)
+        if (_guidedSession is null)
         {
             ImGui.Spacing();
-            DrawPreviewMoveGraphIfAvailable(theme);
+            DrawPreviewMacroStepsIfAvailable(theme);
             return;
         }
 
         ImGui.SameLine();
-        if (MaidButton.Neutral("Refresh Live Scan", theme))
+        if (MaidButton.Neutral(FontAwesomeIcon.Sync, "Refresh Scan", theme, id: "guidedRefreshScan"))
         {
             _onRefreshLiveScan();
         }
-        ImGui.SameLine();
-        if (MaidButton.Secondary("Reconcile Interrupted Run", theme))
+
+        if (!_guidedSession.IsFinished)
         {
-            _onReconcileGuided();
+            ImGui.SameLine();
+            if (MaidButton.Secondary(
+                FontAwesomeIcon.Highlighter,
+                _guidedHighlightEnabled ? "Highlighter: ON" : "Highlighter: OFF",
+                theme,
+                id: "guidedToggleHighlight"))
+            {
+                _onToggleGuidedHighlight();
+            }
+
+            ImGui.SameLine();
+            if (MaidButton.Danger(FontAwesomeIcon.Stop, "Stop Guided Mode", theme, id: "guidedStop"))
+            {
+                _onCancelGuided();
+            }
         }
+
+        ImGui.Spacing();
+        MaidProgressBar.DrawOperationProgress(
+            _guidedSession.CompletedOperationCount,
+            _guidedSession.TotalOperationCount,
+            theme,
+            $"Steps {_guidedSession.CompletedStepCount}/{_guidedSession.Steps.Count}   ·   Items {_guidedSession.CompletedOperationCount}/{_guidedSession.TotalOperationCount}");
+
+        ImGui.Spacing();
 
         var containerNames = _state?.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal)
             ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        var playerId = _state?.Containers
+            .Select(c => c.Snapshot)
+            .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
+            ?.ContainerId ?? "player:inventory";
 
-        var completed = _guidedRun.Entries.Count(e => e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled);
-        var nextEntry = _guidedRun.Entries
-            .OrderBy(e => e.SequenceOrder)
-            .FirstOrDefault(e => e.Status is OperationJournalStatus.Pending or OperationJournalStatus.Failed or OperationJournalStatus.VerifiedBefore);
-
-        ImGui.Spacing();
-        OperationTimeline.DrawCurrentOperationCard(
-            nextEntry,
-            completed,
-            _guidedRun.Entries.Count,
-            containerNames,
-            _metadataService,
-            _assets,
-            theme,
-            $"GUIDED • {_guidedRun.Status}",
-            preconditionsOk: true,
-            sourceVerified: nextEntry is not null || completed > 0,
-            retainerConfirmed: nextEntry?.RequiredRetainerId is null,
-            operationIssued: completed > 0,
-            postVerified: _guidedRun.Status == ExecutionRunStatus.Completed);
-
-        if (nextEntry is not null && _guidedRun.Status is not (ExecutionRunStatus.Completed or ExecutionRunStatus.Cancelled))
-        {
-            if (MaidButton.Primary(
-                    FontAwesomeIcon.CheckCircle,
-                    $"Verify & Complete {nextEntry.OperationId}",
-                    theme,
-                    id: $"verify_{nextEntry.OperationId}"))
-            {
-                _onVerifyGuidedStep(nextEntry.OperationId);
-            }
-            ImGui.SameLine();
-            if (MaidButton.Neutral($"Skip {nextEntry.OperationId}", theme))
-            {
-                _onSkipGuidedStep(nextEntry.OperationId);
-            }
-        }
+        DrawActiveGuidedStepCard(_guidedSession, containerNames, playerId, theme);
 
         if (!string.IsNullOrWhiteSpace(_guidedFeedback))
         {
-            ImGui.TextColored(_guidedFeedbackIsError ? MaidColors.StatusError : MaidColors.StatusSuccess, _guidedFeedback);
+            ImGui.TextColored(_guidedFeedbackIsError ? MaidColors.StatusError : p.TextSecondary, _guidedFeedback);
         }
 
-        DrawReconciliationSummary(_guidedReconciliation, theme);
-        OperationTimeline.DrawJournalTimelineTable("##GuidedTimelineTbl", _guidedRun.Entries, containerNames, _metadataService, _assets, theme);
+        ImGui.Spacing();
+        ImGui.TextColored(p.TextPrimary, $"Execution Plan Steps ({_guidedSession.CompletedStepCount}/{_guidedSession.Steps.Count} done)");
+        ImGui.Spacing();
+
+        using var listScroll = ImRaii.Child("##GuidedStepsListScroll", new Vector2(0, -1), false);
+        if (!listScroll)
+        {
+            return;
+        }
+
+        foreach (var stepState in _guidedSession.Steps)
+        {
+            DrawGuidedStepRow(stepState, containerNames, playerId, theme);
+            ImGui.Dummy(new Vector2(0, 4f * s.Scale));
+        }
     }
+
+    private void DrawActiveGuidedStepCard(
+        GuidedExecutionSession session,
+        IReadOnlyDictionary<string, string> containerNames,
+        string playerId,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        if (session.Phase == GuidedSessionPhase.Completed)
+        {
+            using var border = ImRaii.PushColor(ImGuiCol.Border, MaidColors.StatusSuccess);
+            using var panel = MaidPanel.BeginSubtlePanel("##GuidedCompletedCard", theme, Vector2.Zero, border: true);
+            StatusIndicator.DrawBadge(MaidSemanticStatus.Successful, theme, "COMPLETED");
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(MaidColors.StatusSuccess, session.StatusMessage);
+            return;
+        }
+
+        if (session.Phase == GuidedSessionPhase.Cancelled)
+        {
+            using var border = ImRaii.PushColor(ImGuiCol.Border, MaidColors.StatusError);
+            using var panel = MaidPanel.BeginSubtlePanel("##GuidedCancelledCard", theme, Vector2.Zero, border: true);
+            StatusIndicator.DrawBadge(MaidSemanticStatus.Error, theme, "STOPPED");
+            ImGui.SameLine(0, 8f * s.Scale);
+            ImGui.TextColored(p.TextSecondary, "Guided Mode stopped. Highlighter cleared.");
+            return;
+        }
+
+        var current = session.CurrentStep;
+        if (current is null)
+        {
+            return;
+        }
+
+        var step = current.Step;
+        var isWaitingInv = session.Phase == GuidedSessionPhase.WaitingForInventory;
+        var borderColor = isWaitingInv ? MaidColors.StatusReview : p.AccentPrimary;
+
+        using var activeBorder = ImRaii.PushColor(ImGuiCol.Border, borderColor);
+        using var card = MaidPanel.BeginSubtlePanel("##GuidedActiveStepCard", theme, Vector2.Zero, border: true);
+
+        MaidBadge.Draw(FontAwesomeIcon.ListOl, $"Step {step.StepNumber} of {session.Steps.Count}", p.AccentPrimary, theme);
+        ImGui.SameLine(0, 8f * s.Scale);
+        MaidIcon.DrawInline(GetContainerIcon(step.ContainerType), p.TextPrimary, step.ContainerName);
+        ImGui.SameLine(0, 8f * s.Scale);
+        StatusIndicator.DrawBadge(
+            isWaitingInv ? MaidSemanticStatus.RequiresReview : MaidSemanticStatus.Successful,
+            theme,
+            isWaitingInv ? "OPEN INVENTORY" : "INVENTORY OPEN");
+
+        if (step.IncludesGcTurnIn)
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidBadge.Draw(FontAwesomeIcon.Coins, "GC Turn-In", MaidColors.DiffNpcSale, theme);
+        }
+
+        if (step.IncludesTemporaryParking)
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            MaidBadge.Draw(FontAwesomeIcon.ExchangeAlt, "Temp Parking", MaidColors.StatusReview, theme);
+        }
+
+        ImGui.Spacing();
+        ImGui.PushStyleColor(ImGuiCol.Text, isWaitingInv ? MaidColors.StatusReview : p.AccentSecondary);
+        ImGui.TextWrapped(session.StatusMessage);
+        ImGui.PopStyleColor();
+
+        if (_guidedHighlightEnabled)
+        {
+            ImGui.TextColored(p.TextMuted, "Highlighter active: Purple = Grab from container   ·   Green = Deposit from Player Inventory");
+        }
+
+        ImGui.Spacing();
+
+        // Live checklist of items in this step
+        foreach (var op in step.Operations)
+        {
+            var isDone = current.CompletedOperationIds.Contains(op.OperationId);
+            DrawGuidedOperationLine(op, isDone, containerNames, playerId, theme);
+        }
+
+        ImGui.Spacing();
+        if (MaidButton.Secondary(FontAwesomeIcon.Check, "Complete Step Manually", theme, id: "guidedManualComplete"))
+        {
+            _onCompleteGuidedStep();
+        }
+        ImGui.SameLine();
+        if (MaidButton.Neutral(FontAwesomeIcon.Forward, "Skip Step", theme, id: "guidedSkipStep"))
+        {
+            _onSkipGuidedStep();
+        }
+    }
+
+    private void DrawGuidedStepRow(
+        GuidedStepState stepState,
+        IReadOnlyDictionary<string, string> containerNames,
+        string playerId,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var step = stepState.Step;
+
+        using var idScope = ImRaii.PushId(step.StepNumber);
+        var borderCol = stepState.Status switch
+        {
+            GuidedStepStatus.Active => p.AccentPrimary,
+            GuidedStepStatus.Completed => MaidColors.StatusSuccess,
+            _ => p.BorderSubtle,
+        };
+
+        using var borderPush = ImRaii.PushColor(ImGuiCol.Border, borderCol);
+        using var panel = MaidPanel.BeginSubtlePanel($"##GuidedStepCard_{step.StepNumber}", theme, Vector2.Zero, border: true);
+
+        var (statusIcon, statusLabel, statusColor) = stepState.Status switch
+        {
+            GuidedStepStatus.Completed => (FontAwesomeIcon.CheckCircle, $"Step {step.StepNumber} · Done", MaidColors.StatusSuccess),
+            GuidedStepStatus.Skipped => (FontAwesomeIcon.Forward, $"Step {step.StepNumber} · Skipped", MaidColors.StatusReview),
+            GuidedStepStatus.Active => (FontAwesomeIcon.PlayCircle, $"Step {step.StepNumber} · Active", p.AccentPrimary),
+            _ => (FontAwesomeIcon.ListOl, $"Step {step.StepNumber}", p.TextMuted),
+        };
+
+        MaidBadge.Draw(statusIcon, statusLabel, statusColor, theme);
+        ImGui.SameLine(0, 8f * s.Scale);
+        MaidIcon.DrawInline(GetContainerIcon(step.ContainerType), p.TextPrimary, step.ContainerName);
+        ImGui.SameLine(0, 8f * s.Scale);
+        ImGui.TextColored(p.TextMuted, $"({stepState.CompletedCount}/{stepState.TotalCount} items)");
+
+        ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+        ImGui.TextWrapped(step.Summary);
+        ImGui.PopStyleColor();
+
+        DrawMacroStepCountPills(step, theme);
+
+        if (ImGui.TreeNode($"Show items ({step.TotalOperations})##guidedStepOps_{step.StepNumber}"))
+        {
+            foreach (var op in step.Operations)
+            {
+                var isDone = stepState.CompletedOperationIds.Contains(op.OperationId);
+                DrawGuidedOperationLine(op, isDone, containerNames, playerId, theme);
+            }
+            ImGui.TreePop();
+        }
+    }
+
+    private void DrawGuidedOperationLine(
+        MoveOperation op,
+        bool isDone,
+        IReadOnlyDictionary<string, string> containerNames,
+        string playerId,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var meta = _metadataService.GetItemMetadata(op.ItemId);
+        var itemName = meta?.Name ?? $"Item #{op.ItemId}";
+
+        var isMerge = string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal);
+        var isDeposit = !isMerge && string.Equals(op.SourceContainerId, playerId, StringComparison.Ordinal);
+        var verb = isMerge ? "Merge" : isDeposit ? "Deposit" : "Grab";
+
+        var statusIcon = isDone
+            ? FontAwesomeIcon.CheckCircle
+            : isMerge
+                ? FontAwesomeIcon.Compress
+                : isDeposit
+                    ? FontAwesomeIcon.ArrowDown
+                    : FontAwesomeIcon.ArrowUp;
+
+        var statusColor = isDone
+            ? MaidColors.StatusSuccess
+            : isMerge
+                ? MaidColors.DiffConsolidation
+                : isDeposit
+                    ? MaidColors.StatusFresh
+                    : p.AccentSecondary;
+
+        MaidIcon.DrawInline(statusIcon, statusColor, string.Empty);
+        ImGui.SameLine(0, 4f * s.Scale);
+
+        if (meta is not null && _assets.TryGetItemIcon(meta.IconId, isHq: false, out var tex) && tex is not null)
+        {
+            ImGui.Image(tex.Handle, new Vector2(s.SmallIconSize, s.SmallIconSize));
+            ImGui.SameLine(0, 5f * s.Scale);
+        }
+
+        var srcName = containerNames.GetValueOrDefault(op.SourceContainerId, op.SourceContainerId);
+        var dstName = containerNames.GetValueOrDefault(op.DestinationContainerId, op.DestinationContainerId);
+        var textColor = isDone ? p.TextMuted : p.TextPrimary;
+        ImGui.TextColored(textColor, $"{verb}: {itemName} ×{op.Quantity}");
+        ImGui.SameLine(0, 8f * s.Scale);
+        ImGui.TextColored(p.TextMuted, $"{srcName} → {dstName}");
+    }
+
+    private void DrawPreviewMacroStepsIfAvailable(MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        if (_plan is null || _plan.MoveGraph.Operations.Count == 0 || _state is null)
+        {
+            ImGui.TextColored(p.TextMuted, "No pending move operations in the current plan.");
+            return;
+        }
+
+        var steps = ExecutionPlanMacroStepsService.BuildSteps(_state, _plan.MoveGraph);
+        var containerNames = _state.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal);
+        var playerId = _state.Containers
+            .Select(c => c.Snapshot)
+            .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
+            ?.ContainerId ?? "player:inventory";
+
+        ImGui.TextColored(p.TextSecondary, $"Execution Plan Steps Preview ({steps.Count} step(s), {_plan.MoveGraph.Operations.Count} item op(s)):");
+        ImGui.Spacing();
+
+        using var scroll = ImRaii.Child("##GuidedPreviewStepsScroll", new Vector2(0, -1), false);
+        if (!scroll)
+        {
+            return;
+        }
+
+        foreach (var step in steps)
+        {
+            using var idScope = ImRaii.PushId(step.StepNumber);
+            using var panel = MaidPanel.BeginSubtlePanel($"##GuidedPreviewStepCard_{step.StepNumber}", theme, Vector2.Zero, border: true);
+
+            MaidBadge.Draw(FontAwesomeIcon.ListOl, $"Step {step.StepNumber}", p.AccentPrimary, theme);
+            ImGui.SameLine(0, 8f * s.Scale);
+            MaidIcon.DrawInline(GetContainerIcon(step.ContainerType), p.TextPrimary, step.ContainerName);
+
+            ImGui.PushStyleColor(ImGuiCol.Text, p.TextSecondary);
+            ImGui.TextWrapped(step.Summary);
+            ImGui.PopStyleColor();
+
+            DrawMacroStepCountPills(step, theme);
+
+            if (ImGui.TreeNode($"Show items ({step.TotalOperations})##guidedPreviewOps_{step.StepNumber}"))
+            {
+                foreach (var op in step.Operations)
+                {
+                    DrawGuidedOperationLine(op, isDone: false, containerNames, playerId, theme);
+                }
+                ImGui.TreePop();
+            }
+
+            ImGui.Dummy(new Vector2(0, 4f * s.Scale));
+        }
+    }
+
+    private static void DrawMacroStepCountPills(ExecutionMacroStep step, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var drewPill = false;
+        if (step.ConsolidateCount > 0)
+        {
+            MaidBadge.Draw(FontAwesomeIcon.Compress, $"Merge {step.ConsolidateCount}", MaidColors.DiffConsolidation, theme);
+            drewPill = true;
+        }
+        if (step.DepositCount > 0)
+        {
+            if (drewPill) ImGui.SameLine(0, 6f * s.Scale);
+            MaidBadge.Draw(FontAwesomeIcon.ArrowDown, $"Deposit {step.DepositCount}", MaidColors.StatusFresh, theme);
+            drewPill = true;
+        }
+        if (step.GrabCount > 0)
+        {
+            if (drewPill) ImGui.SameLine(0, 6f * s.Scale);
+            MaidBadge.Draw(FontAwesomeIcon.ArrowUp, $"Grab {step.GrabCount}", p.AccentSecondary, theme);
+        }
+    }
+
+    private static FontAwesomeIcon GetContainerIcon(ContainerType type) => type switch
+    {
+        ContainerType.Retainer => FontAwesomeIcon.UserTie,
+        ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => FontAwesomeIcon.Suitcase,
+        ContainerType.ArmouryChest => FontAwesomeIcon.ShieldAlt,
+        _ => FontAwesomeIcon.Briefcase,
+    };
 
     private void DrawAutomatedView(MaidTheme theme)
     {
         var p = theme.Palette;
-        ImGui.TextColored(MaidColors.StatusReview, "AUTOMATED WORK ORDER — Executes one validated operation at a time with live pre/post verification and automatic Summoning Bell halting on divergence.");
+        var s = theme.Style;
+        ImGui.TextColored(
+            MaidColors.StatusReview,
+            "AUTOMATED MODE — Executes the Execution Plan Steps one verified operation at a time with unique-item guards and non-halting deferral/recovery.");
 
         var optIn = _automatedSettings.EnableAutomatedMode;
         if (ImGui.Checkbox("Enable Automated Movement Execution (I have reviewed the Diff and Dry Run)", ref optIn))
@@ -575,16 +885,43 @@ public sealed class ExecutionWindow
         if (_autoRun is null)
         {
             ImGui.Spacing();
-            DrawPreviewMoveGraphIfAvailable(theme);
+            DrawPreviewMacroStepsIfAvailable(theme);
             return;
         }
 
         var containerNames = _state?.Containers.ToDictionary(c => c.Snapshot.ContainerId, c => c.Snapshot.DisplayName, StringComparer.Ordinal)
             ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        var playerId = _state?.Containers
+            .Select(c => c.Snapshot)
+            .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
+            ?.ContainerId ?? "player:inventory";
+
+        var entriesByOpId = _autoRun.Entries.ToDictionary(e => e.OperationId, StringComparer.Ordinal);
         var completed = _autoRun.Entries.Count(e => e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled);
         var current = _autoRun.Entries
             .OrderBy(e => e.SequenceOrder)
             .FirstOrDefault(e => e.Status is OperationJournalStatus.Pending or OperationJournalStatus.VerifiedBefore or OperationJournalStatus.Executed);
+
+        var macroSteps = _autoMacroSteps;
+        if (macroSteps.Count == 0 && _state is not null && _plan is not null)
+        {
+            macroSteps = ExecutionPlanMacroStepsService.BuildSteps(_state, _plan.MoveGraph);
+        }
+
+        var completedSteps = macroSteps.Count(st => st.Operations.All(op =>
+            entriesByOpId.TryGetValue(op.OperationId, out var e)
+            && e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled));
+
+        ImGui.Spacing();
+        var progressSuffix = (_autoDeferredCount > 0 || _autoSkippedCount > 0)
+            ? $"   ·   Deferred {_autoDeferredCount}   ·   Skipped {_autoSkippedCount}"
+            : string.Empty;
+        var passPrefix = _autoCurrentPass > 1 ? $"Pass {_autoCurrentPass}   ·   " : string.Empty;
+        MaidProgressBar.DrawOperationProgress(
+            completed,
+            _autoRun.Entries.Count,
+            theme,
+            $"{passPrefix}Steps {completedSteps}/{macroSteps.Count}   ·   Ops {completed}/{_autoRun.Entries.Count}{progressSuffix}");
 
         ImGui.Spacing();
         OperationTimeline.DrawCurrentOperationCard(
@@ -603,8 +940,54 @@ public sealed class ExecutionWindow
             postVerified: _autoState == AutomatedExecutionState.Completed);
 
         DrawReconciliationSummary(_autoReconciliation, theme);
-        OperationTimeline.DrawJournalTimelineTable("##AutoTimelineTbl", _autoRun.Entries, containerNames, _metadataService, _assets, theme);
-        _ = p;
+
+        if (macroSteps.Count > 0)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(p.TextPrimary, $"Execution Plan Steps ({completedSteps}/{macroSteps.Count} done)");
+            ImGui.Spacing();
+
+            foreach (var step in macroSteps)
+            {
+                var stepDoneCount = step.Operations.Count(op =>
+                    entriesByOpId.TryGetValue(op.OperationId, out var e)
+                    && e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled);
+                var allDone = stepDoneCount >= step.Operations.Count && step.Operations.Count > 0;
+                var allSkipped = allDone && step.Operations.All(op =>
+                    entriesByOpId.TryGetValue(op.OperationId, out var e) && e.Status == OperationJournalStatus.Skipped);
+                var isActive = !allDone && current is not null && step.Operations.Any(op =>
+                    string.Equals(op.OperationId, current.OperationId, StringComparison.Ordinal));
+
+                var stepState = new GuidedStepState
+                {
+                    Step = step,
+                    Status = allSkipped
+                        ? GuidedStepStatus.Skipped
+                        : allDone
+                            ? GuidedStepStatus.Completed
+                            : isActive
+                                ? GuidedStepStatus.Active
+                                : GuidedStepStatus.Pending,
+                };
+                foreach (var op in step.Operations)
+                {
+                    if (entriesByOpId.TryGetValue(op.OperationId, out var e)
+                        && e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled)
+                    {
+                        stepState.CompletedOperationIds.Add(op.OperationId);
+                    }
+                }
+
+                DrawGuidedStepRow(stepState, containerNames, playerId, theme);
+                ImGui.Dummy(new Vector2(0, 4f * s.Scale));
+            }
+        }
+
+        if (ImGui.TreeNode($"Operation Journal ({_autoRun.Entries.Count} ops)##AutoJournalTree"))
+        {
+            OperationTimeline.DrawJournalTimelineTable("##AutoTimelineTbl", _autoRun.Entries, containerNames, _metadataService, _assets, theme);
+            ImGui.TreePop();
+        }
     }
 
     private static void DrawReconciliationSummary(ReconciliationReport? report, MaidTheme theme)

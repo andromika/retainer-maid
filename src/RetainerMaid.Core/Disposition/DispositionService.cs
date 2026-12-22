@@ -441,7 +441,8 @@ public sealed class DispositionService : IDispositionService
                 "Glamour Dresser");
         }
 
-        if (meta is { IsEquippable: true, EquipLevel: 1, ItemLevel: <= 1, IsArmoireEligible: false })
+        if (meta is { IsEquippable: true, IsArmoireEligible: false }
+            && (meta.EquipLevel <= 1 || meta.ItemLevel <= 1))
         {
             return BuildDecision(
                 classification,
@@ -549,7 +550,7 @@ public sealed class DispositionService : IDispositionService
             return false;
         }
 
-        if (meta.Rarity != 1 || meta.ItemLevel <= 1)
+        if (meta.Rarity != 1 || meta.EquipLevel <= 1 || meta.ItemLevel <= 1)
         {
             return false;
         }
@@ -593,7 +594,23 @@ public sealed class DispositionService : IDispositionService
             return false;
         }
 
-        if (meta.IsArmoireEligible || meta.IsIndisposable || meta.Rarity == 4 || stack.Flags.HasFlag(ItemFlags.Relic))
+        if (meta.EquipLevel <= 1
+            || meta.ItemLevel == 1
+            || stack.IsHq
+            || meta.IsCraftableResult
+            || meta.IsArmoireEligible
+            || meta.IsIndisposable
+            || meta.Rarity == 4
+            || stack.Flags.HasFlag(ItemFlags.Relic)
+            || ProtectedRuleEvaluator.IsModifiedEquipment(stack, meta))
+        {
+            return false;
+        }
+
+        if (meta.Rarity == 3
+            && (meta.IsDyeable
+                || meta.Name.StartsWith("Augmented ", StringComparison.OrdinalIgnoreCase)
+                || meta.Name.Contains("Ultimate", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }

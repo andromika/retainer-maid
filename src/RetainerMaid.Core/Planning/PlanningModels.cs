@@ -209,6 +209,23 @@ public sealed class MoveGraphContainerFillSnapshot
     public int FreeSlots => Math.Max(0, Capacity - OccupiedSlots);
 }
 
+public sealed class MoveGraphBlockedItem
+{
+    public required uint ItemId { get; init; }
+    public required string IdentityKey { get; init; }
+    public required int Quantity { get; init; }
+    public required string OriginSlotKey { get; init; }
+    public required string SourceContainerId { get; init; }
+    public required string SourceContainerName { get; init; }
+    public required string DestinationContainerId { get; init; }
+    public required string DestinationContainerName { get; init; }
+    public required string Reason { get; init; }
+    public bool IsUniqueConflict { get; init; }
+    public string? ConflictingScopeContainerId { get; init; }
+    public string? ConflictingScopeContainerName { get; init; }
+    public string? ConflictingSlotKey { get; init; }
+}
+
 public sealed class MoveGraphDeadlockInfo
 {
     public required int StalledAtWaveIndex { get; init; }
@@ -217,6 +234,7 @@ public sealed class MoveGraphDeadlockInfo
     public required int PlayerStagedItemsAtDeadlock { get; init; }
     public required string Reason { get; init; }
     public IReadOnlyList<MoveGraphBlockedTransfer> BlockedTransfers { get; init; } = [];
+    public IReadOnlyList<MoveGraphBlockedItem> BlockedItems { get; init; } = [];
     public IReadOnlyList<MoveGraphContainerFillSnapshot> InvolvedContainers { get; init; } = [];
 }
 

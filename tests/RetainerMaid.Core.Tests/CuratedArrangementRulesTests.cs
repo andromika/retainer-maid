@@ -296,7 +296,7 @@ public sealed class CuratedArrangementRulesTests
             [100] = new()
             {
                 ItemId = 100, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Test",
-                Record = new MarketPriceRecord { ItemId = 100, Scope = MarketScope.HomeWorld, ScopeName = "Test", MinPriceNq = 80000, RegularSaleVelocity = 20.0, FetchedAtUtc = now },
+                Record = new MarketPriceRecord { ItemId = 100, Scope = MarketScope.HomeWorld, ScopeName = "Test", MinPriceNq = 80000, AveragePurchasePrice3DaysNq = 80000, LastPurchaseTimeUtc = now.AddDays(-1), RegularSaleVelocity = 20.0, FetchedAtUtc = now },
             },
             [101] = new()
             {
@@ -314,7 +314,8 @@ public sealed class CuratedArrangementRulesTests
             new AdvisoryContext { PlanningSettings = new PlanningSettings(), Rules = new RuleSettings() });
 
         Assert.Contains(advisories, a => a.ItemId == 100 && a.Category == AdvisoryCategory.MarketBoardDeal && a.SuggestedAction == "Sell on MB");
-        Assert.Contains(advisories, a => a.ItemId == 101 && a.Category == AdvisoryCategory.Desynthesis && a.SuggestedAction == "Desynth or Sell");
+        // Lv 1 glamour is never classified as Trash Gear (Desynthesis).
+        Assert.DoesNotContain(advisories, a => a.ItemId == 101 && a.Category == AdvisoryCategory.Desynthesis);
     }
 
     private sealed class FakeMetadataService(Dictionary<uint, ItemMetadata> items) : IMetadataService

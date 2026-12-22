@@ -291,16 +291,36 @@ public static class PlannerWizard
             return 0;
         }
 
+        var playerScopeFixedUniqueIds = new HashSet<uint>();
+        foreach (var c in state.Containers)
+        {
+            if (c.Snapshot.Type is ContainerType.Equipped or ContainerType.ArmouryChest)
+            {
+                foreach (var it in c.Snapshot.Items)
+                {
+                    if (metadata.GetItemMetadata(it.ItemId)?.IsUnique == true)
+                    {
+                        playerScopeFixedUniqueIds.Add(it.ItemId);
+                    }
+                }
+            }
+        }
+
         var enriched = stacks.Select(entry =>
         {
             var decision = decisions.GetValueOrDefault(entry.Key);
             var group = StorageGroupResolver.Resolve(entry.Stack.ItemId, entry.Meta?.Name, entry.Meta?.UiCategoryName,
                 entry.Meta?.IsEquippable == true, settings.StorageGroups, entry.Meta?.SearchCategoryName,
                 entry.Meta?.ExchangesForDyeableGear == true, entry.Meta?.IsNormalRaidNonDyeableExchange == true);
-            var inArmouryChest = containerTypes.GetValueOrDefault(entry.Stack.ContainerId) == ContainerType.ArmouryChest;
+            var containerType = containerTypes.GetValueOrDefault(entry.Stack.ContainerId);
+            var inArmouryChest = containerType == ContainerType.ArmouryChest;
+            var blockedByPlayerUnique = entry.Meta?.IsUnique == true
+                && containerType is not (ContainerType.PlayerInventory or ContainerType.ArmouryChest or ContainerType.Equipped)
+                && playerScopeFixedUniqueIds.Contains(entry.Stack.ItemId);
             var locked = overrides.GetValueOrDefault(entry.Key)?.IsProtectedOverride == true
                 || gearsetLockedKeys?.Contains(entry.Key) == true
-                || inArmouryChest;
+                || inArmouryChest
+                || blockedByPlayerUnique;
             var (curatedRuleId, curated) = locked ? (null, null) : ResolveCurated(entry.Stack, entry.Key, entry.Meta, decision);
             var cohesionKey = LayoutOptimizationService.GetCategoryCohesionKey(entry.Meta, group);
             var importanceRank = SpaceAllocationImportance.Evaluate(entry.Meta, settings.CurrentItemLevel, settings.StorageGroups);

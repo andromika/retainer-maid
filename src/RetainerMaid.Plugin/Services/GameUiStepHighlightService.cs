@@ -4,6 +4,7 @@ using FFXIVClientStructs.FFXIV.Client.Graphics;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
@@ -25,7 +26,10 @@ public sealed class StepHighlightRequest
     public IReadOnlySet<uint> DepositItemIds { get; init; } = new HashSet<uint>();
     public IReadOnlySet<uint> MergeItemIds { get; init; } = new HashSet<uint>();
 
-    public static StepHighlightRequest FromMacroStep(CharacterInventoryState state, ExecutionMacroStep step)
+    public static StepHighlightRequest FromMacroStep(
+        CharacterInventoryState state,
+        ExecutionMacroStep step,
+        IReadOnlyList<MoveOperation>? operationsOverride = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(step);
@@ -42,8 +46,9 @@ public sealed class StepHighlightRequest
         var grabIds = new HashSet<uint>();
         var depositIds = new HashSet<uint>();
         var mergeIds = new HashSet<uint>();
+        var ops = operationsOverride ?? step.Operations;
 
-        foreach (var op in step.Operations)
+        foreach (var op in ops)
         {
             if (string.Equals(op.SourceContainerId, op.DestinationContainerId, StringComparison.Ordinal))
             {
@@ -92,6 +97,7 @@ public interface IGameUiStepHighlightService
     void Toggle(StepHighlightRequest request);
     void Clear();
     void DrawOverlay();
+    LiveInventoryUiState CaptureLiveInventoryUiState();
 }
 
 public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightService
@@ -228,6 +234,47 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
         RestoreAllModifiedAddons();
     }
 
+    public LiveInventoryUiState CaptureLiveInventoryUiState()
+    {
+        try
+        {
+            var isPlayerOpen = GetVisibleAddon("Inventory") != null
+                || GetVisibleAddon("InventoryLarge") != null
+                || GetVisibleAddon("InventoryExpansion") != null;
+
+            var isRetainerOpen = GetVisibleAddon("InventoryRetainer") != null
+                || GetVisibleAddon("InventoryRetainerLarge") != null;
+
+            ulong? activeRetainerId = null;
+            var rm = RetainerManager.Instance();
+            if (rm != null && rm->IsReady)
+            {
+                var active = rm->GetActiveRetainer();
+                if (active != null && active->RetainerId != 0)
+                {
+                    activeRetainerId = active->RetainerId;
+                }
+            }
+
+            var isSaddlebagOpen = GetVisibleAddon("InventoryBuddy") != null
+                || GetVisibleAddon("InventoryBuddy2") != null;
+
+            var isArmouryOpen = GetVisibleAddon("ArmouryBoard") != null;
+
+            return new LiveInventoryUiState(
+                IsPlayerInventoryOpen: isPlayerOpen,
+                IsRetainerInventoryOpen: isRetainerOpen,
+                ActiveRetainerId: activeRetainerId,
+                IsSaddlebagOpen: isSaddlebagOpen,
+                IsArmouryOpen: isArmouryOpen);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"[StepHighlight] Live UI state capture skipped: {ex.Message}");
+            return new LiveInventoryUiState(false, false, null, false, false);
+        }
+    }
+
     public void DrawOverlay()
     {
         var req = ActiveHighlight;
@@ -242,11 +289,20 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
         try
         {
+            var hasTargetGridItems = req.GrabItemIds.Count > 0 || req.MergeItemIds.Count > 0;
+
             if (req.TargetContainerType == ContainerType.Retainer)
             {
                 HighlightRetainerList(req);
                 HighlightSelectString(req);
-                HighlightRetainerInventory(req);
+                if (hasTargetGridItems)
+                {
+                    HighlightRetainerInventory(req);
+                }
+                else
+                {
+                    RestoreRetainerGrids();
+                }
             }
             else
             {
@@ -255,7 +311,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 RestoreRetainerGrids();
             }
 
-            if (req.TargetContainerType is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
+            if (req.TargetContainerType is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag && hasTargetGridItems)
             {
                 HighlightSaddlebagInventory(req);
             }
@@ -265,7 +321,7 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
                 RestoreGridAddonByName("InventoryBuddy2");
             }
 
-            if (req.TargetContainerType == ContainerType.ArmouryChest)
+            if (req.TargetContainerType == ContainerType.ArmouryChest && hasTargetGridItems)
             {
                 HighlightArmouryInventory(req);
             }

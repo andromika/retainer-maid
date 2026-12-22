@@ -3,7 +3,10 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.System.String;
+using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Client.UI.Shell;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
@@ -20,7 +23,7 @@ namespace RetainerMaid.Plugin.Services;
 public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 {
     private const uint SummoningBellDataId = 2000401;
-    private const float MaxBellDistanceYalms = 4.5f;
+    private const float MaxBellDistanceYalms = 6.5f;
     private static readonly TimeSpan UiActionThrottle = TimeSpan.FromMilliseconds(450);
 
     private static readonly (ConditionFlag Flag, string Reason)[] BlockingConditions =
@@ -252,23 +255,41 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
             return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing Chocobo Saddlebag...");
         }
 
+        // 7b. If we are already at the Summoning Bell (between closing one retainer's menu/Talk
+        // and RetainerList or SelectString re-opening), wait for the bell UI transition instead of
+        // trying to re-interact with the bell (which is untargetable while OccupiedSummoningBell is active).
+        if (_condition[ConditionFlag.OccupiedSummoningBell])
+        {
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for Summoning Bell menu transition...");
+        }
+
         // 8. No bell UI open yet: interact with nearest Summoning Bell within range
         var localPlayer = _objectTable.LocalPlayer;
         if (localPlayer is null)
         {
-            return new RetainerNavigationResult(RetainerNavigationStatus.Blocked, "LocalPlayer unavailable.");
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for LocalPlayer...");
         }
 
-        var bell = _objectTable
-            .Where(o => o.BaseId == SummoningBellDataId && o.IsTargetable)
+        var nearbyBells = _objectTable
+            .Where(o => IsSummoningBell(o))
             .Select(o => (Obj: o, Dist: Vector3.Distance(localPlayer.Position, o.Position)))
             .Where(x => x.Dist <= MaxBellDistanceYalms)
             .OrderBy(x => x.Dist)
+            .ToList();
+
+        var bell = nearbyBells
+            .Where(x => x.Obj.IsTargetable)
             .Select(x => x.Obj)
             .FirstOrDefault();
 
         if (bell is null)
         {
+            if (nearbyBells.Count > 0)
+            {
+                // A Summoning Bell is right next to the player, just transiently untargetable during UI transition.
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for Summoning Bell to become targetable...");
+            }
+
             return new RetainerNavigationResult(
                 RetainerNavigationStatus.Blocked,
                 $"No Summoning Bell within {MaxBellDistanceYalms:0.0}y. Move next to a Summoning Bell and click Resume.");
@@ -277,13 +298,25 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
         var targetSystem = TargetSystem.Instance();
         if (targetSystem == null)
         {
-            return new RetainerNavigationResult(RetainerNavigationStatus.Blocked, "TargetSystem unavailable.");
+            return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for TargetSystem...");
         }
 
-        _log.Info($"[Nav] Interacting with Summoning Bell to open Retainer {retainerId}.");
+        _log.Info($"[Nav] Interacting with Summoning Bell (DataId={bell.BaseId}) to open Retainer {retainerId}.");
         targetSystem->InteractWithObject((FFXIVGameObject*)bell.Address, false);
         _nextUiActionUtc = nowUtc + UiActionThrottle;
         return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Interacting with Summoning Bell...");
+    }
+
+    private static bool IsSummoningBell(Dalamud.Game.ClientState.Objects.Types.IGameObject obj)
+    {
+        if (obj.BaseId == SummoningBellDataId)
+        {
+            return true;
+        }
+
+        var name = obj.Name.TextValue;
+        return !string.IsNullOrEmpty(name)
+            && string.Equals(name, "Summoning Bell", StringComparison.OrdinalIgnoreCase);
     }
 
     public RetainerNavigationResult EnsureContainerWindowOpen(string containerId, DateTimeOffset nowUtc)
@@ -382,6 +415,11 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
                 retainerList->Close(true);
                 _nextUiActionUtc = nowUtc + UiActionThrottle;
                 return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Closing retainer list...");
+            }
+
+            if (_condition[ConditionFlag.OccupiedSummoningBell])
+            {
+                return new RetainerNavigationResult(RetainerNavigationStatus.InProgress, "Waiting for Summoning Bell to close...");
             }
 
             var agentModule = AgentModule.Instance();
@@ -599,6 +637,101 @@ public sealed unsafe class DalamudMovementAdapter : ILiveMovementDriver
 
         errorMessage = null;
         return true;
+    }
+
+    public bool TrySortContainer(string containerId, out string? errorMessage)
+    {
+        var sortTarget = containerId switch
+        {
+            DalamudInventoryAdapter.PlayerInventoryId => "inventory",
+            DalamudInventoryAdapter.PlayerArmouryId => "armoury",
+            DalamudInventoryAdapter.PlayerSaddlebagId => "saddlebag",
+            DalamudInventoryAdapter.PlayerPremiumSaddlebagId => "rightsaddlebag",
+            _ when containerId.StartsWith("retainer:", StringComparison.Ordinal) => "retainer",
+            _ => null,
+        };
+
+        if (sortTarget is null)
+        {
+            errorMessage = $"Container '{containerId}' does not support in-game /isort.";
+            return false;
+        }
+
+        // Verify the target container window is open when required by FFXIV's /isort command.
+        if (string.Equals(sortTarget, "retainer", StringComparison.Ordinal)
+            && GetReadyVisibleAddon("InventoryRetainer") == null
+            && GetReadyVisibleAddon("InventoryRetainerLarge") == null)
+        {
+            errorMessage = "Retainer inventory window is not open for /isort.";
+            return false;
+        }
+
+        if ((string.Equals(sortTarget, "saddlebag", StringComparison.Ordinal)
+             || string.Equals(sortTarget, "rightsaddlebag", StringComparison.Ordinal))
+            && GetOpenSaddlebagAddon() == null)
+        {
+            errorMessage = "Chocobo Saddlebag window is not open for /isort.";
+            return false;
+        }
+
+        var uiModule = UIModule.Instance();
+        if (uiModule == null)
+        {
+            errorMessage = "UIModule unavailable for /isort.";
+            return false;
+        }
+
+        var shellModule = RaptureShellModule.Instance();
+
+        // Standard FFXIV native sort order (conditions apply in reverse order: last added is primary).
+        string[] commands =
+        [
+            $"/isort clear {sortTarget}",
+            $"/isort condition {sortTarget} stack des",
+            $"/isort condition {sortTarget} id asc",
+            $"/isort condition {sortTarget} ilv des",
+            $"/isort condition {sortTarget} category asc",
+            $"/isort execute {sortTarget}",
+        ];
+
+        try
+        {
+            foreach (var command in commands)
+            {
+                var utf8 = Utf8String.FromString(command);
+                if (utf8 == null)
+                {
+                    errorMessage = $"Failed to allocate Utf8String for '{command}'.";
+                    return false;
+                }
+
+                try
+                {
+                    if (shellModule != null)
+                    {
+                        shellModule->ExecuteCommandInner(utf8, uiModule);
+                    }
+                    else
+                    {
+                        uiModule->ProcessChatBoxEntry(utf8, nint.Zero, false);
+                    }
+                }
+                finally
+                {
+                    utf8->Dtor(true);
+                }
+            }
+
+            _log.Info($"[Sort] Executed native /isort sequence for '{sortTarget}' (container '{containerId}').");
+            errorMessage = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"Failed to execute /isort for '{sortTarget}': {ex.Message}";
+            _log.Warning(errorMessage);
+            return false;
+        }
     }
 
     private AtkUnitBase* GetReadyVisibleAddon(string name)

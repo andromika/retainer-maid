@@ -190,7 +190,7 @@ public static class MaidTooltip
         {
             ImGui.TextColored(p.TextMuted, "Market: Untradable (Bound)");
         }
-        else if (priceEval?.Record is { } rec && rec.GetPreferredUnitPrice(item.IsHq) is { } unitMarket)
+        else if (priceEval?.Record is { } rec && rec.GetEstimatedUnitPrice(item.IsHq) is { } unitMarket)
         {
             var scopeLabel = priceEval.Scope == MarketScope.HomeWorld ? "Home World" : "Data Center";
             var relColor = priceEval.Reliability switch
@@ -199,7 +199,12 @@ public static class MaidTooltip
                 MarketDataReliability.Cached => MaidColors.StatusCached,
                 _ => MaidColors.StatusStale,
             };
-            ImGui.TextColored(relColor, $"Market ({scopeLabel}, {priceEval.Reliability}): {unitMarket:N0}g  •  Velocity: {rec.EffectiveVelocity:0.0}/day");
+            var priceBasis = rec.AveragePurchasePrice3Days.HasValue
+                || rec.AveragePurchasePrice3DaysNq.HasValue
+                || rec.AveragePurchasePrice3DaysHq.HasValue
+                ? "3d avg"
+                : "est";
+            ImGui.TextColored(relColor, $"Market ({scopeLabel}, {priceEval.Reliability}): {unitMarket:N0}g ({priceBasis})  •  Velocity: {rec.EffectiveVelocity:0.0}/day");
         }
         else
         {

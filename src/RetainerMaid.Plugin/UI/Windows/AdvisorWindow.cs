@@ -288,7 +288,9 @@ public sealed class AdvisorWindow
         var parts = new List<string>(2);
         if (group.EstimatedGil > 0)
         {
-            parts.Add($"Est. {group.EstimatedGil:N0}g");
+            parts.Add(group.Category == AdvisoryCategory.DomanEnclave
+                ? $"Est. {group.EstimatedGil:N0}g / {AdvisoryService.DomanEnclaveWeeklyPayoutCapGil:N0}g wk cap"
+                : $"Est. {group.EstimatedGil:N0}g");
         }
 
         if (group.IsSlotImpactKnown && group.SlotsFreed > 0)

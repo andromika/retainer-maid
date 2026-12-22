@@ -165,8 +165,9 @@ public sealed class CuratedArrangementRules
                 "rng" => Has("Ancient Record", "Venture Coffer", "Deep Dungeon Sack", "Lockbox"),
                 "tokens" => !gcTicket && !isTravelTicket && (Category("Miscellany") || Category("Other")) && Has("Token", "Ticket"),
                 "gc-ticket" => gcTicket,
-                "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1,
-                "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3,
+                "dungeon-gear" => m.IsEquippable && m.Rarity == 2 && m.IsUntradable && !accessory && m.EquipLevel > 1 && m.ItemLevel != 1 && !m.IsCraftableResult,
+                "accessories" => accessory && m.IsEquippable && m.Rarity is 2 or 3 && m.EquipLevel > 1 && m.ItemLevel != 1 && !m.IsCraftableResult
+                    && !(m.Rarity == 3 && (m.IsDyeable || m.Name.StartsWith("Augmented ", StringComparison.OrdinalIgnoreCase))),
                 "duplicate-glam" => m.IsEquippable && m.EquipLevel == 1 && ownedOrRegistered,
                 "staple-items" => IsName("Phoenix Down", "Grade 8 Dark Matter", "Superior Spiritbond Potion"),
                 "grade3-wheels" => Has("Grade 3 Wheel"),
