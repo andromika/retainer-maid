@@ -308,139 +308,194 @@ public sealed class AdvisorIntelligenceTests : IDisposable
     }
 
     [Fact]
-    public void AdvisoryAggregation_GroupsRelocationsByDestinationAndStorageGroup_WithAccurateCountsAndSlots()
+    public void AdvisoryService_EmitsOnlyActionableCategories_AndAggregatesOneCardPerCategory()
     {
         var now = DateTimeOffset.UtcNow;
         var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
         {
-            [10] = new() { ItemId = 10, Name = "Savage Aim Materia", UiCategoryName = "Materia", StackSize = 999 },
-            [11] = new() { ItemId = 11, Name = "Heavens' Eye Materia", UiCategoryName = "Materia", StackSize = 999 },
-            [12] = new() { ItemId = 12, Name = "Oak Log", UiCategoryName = "Lumber", StackSize = 999 },
+            // 1. Good MB deal in retainer
+            [100] = new() { ItemId = 100, Name = "Rare Dye", UiCategoryName = "Dye", StackSize = 999, VendorSellPrice = 10 },
+            // 2. Bad MB deal low-qty crafting mat -> Sell to NPC
+            [101] = new() { ItemId = 101, Name = "Leftover Ore", UiCategoryName = "Stone", StackSize = 999, VendorSellPrice = 15, IsCraftingIngredient = true },
+            // 3. Regular NPC trash -> Sell to NPC (same card as #101!)
+            [102] = new() { ItemId = 102, Name = "Old Potion", UiCategoryName = "Medicine", StackSize = 999, VendorSellPrice = 25 },
+            // 4. Unregistered Triple Triad card
+            [103] = new() { ItemId = 103, Name = "Bahamut Card", UiCategoryName = "Triple Triad Card", ItemActionType = 3357, ItemActionData0 = 77, StackSize = 999 },
+            // 5. Already registered Triple Triad card (should NOT be in UnregisteredTripleTriad)
+            [104] = new() { ItemId = 104, Name = "Dodo Card", UiCategoryName = "Triple Triad Card", ItemActionType = 3357, ItemActionData0 = 1, StackSize = 999 },
+            // 6. Armoire-eligible item NOT in armoire
+            [105] = new() { ItemId = 105, Name = "Seasonal Hat", UiCategoryName = "Head", IsEquippable = true, IsArmoireEligible = true, CabinetRowId = 10 },
+            // 7. Armoire-eligible item ALREADY in armoire (should NOT be advised)
+            [106] = new() { ItemId = 106, Name = "Stored Seasonal Boots", UiCategoryName = "Feet", IsEquippable = true, IsArmoireEligible = true, CabinetRowId = 11 },
+            // 8. Trash grey gear (not in gearset) in retainer
+            [107] = new() { ItemId = 107, Name = "Iron Cuirass", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 30, ItemLevel = 30, DesynthLevel = 30, VendorSellPrice = 120 },
+            // 9. Grey gear IN a gearset (must be protected!)
+            [108] = new() { ItemId = 108, Name = "Crafting Apron", UiCategoryName = "Body", IsEquippable = true, Rarity = 1, EquipLevel = 50, ItemLevel = 50, DesynthLevel = 50, VendorSellPrice = 120 },
+            // 10. Green dungeon gear (not in gearset) -> GC Turn-In
+            [109] = new() { ItemId = 109, Name = "Dungeon Gloves", UiCategoryName = "Hands", IsEquippable = true, Rarity = 2, EquipLevel = 90, ItemLevel = 650, IsUntradable = true },
+            // 11. Blue raid gear (not in gearset) -> GC Turn-In (same card as #109!)
+            [110] = new() { ItemId = 110, Name = "Raid Ring", UiCategoryName = "Ring", IsEquippable = true, Rarity = 3, EquipLevel = 90, ItemLevel = 660, IsUntradable = true },
+            // 12. Doman Enclave good deal
+            [111] = new() { ItemId = 111, Name = "Allagan Gold Piece", UiCategoryName = "Miscellany", StackSize = 999, VendorSellPrice = 2500 },
+            // 13. Duplicate weapon coffer (2 copies across containers)
+            [112] = new() { ItemId = 112, Name = "Abyssos Weapon Coffer (IL 635)", UiCategoryName = "Miscellany", StackSize = 1, IsUnique = true },
+            // 14. Single weapon coffer (NOT a duplicate)
+            [113] = new() { ItemId = 113, Name = "Ascension Head Gear Coffer (IL 660)", UiCategoryName = "Miscellany", StackSize = 1, IsUnique = true },
         });
 
         var state = MakeState(now, [
             MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
-                MakeStack("player:inventory", "Inventory1", 0, 10, 20, now),
-                MakeStack("player:inventory", "Inventory1", 1, 11, 30, now),
-                MakeStack("player:inventory", "Inventory1", 2, 12, 40, now),
-            ]),
-            MakeContainer("retainer:1", "Retainer 03", ContainerType.Retainer, 175, true, now, [], retainerId: 1),
-        ]);
-
-        var dispositions = new Dictionary<string, DispositionDecision>
-        {
-            ["player:inventory|Inventory1|0"] = MakeDecision(10, ItemDisposition.MoveToFreeRetainer),
-            ["player:inventory|Inventory1|1"] = MakeDecision(11, ItemDisposition.MoveToFreeRetainer),
-            ["player:inventory|Inventory1|2"] = MakeDecision(12, ItemDisposition.MoveToFreeRetainer),
-        };
-        var settings = new PlanningSettings();
-        settings.RetainerRoles["retainer:1"] = new RetainerRoleConfig
-        {
-            ContainerId = "retainer:1",
-            RoleName = "Materia",
-            Tier = StorageTier.Tier1_FreeRetainer,
-            Priority = 10,
-            MaxUtilization = 1.0,
-            MaxCategoryShare = 1.0,
-            PreferredStorageGroups = [StorageGroup.Materia],
-        };
-
-        var layout = new LayoutOptimizationService().GenerateLayout(
-            state, meta, dispositions, new Dictionary<uint, UserItemOverride>(), settings, now);
-        var plan = new ReorganizationPlan
-        {
-            Layout = layout,
-            MoveGraph = new MoveGraph(),
-            Validation = new PlanValidationResult(),
-        };
-
-        var advisories = new AdvisoryService().GenerateAdvisories(
-            state, meta, new Dictionary<uint, MarketPriceEvaluation>(), dispositions, ownership: null,
-            new AdvisoryContext { Plan = plan, PlanningSettings = settings, StorageGroups = settings.StorageGroups });
-
-        var relocations = advisories.Where(a => a.Category == AdvisoryCategory.Relocation).ToList();
-        Assert.Equal(3, relocations.Count);
-        Assert.All(relocations, r => Assert.Equal("retainer:1", r.DestinationContainerId));
-        Assert.All(relocations, r => Assert.Equal("Relocate", r.SuggestedAction));
-
-        var groups = new AdvisoryAggregationService().Aggregate(advisories);
-        var materia = groups.Single(g => g.Category == AdvisoryCategory.Relocation && g.StorageGroup == StorageGroup.Materia);
-        var lumber = groups.Single(g => g.Category == AdvisoryCategory.Relocation && g.StorageGroup == StorageGroup.Lumber);
-
-        // Unrelated storage groups are never combined.
-        Assert.Equal(2, materia.StackCount);
-        Assert.Equal(50, materia.TotalQuantity);
-        Assert.Equal(2, materia.PlayerInventorySlotsFreed);
-        Assert.Equal(2, materia.SlotsConsumedAtDestination);
-        Assert.Equal(1, lumber.StackCount);
-        Assert.Equal(40, lumber.TotalQuantity);
-        Assert.Contains("Materia", materia.SuggestedDestination);
-
-        // Card-facing data keeps the horizontal item/source/destination references exact.
-        Assert.Equal(2, materia.AffectedStacks.Count);
-        Assert.All(materia.AffectedStacks, stack =>
-        {
-            Assert.False(string.IsNullOrWhiteSpace(stack.ItemName));
-            Assert.False(string.IsNullOrWhiteSpace(stack.SourceContainerName));
-            Assert.False(string.IsNullOrWhiteSpace(stack.DestinationContainerName));
-            Assert.True(SlotKeyReference.TryParse(stack.SlotKey, out _));
-        });
-        Assert.Equal(
-            new[] { "player:inventory|Inventory1|0", "player:inventory|Inventory1|1" },
-            materia.AffectedStacks.Select(s => s.SlotKey).OrderBy(k => k, StringComparer.Ordinal).ToArray());
-    }
-
-    [Fact]
-    public void AdvisoryAggregation_ConsolidationCountsEveryStackAndRealSlotsFreed()
-    {
-        var now = DateTimeOffset.UtcNow;
-        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
-        {
-            [20] = new() { ItemId = 20, Name = "Battle Totem", UiCategoryName = "Miscellany", StackSize = 99 },
-        });
-
-        var state = MakeState(now, [
-            MakeContainer("player:inventory", "Player Inventory", ContainerType.PlayerInventory, 140, true, now, [
-                MakeStack("player:inventory", "Inventory1", 0, 20, 30, now, "stack:20:0"),
-                MakeStack("player:inventory", "Inventory1", 1, 20, 30, now, "stack:20:0"),
+                MakeStack("player:inventory", "Inventory1", 0, 101, 4, now),
+                MakeStack("player:inventory", "Inventory1", 1, 102, 5, now),
+                MakeStack("player:inventory", "Inventory1", 2, 103, 1, now),
+                MakeStack("player:inventory", "Inventory1", 3, 104, 1, now),
+                MakeStack("player:inventory", "Inventory1", 4, 105, 1, now),
+                MakeStack("player:inventory", "Inventory1", 5, 106, 1, now),
+                MakeStack("player:inventory", "Inventory1", 6, 109, 1, now),
+                MakeStack("player:inventory", "Inventory1", 7, 111, 3, now),
+                MakeStack("player:inventory", "Inventory1", 8, 112, 1, now),
+                MakeStack("player:inventory", "Inventory1", 9, 113, 1, now),
             ]),
             MakeContainer("retainer:1", "Retainer 01", ContainerType.Retainer, 175, true, now, [
-                MakeStack("retainer:1", "RetainerPage1", 0, 20, 30, now, "stack:20:0"),
+                MakeStack("retainer:1", "RetainerPage1", 0, 100, 2, now),
+                MakeStack("retainer:1", "RetainerPage1", 1, 107, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 2, 108, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 3, 110, 1, now),
+                MakeStack("retainer:1", "RetainerPage1", 4, 112, 1, now),
             ], retainerId: 1),
         ]);
 
+        var prices = new Dictionary<uint, MarketPriceEvaluation>
+        {
+            [100] = new()
+            {
+                ItemId = 100, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord { ItemId = 100, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 50000, RegularSaleVelocity = 15.0, FetchedAtUtc = now },
+            },
+            [101] = new()
+            {
+                ItemId = 101, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord { ItemId = 101, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 12, RegularSaleVelocity = 1.0, FetchedAtUtc = now },
+            },
+        };
+
         var dispositions = new Dictionary<string, DispositionDecision>
         {
-            ["player:inventory|Inventory1|0"] = MakeDecision(20, ItemDisposition.Consolidate),
-            ["player:inventory|Inventory1|1"] = MakeDecision(20, ItemDisposition.Consolidate),
-            ["retainer:1|RetainerPage1|0"] = MakeDecision(20, ItemDisposition.MoveToFreeRetainer),
+            ["player:inventory|Inventory1|1"] = MakeDecision(102, ItemDisposition.PrepareForNpcSale),
         };
-        var settings = new PlanningSettings();
-        var layout = new LayoutOptimizationService().GenerateLayout(
-            state, meta, dispositions, new Dictionary<uint, UserItemOverride>(), settings, now);
-        var plan = new ReorganizationPlan
+
+        var ownership = new OwnershipAnalysisResult
         {
-            Layout = layout,
-            MoveGraph = new MoveGraph(),
-            Validation = new PlanValidationResult(),
+            GearsetsLoaded = true,
+            ArmoireLoaded = true,
+            AssessmentsBySlotKey = new Dictionary<string, OwnershipAssessment>
+            {
+                ["player:inventory|Inventory1|2"] = new()
+                {
+                    ItemId = 103, IdentityKey = "stack:103:0", OverallStatus = OwnershipStatus.NotOwned,
+                    HighestConfidence = OwnershipConfidence.Verified, Flags = OwnershipFlags.None,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.UnlockState, OwnershipStatus.NotOwned, OwnershipConfidence.Verified, "Triple Triad Card not unlocked.")],
+                },
+                ["player:inventory|Inventory1|3"] = new()
+                {
+                    ItemId = 104, IdentityKey = "stack:104:0", OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified, Flags = OwnershipFlags.AlreadyOwned,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.UnlockState, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Triple Triad Card unlocked.")],
+                },
+                ["player:inventory|Inventory1|5"] = new()
+                {
+                    ItemId = 106, IdentityKey = "stack:106:0", OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified, Flags = OwnershipFlags.AlreadyOwned,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Armoire, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Already stored in Armoire.")],
+                },
+                ["retainer:1|RetainerPage1|2"] = new()
+                {
+                    ItemId = 108, IdentityKey = "stack:108:0", OverallStatus = OwnershipStatus.Owned,
+                    HighestConfidence = OwnershipConfidence.Verified, Flags = OwnershipFlags.Protected | OwnershipFlags.AlreadyOwned,
+                    Evidences = [new OwnershipEvidence(OwnershipSource.Gearset, OwnershipStatus.Owned, OwnershipConfidence.Verified, "Member of gearset: CRP.")],
+                },
+            },
         };
 
         var advisories = new AdvisoryService().GenerateAdvisories(
-            state, meta, new Dictionary<uint, MarketPriceEvaluation>(), dispositions, ownership: null,
-            new AdvisoryContext { Plan = plan, PlanningSettings = settings, StorageGroups = settings.StorageGroups });
+            state, meta, prices, dispositions, ownership, new AdvisoryContext { Rules = new RuleSettings() });
 
-        var consolidation = advisories.Single(a => a.Category == AdvisoryCategory.Consolidation);
-        // 3 stacks x 30 = 90 total, max stack 99 -> 1 slot remains, 2 slots freed, every stack listed.
-        Assert.Equal(90, consolidation.Quantity);
-        Assert.Equal(2, consolidation.SlotsFreed);
-        Assert.Equal(3, consolidation.AffectedStacks.Count);
-        Assert.Equal("Consolidate", consolidation.SuggestedAction);
+        // No redundant Relocation / Consolidation / CalamitySalvager / GlamourDresser / OwnershipReview cards.
+        Assert.DoesNotContain(advisories, a => a.Category is
+            AdvisoryCategory.Relocation or AdvisoryCategory.Consolidation or AdvisoryCategory.CalamitySalvager
+            or AdvisoryCategory.GlamourDresser or AdvisoryCategory.OwnershipReview or AdvisoryCategory.CuratedReview);
 
-        var group = new AdvisoryAggregationService().Aggregate(advisories)
-            .Single(g => g.Category == AdvisoryCategory.Consolidation);
-        Assert.Equal(90, group.TotalQuantity);
-        Assert.Equal(3, group.StackCount);
-        Assert.Equal(2, group.SlotsFreed);
+        // Protected gearset item (#108), registered TT card (#104), already-in-Armoire (#106), single coffer (#113) are excluded.
+        Assert.DoesNotContain(advisories, a => a.ItemId is 104 or 106 or 108 or 113);
+
+        var groups = new AdvisoryAggregationService().Aggregate(advisories);
+
+        // Exactly 1 card per actionable category (8 cards total).
+        Assert.Equal(8, groups.Count);
+        Assert.Equal(groups.Count, groups.Select(g => g.Category).Distinct().Count());
+
+        var mb = groups.Single(g => g.Category == AdvisoryCategory.MarketBoardDeal);
+        Assert.Single(mb.AffectedStacks);
+        Assert.Equal(100u, mb.AffectedStacks[0].ItemId);
+        Assert.Equal(95000, mb.EstimatedGil);
+
+        var npc = groups.Single(g => g.Category == AdvisoryCategory.NpcSale);
+        Assert.Equal(2, npc.StackCount); // bad-deal craft mat (#101) + NPC trash (#102) in ONE card
+        Assert.Contains(npc.AffectedStacks, s => s.ItemId == 101);
+        Assert.Contains(npc.AffectedStacks, s => s.ItemId == 102);
+
+        var gc = groups.Single(g => g.Category == AdvisoryCategory.GrandCompanyExpertDelivery);
+        Assert.Equal(2, gc.StackCount); // green dungeon gear (#109) + blue raid ring (#110) in ONE card
+
+        var doman = groups.Single(g => g.Category == AdvisoryCategory.DomanEnclave);
+        Assert.Single(doman.AffectedStacks);
+        Assert.Equal(15000, doman.EstimatedGil); // 3 * 2500 * 2
+
+        var trash = groups.Single(g => g.Category == AdvisoryCategory.Desynthesis);
+        Assert.Single(trash.AffectedStacks);
+        Assert.Equal(107u, trash.AffectedStacks[0].ItemId);
+
+        var armoire = groups.Single(g => g.Category == AdvisoryCategory.Armoire);
+        Assert.Single(armoire.AffectedStacks);
+        Assert.Equal(105u, armoire.AffectedStacks[0].ItemId);
+
+        var tt = groups.Single(g => g.Category == AdvisoryCategory.UnregisteredTripleTriad);
+        Assert.Single(tt.AffectedStacks);
+        Assert.Equal(103u, tt.AffectedStacks[0].ItemId);
+
+        var coffers = groups.Single(g => g.Category == AdvisoryCategory.DuplicateCoffers);
+        Assert.Equal(2, coffers.StackCount);
+        Assert.All(coffers.AffectedStacks, s => Assert.Equal(112u, s.ItemId));
+    }
+
+    [Fact]
+    public void AdvisoryService_DomanEnclaveSkipsItemsWorthMoreOnMarketBoard()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var meta = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
+        {
+            [200] = new() { ItemId = 200, Name = "Clear Demimateria III", UiCategoryName = "Miscellany", StackSize = 999, VendorSellPrice = 5000, IsUntradable = false },
+        });
+        var state = MakeState(now, [
+            MakeContainer("retainer:1", "Retainer 01", ContainerType.Retainer, 175, true, now, [
+                MakeStack("retainer:1", "RetainerPage1", 0, 200, 2, now),
+            ], retainerId: 1),
+        ]);
+        var prices = new Dictionary<uint, MarketPriceEvaluation>
+        {
+            // MB net unit price = 25,000 * 0.95 = 23,750g > 2x Doman (10,000g) -> should go to MarketBoardDeal, not DomanEnclave!
+            [200] = new()
+            {
+                ItemId = 200, Reliability = MarketDataReliability.Fresh, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh",
+                Record = new MarketPriceRecord { ItemId = 200, Scope = MarketScope.HomeWorld, ScopeName = "Gilgamesh", MinPriceNq = 25000, RegularSaleVelocity = 15.0, FetchedAtUtc = now },
+            },
+        };
+
+        var advisories = new AdvisoryService().GenerateAdvisories(
+            state, meta, prices, new Dictionary<string, DispositionDecision>(), ownership: null);
+
+        Assert.DoesNotContain(advisories, a => a.Category == AdvisoryCategory.DomanEnclave);
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.MarketBoardDeal && a.ItemId == 200);
     }
 
     [Fact]

@@ -4,17 +4,22 @@ namespace RetainerMaid.Core.Intelligence;
 
 public enum AdvisoryCategory
 {
-    Armoire = 0,
-    GlamourDresser = 1,
+    MarketBoardDeal = 0,
+    NpcSale = 1,
     GrandCompanyExpertDelivery = 2,
     DomanEnclave = 3,
-    CalamitySalvager = 4,
-    Desynthesis = 5,
-    OwnershipReview = 6,
-    Relocation = 7,
-    Consolidation = 8,
-    NpcSale = 9,
-    CuratedReview = 10,
+    Desynthesis = 4,
+    Armoire = 5,
+    UnregisteredTripleTriad = 6,
+    DuplicateCoffers = 7,
+
+    // Legacy / unused categories kept for enum stability if referenced externally.
+    GlamourDresser = 100,
+    CalamitySalvager = 101,
+    OwnershipReview = 102,
+    Relocation = 103,
+    Consolidation = 104,
+    CuratedReview = 105,
 }
 
 public enum AdvisorySafetyStatus
@@ -44,6 +49,8 @@ public sealed record AdvisoryAffectedStack
     public string? DestinationContainerId { get; init; }
     public string? DestinationContainerName { get; init; }
     public string ProtectionState { get; init; } = "None";
+    public long EstimatedGil { get; init; }
+    public string? Detail { get; init; }
 }
 
 public sealed class AdvisoryRecommendation
@@ -78,6 +85,7 @@ public sealed class AdvisoryRecommendation
     public AdvisorySafetyStatus SafetyStatus { get; init; } = AdvisorySafetyStatus.Informational;
     public bool IsDeferred { get; init; }
     public bool IsDisposalSuggestion { get; init; }
+    public long EstimatedGil { get; init; }
 }
 
 /// <summary>
@@ -105,5 +113,6 @@ public sealed class AdvisoryGroup
     public AdvisorySafetyStatus SafetyStatus { get; init; } = AdvisorySafetyStatus.Informational;
     public IReadOnlyList<string> Warnings { get; init; } = [];
     public bool IsDeferred { get; init; }
+    public long EstimatedGil { get; init; }
     public IReadOnlyList<AdvisoryRecommendation> Recommendations { get; init; } = [];
 }

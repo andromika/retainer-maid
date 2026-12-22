@@ -172,19 +172,16 @@ public sealed class ArmouryChestPolicyTests
         // Armoire-eligible -> Armoire
         Assert.Contains(advisories, a => a.ItemId == 2 && a.Category == AdvisoryCategory.Armoire && a.DestinationContainerName == "Armoire");
 
-        // Lv 1 cosmetic glamour -> Glamour Dresser
-        Assert.Contains(advisories, a => a.ItemId == 3 && a.Category == AdvisoryCategory.GlamourDresser && a.DestinationContainerName == "Glamour Dresser");
+        // Lv 1 cosmetic glamour -> no noisy Glamour Dresser or trash gear advisory
+        Assert.DoesNotContain(advisories, a => a.ItemId == 3 && a.Category is AdvisoryCategory.GlamourDresser or AdvisoryCategory.Desynthesis or AdvisoryCategory.NpcSale);
 
-        // Gray non-glam (IL > 1) with desynth -> Desynthesis ("Desynth or Sell"), NOT Glamour Dresser
+        // Gray non-glam (IL > 1) with or without desynth -> Trash Gear ("Desynth or Sell")
         Assert.Contains(advisories, a => a.ItemId == 4 && a.Category == AdvisoryCategory.Desynthesis && a.SuggestedAction == "Desynth or Sell");
-        Assert.DoesNotContain(advisories, a => a.ItemId == 4 && a.Category == AdvisoryCategory.GlamourDresser);
+        Assert.Contains(advisories, a => a.ItemId == 5 && a.Category == AdvisoryCategory.Desynthesis && a.SuggestedAction == "Desynth or Sell");
 
-        // Gray non-glam (IL > 1) without desynth -> NPC Sale ("Sell"), NOT Glamour Dresser
-        Assert.Contains(advisories, a => a.ItemId == 5 && a.Category == AdvisoryCategory.NpcSale && a.SuggestedAction == "Sell");
-        Assert.DoesNotContain(advisories, a => a.ItemId == 5 && a.Category == AdvisoryCategory.GlamourDresser);
-
-        // Normal green gear -> no desynth or NPC sale advisory
-        Assert.DoesNotContain(advisories, a => a.ItemId == 1 && a.Category is AdvisoryCategory.Desynthesis or AdvisoryCategory.NpcSale or AdvisoryCategory.GlamourDresser);
+        // Unassigned green dungeon gear -> Grand Company Turn-In (not trash gear or NPC sale)
+        Assert.Contains(advisories, a => a.ItemId == 1 && a.Category == AdvisoryCategory.GrandCompanyExpertDelivery);
+        Assert.DoesNotContain(advisories, a => a.ItemId == 1 && a.Category is AdvisoryCategory.Desynthesis or AdvisoryCategory.NpcSale);
     }
 
     [Fact]

@@ -86,20 +86,16 @@ public sealed class AdvancedIntelligenceTests : IDisposable
             dispositions,
             ownership: null);
 
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.Armoire && a.ItemId == 1 && a.SuggestedAction == "Store");
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.CalamitySalvager && a.ItemId == 1 && a.SuggestedAction == "Review");
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.GlamourDresser && a.ItemId == 2 && a.SuggestedAction == "Store");
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.Armoire && a.ItemId == 1 && a.SuggestedAction == "Send to Armoire");
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.GrandCompanyExpertDelivery && a.ItemId == 2 && a.SuggestedAction == "Turn In (GC)");
+        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.DomanEnclave && a.AffectedStacks.Any(s => s.ItemId == 3) && a.EstimatedGil == 10000);
 
-        // GC Expert Delivery and Desynthesis stay deferred: no recommendations are generated.
-        Assert.DoesNotContain(advisories, a => a.Category is AdvisoryCategory.GrandCompanyExpertDelivery or AdvisoryCategory.Desynthesis);
+        // Redundant informational categories (Calamity Salvager, Glamour Dresser, generic OwnershipReview) are not emitted.
+        Assert.DoesNotContain(advisories, a => a.Category is
+            AdvisoryCategory.CalamitySalvager or AdvisoryCategory.GlamourDresser or AdvisoryCategory.OwnershipReview);
 
-        // Unconfirmed ownership/reacquisition is advisory context and does not lock a Doman review.
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.DomanEnclave && a.AffectedStacks.Any(s => s.ItemId == 3));
-        Assert.Contains(advisories, a => a.Category == AdvisoryCategory.OwnershipReview && a.ItemId == 5);
-
-        // Equipped / OffLimits raid weapon (#4) must NOT appear in any disposal or review advisory
-        Assert.DoesNotContain(advisories, a => a.ItemId == 4 && a.Category is
-            AdvisoryCategory.DomanEnclave or AdvisoryCategory.OwnershipReview or AdvisoryCategory.NpcSale or AdvisoryCategory.CalamitySalvager);
+        // Equipped / OffLimits raid weapon (#4) must NOT appear in any advisory
+        Assert.DoesNotContain(advisories, a => a.ItemId == 4);
     }
 
     [Fact]

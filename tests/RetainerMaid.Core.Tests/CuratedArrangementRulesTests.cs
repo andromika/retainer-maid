@@ -313,8 +313,8 @@ public sealed class CuratedArrangementRulesTests
             null,
             new AdvisoryContext { PlanningSettings = new PlanningSettings(), Rules = new RuleSettings() });
 
-        Assert.Contains(advisories, a => a.ItemId == 100 && a.Category == AdvisoryCategory.CuratedReview && a.SuggestedAction == "Sell on Market Board");
-        Assert.Contains(advisories, a => a.ItemId == 101 && a.Category == AdvisoryCategory.CuratedReview && a.SuggestedAction == "Review desynthesis");
+        Assert.Contains(advisories, a => a.ItemId == 100 && a.Category == AdvisoryCategory.MarketBoardDeal && a.SuggestedAction == "Sell on MB");
+        Assert.Contains(advisories, a => a.ItemId == 101 && a.Category == AdvisoryCategory.Desynthesis && a.SuggestedAction == "Desynth or Sell");
     }
 
     private sealed class FakeMetadataService(Dictionary<uint, ItemMetadata> items) : IMetadataService
