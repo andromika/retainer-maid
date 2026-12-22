@@ -258,6 +258,40 @@ public sealed class ReorganizationPlan
     public int UnassignedStackCount { get; init; }
     public IReadOnlyList<string> DecisionLimboSlotKeys { get; init; } = [];
     public IReadOnlySet<string> NonMainContainerIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+    /// <summary>
+    /// Exact slot accounting for every container in the plan.
+    /// </summary>
+    public PlanSpaceBudget? SpaceBudget { get; init; }
     public bool HasUnresolvedLimbo => DecisionLimboSlotKeys.Count > 0;
     public bool IsComplete => UnassignedStackCount == 0 && DecisionLimboSlotKeys.Count == 0;
+}
+
+public sealed class ContainerSpaceBudget
+{
+    public required string ContainerId { get; init; }
+    public required string DisplayName { get; init; }
+    public required ContainerType Type { get; init; }
+    public required int Capacity { get; init; }
+    public required int CurrentOccupiedSlots { get; init; }
+    public required int PlannedOccupiedSlots { get; init; }
+    public required int IncomingSlots { get; init; }
+    public required int OutgoingSlots { get; init; }
+    public int CurrentFreeSlots => Math.Max(0, Capacity - CurrentOccupiedSlots);
+    public int PlannedFreeSlots => Math.Max(0, Capacity - PlannedOccupiedSlots);
+    public int OverflowSlots => Math.Max(0, PlannedOccupiedSlots - Capacity);
+}
+
+public sealed class PlanSpaceBudget
+{
+    public IReadOnlyList<ContainerSpaceBudget> Containers { get; init; } = [];
+    public int TotalFreeSlots { get; init; }
+    public int PlayerFreeSlots { get; init; }
+    /// <summary>Free physical slots usable as staging (player inventory plus saddlebags).</summary>
+    public int StagingSlots { get; init; }
+    public int CrossContainerMoves { get; init; }
+    public int SameContainerMoves { get; init; }
+    public IReadOnlyList<string> Issues { get; init; } = [];
+    public bool HasStagingSpace => StagingSlots > 0;
+    public bool RequiresStaging => CrossContainerMoves > 0;
+    public bool IsFeasible => Issues.Count == 0;
 }

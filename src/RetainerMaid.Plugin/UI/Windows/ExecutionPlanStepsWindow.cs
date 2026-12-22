@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
@@ -119,13 +120,37 @@ public sealed class ExecutionPlanStepsWindow : Window
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var state = useOverridePlan ? overrideState : _organizerState.InventoryState;
-        var plan = useOverridePlan ? overridePlan : _organizerState.Plan;
+        CharacterInventoryState? state;
+        ReorganizationPlan? plan;
+        var message = unavailableMessage;
+        if (useOverridePlan)
+        {
+            state = overrideState;
+            plan = overridePlan;
+        }
+        else
+        {
+            var calc = _organizerState.FreshExecutionPlan;
+            if (calc is not null)
+            {
+                state = calc.InventoryState;
+                plan = calc.Plan;
+            }
+            else
+            {
+                state = _organizerState.InventoryState;
+                plan = null;
+                message = _organizerState.ExecutionPlanStatus == ExecutionPlanStatus.Invalidated
+                    ? (_organizerState.ExecutionPlanInvalidationReason
+                        ?? "Planner changed. Execution was reset. Open the plan to calculate a new execution plan.")
+                    : "No execution plan calculated yet. Open the plan to calculate it from the current planner state.";
+            }
+        }
 
         if (state is null || state.CharacterContentId == 0 || plan is null)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, p.TextMuted);
-            ImGui.TextWrapped(unavailableMessage ?? "No reorganization plan loaded. Scan containers and create a plan first.");
+            ImGui.TextWrapped(message ?? "No reorganization plan loaded. Scan containers and create a plan first.");
             ImGui.PopStyleColor();
             return;
         }

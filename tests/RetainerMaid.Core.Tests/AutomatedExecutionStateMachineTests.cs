@@ -1,4 +1,4 @@
-using RetainerMaid.Core.Classification;
+﻿using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
@@ -66,7 +66,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             {
                 EnableAutomatedMode = true,
                 OperationCooldown = TimeSpan.FromMilliseconds(100),
-                AckTimeout = TimeSpan.FromSeconds(5),
             });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
@@ -165,7 +164,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
-    public void AckTimeout_DoesNotHalt_SkipsAndCompletesCleanly()
+    public void WaitingForInterfaceAction_NeverTimesOutOrSkips_UntilCommitted()
     {
         var now = DateTimeOffset.UtcNow;
         var (state, metadata, dispositions, plan) = BuildTwoStepCrossRetainerPlan(now);
@@ -177,7 +176,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             new AutomatedExecutionSettings
             {
                 EnableAutomatedMode = true,
-                AckTimeout = TimeSpan.FromSeconds(2),
                 OperationCooldown = TimeSpan.FromMilliseconds(50),
             });
 
@@ -186,18 +184,17 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
         Assert.Single(driver.IssuedMoves);
 
-        // Do NOT commit pending move; advance past AckTimeout -> must NOT halt!
-        var t = now.AddSeconds(3);
-        for (var i = 0; i < 40 && machine.IsActive; i++)
-        {
-            machine.Tick(t);
-            t = t.AddSeconds(3);
-        }
+        // Do NOT commit pending move; advance far beyond the old timeout -> must keep waiting.
+        machine.Tick(now.AddMinutes(5));
+        Assert.Equal(AutomatedExecutionState.WaitingForAck, machine.State);
+        Assert.Equal(0, machine.SkippedCount);
+        Assert.Equal(OperationJournalStatus.Executed, machine.ActiveRun!.Entries[0].Status);
 
-        Assert.Equal(AutomatedExecutionState.Completed, machine.State);
-        Assert.True(machine.SkippedCount > 0);
-        Assert.NotEqual(AutomatedExecutionState.HaltedUncertain, machine.State);
-        Assert.NotEqual(AutomatedExecutionState.HaltedError, machine.State);
+        // Interface action completes -> verified without any server ack requirement.
+        driver.CommitPendingMove();
+        machine.Tick(now.AddMinutes(5).AddMilliseconds(100));
+        Assert.Equal(AutomatedExecutionState.Running, machine.State);
+        Assert.Equal(OperationJournalStatus.VerifiedAfter, machine.ActiveRun.Entries[0].Status);
     }
 
     [Fact]
@@ -317,7 +314,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             {
                 EnableAutomatedMode = true,
                 OperationCooldown = TimeSpan.FromMilliseconds(100),
-                AckTimeout = TimeSpan.FromSeconds(5),
             });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
@@ -1133,7 +1129,6 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             {
                 EnableAutomatedMode = true,
                 OperationCooldown = TimeSpan.FromMilliseconds(50),
-                AckTimeout = TimeSpan.FromSeconds(2),
             });
 
         Assert.True(machine.Start(state, plan, dispositions, now));
@@ -1218,7 +1213,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
     }
 
     [Fact]
-    public void DesiredLayoutService_LockForExecution_KeepsPlanImmutableDuringIntermediateScans_AndRecalculatesExecutionOnAbort()
+    public void DesiredLayoutService_SynchronizePreservingDestinations_KeepsTargetContainersAndRecalculatesLayoutOnNewState()
     {
         var now = DateTimeOffset.UtcNow;
         var metadata = new FakeMetadataService(new Dictionary<uint, ItemMetadata>
@@ -1248,19 +1243,18 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         var itemOverrides = new Dictionary<uint, UserItemOverride>();
         var settings = new PlanningSettings { PlayerInventoryFreeSlotReserve = 5, DefaultMaxUtilization = 1.0 };
 
-        var service = new DesiredLayoutService(new LayoutOptimizationService(), new MoveGraphService(), new PlanValidationService(), _repository);
+        var service = new DesiredLayoutService(new LayoutOptimizationService(), _repository);
         service.SynchronizeState(originState, metadata, dispositions, itemOverrides, settings, now);
 
         // User plans destination: both items -> Retainer 2 (4 execution ops: 2 stage + 2 deposit)
         var moveRes = service.TryMoveStacks(["retainer:1|RetainerPage1|0", "retainer:1|RetainerPage1|1"], "retainer:2", null, now);
         Assert.True(moveRes.Accepted);
-        var lockedPlan = service.CurrentPlan!;
-        Assert.Equal(4, lockedPlan.MoveGraph.Operations.Count);
-
-        // Execution starts -> LOCK plan!
-        service.LockForExecution();
-        Assert.True(service.IsLocked);
-        Assert.False(service.CanUndo);
+        var plannedLayout = service.CurrentPlan!;
+        // The planner never produces execution out-of-the-box.
+        Assert.Empty(plannedLayout.MoveGraph.Operations);
+        var preExecution = new ExecutionPlanManager().CalculateFromScratch(originState, plannedLayout, dispositions, metadata, now);
+        Assert.NotNull(preExecution);
+        Assert.Equal(4, preExecution!.Plan.MoveGraph.Operations.Count);
 
         // Simulate mid-execution state where Item A has been staged into Player Inventory!
         var stagedA = new ItemStack { ContainerId = "player:inventory", SubContainerKey = "Inventory1", SlotIndex = 0, ItemId = 10, Quantity = 5, IdentityKey = "stack:10:0", CapturedAtUtc = now.AddSeconds(2) };
@@ -1278,28 +1272,20 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
             ],
         };
 
-        // 1. Background SynchronizeState during execution MUST NOT modify the locked plan at all!
-        var afterSync = service.SynchronizeState(midExecutionState, metadata, dispositions, itemOverrides, settings, now.AddSeconds(2));
-        Assert.Same(lockedPlan, afterSync);
-        Assert.Same(lockedPlan, service.CurrentPlan);
-
-        // 2. Edits, recalculations, resets, and undos MUST all be rejected while locked!
-        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.TryMoveStacks(["retainer:1|RetainerPage1|1"], "player:inventory", null, now.AddSeconds(2)).RejectionCode);
-        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.RecalculateProposal(now.AddSeconds(2)).RejectionCode);
-        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.ResetToCurrentInventory(now.AddSeconds(2)).RejectionCode);
-        Assert.Equal(DesiredLayoutRejectionCode.PlanLockedForExecution, service.Undo(now.AddSeconds(2)).RejectionCode);
-
-        // 3. User ABORTS execution -> unlock and recalculate execution steps against midExecutionState while preserving destination!
-        var postAbortPlan = service.UnlockAndRecalculateExecution(midExecutionState, metadata, dispositions, itemOverrides, settings, now.AddSeconds(3));
-        Assert.False(service.IsLocked);
+        // Reconcile against a new state while preserving destination containers.
+        var resyncedPlan = service.SynchronizePreservingDestinations(
+            midExecutionState, metadata, dispositions, itemOverrides, settings, now.AddSeconds(3));
         Assert.Equal(0, service.AmbiguousOverrideCount);
 
         // Destination preserved: both Item A (currently in Player Inventory) and Item B (in Retainer 1) still target Retainer 2!
-        Assert.All(postAbortPlan.Layout.Placements, p => Assert.Equal("retainer:2", p.TargetContainerId));
+        Assert.All(resyncedPlan.Layout.Placements, p => Assert.Equal("retainer:2", p.TargetContainerId));
 
-        // Execution steps freshly recalculated from midExecutionState: 3 ops (Player->Ret2 for A, Ret1->Player->Ret2 for B)!
-        Assert.True(postAbortPlan.MoveGraph.IsFeasible, postAbortPlan.MoveGraph.InfeasibilityReason);
-        Assert.Equal(3, postAbortPlan.MoveGraph.Operations.Count);
+        // Execution calculated on demand from midExecutionState: 3 ops (Player->Ret2 for A, Ret1->Player->Ret2 for B)!
+        var postExecution = new ExecutionPlanManager().CalculateFromScratch(
+            midExecutionState, resyncedPlan, dispositions, metadata, now.AddSeconds(3));
+        Assert.NotNull(postExecution);
+        Assert.True(postExecution!.Plan.MoveGraph.IsFeasible, postExecution.Plan.MoveGraph.InfeasibilityReason);
+        Assert.Equal(3, postExecution.Plan.MoveGraph.Operations.Count);
     }
 
     [Fact]

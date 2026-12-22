@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Heuristics;
 using RetainerMaid.Core.Intelligence;
 using RetainerMaid.Core.Inventory;
@@ -650,6 +651,20 @@ public sealed class OrganizerState
     public bool IsInvitationConfirmedExpired(string slotKey)
         => _state is not null && _planningSettings.Curated.IsExpired(_state.CharacterContentId, slotKey);
     public ReorganizationPlan? Plan => _plan;
+    public CalculatedExecutionPlan? FreshExecutionPlan { get; private set; }
+    public ExecutionPlanStatus ExecutionPlanStatus { get; private set; } = ExecutionPlanStatus.NotCalculated;
+    public string? ExecutionPlanInvalidationReason { get; private set; }
+
+    public void UpdateExecutionPlan(
+        ExecutionPlanStatus status,
+        CalculatedExecutionPlan? freshPlan,
+        string? invalidationReason)
+    {
+        ExecutionPlanStatus = status;
+        FreshExecutionPlan = status == ExecutionPlanStatus.Fresh ? freshPlan : null;
+        ExecutionPlanInvalidationReason = status == ExecutionPlanStatus.Invalidated ? invalidationReason : null;
+    }
+
     public string GetItemName(uint itemId) => _metadataService?.GetItemMetadata(itemId)?.Name ?? $"Item #{itemId}";
     public IReadOnlyDictionary<string, string> ContainerDisplayNames
     {

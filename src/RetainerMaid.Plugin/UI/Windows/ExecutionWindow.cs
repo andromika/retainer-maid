@@ -39,6 +39,7 @@ public sealed class ExecutionWindow
 
     // Guided callbacks
     private readonly Action _onStartGuided;
+    private readonly Action<string> _onExecuteGuidedOperation;
     private readonly Action _onRefreshLiveScan;
     private readonly Action _onCompleteGuidedStep;
     private readonly Action _onSkipGuidedStep;
@@ -91,6 +92,7 @@ public sealed class ExecutionWindow
         Action onCalculateExecutionPlan,
         Action onLoadDryRun,
         Action onStartGuided,
+        Action<string> onExecuteGuidedOperation,
         Action onRefreshLiveScan,
         Action onCompleteGuidedStep,
         Action onSkipGuidedStep,
@@ -110,6 +112,7 @@ public sealed class ExecutionWindow
         _onCalculateExecutionPlan = onCalculateExecutionPlan;
         _onLoadDryRun = onLoadDryRun;
         _onStartGuided = onStartGuided;
+        _onExecuteGuidedOperation = onExecuteGuidedOperation;
         _onRefreshLiveScan = onRefreshLiveScan;
         _onCompleteGuidedStep = onCompleteGuidedStep;
         _onSkipGuidedStep = onSkipGuidedStep;
@@ -702,7 +705,13 @@ public sealed class ExecutionWindow
         foreach (var op in step.Operations)
         {
             var isDone = current.CompletedOperationIds.Contains(op.OperationId);
-            DrawGuidedOperationLine(op, isDone, containerNames, playerId, theme);
+            DrawGuidedOperationLine(
+                op,
+                isDone,
+                containerNames,
+                playerId,
+                theme,
+                onExecute: isDone || session.IsFinished ? null : _onExecuteGuidedOperation);
         }
 
         ImGui.Spacing();
@@ -760,10 +769,17 @@ public sealed class ExecutionWindow
 
         if (ImGui.TreeNode($"Show items ({step.TotalOperations})##guidedStepOps_{step.StepNumber}"))
         {
+            var canExecute = stepState.Status == GuidedStepStatus.Active;
             foreach (var op in step.Operations)
             {
                 var isDone = stepState.CompletedOperationIds.Contains(op.OperationId);
-                DrawGuidedOperationLine(op, isDone, containerNames, playerId, theme);
+                DrawGuidedOperationLine(
+                    op,
+                    isDone,
+                    containerNames,
+                    playerId,
+                    theme,
+                    onExecute: canExecute && !isDone ? _onExecuteGuidedOperation : null);
             }
             ImGui.TreePop();
         }
@@ -774,7 +790,8 @@ public sealed class ExecutionWindow
         bool isDone,
         IReadOnlyDictionary<string, string> containerNames,
         string playerId,
-        MaidTheme theme)
+        MaidTheme theme,
+        Action<string>? onExecute = null)
     {
         var p = theme.Palette;
         var s = theme.Style;
@@ -801,8 +818,19 @@ public sealed class ExecutionWindow
                     ? MaidColors.StatusFresh
                     : p.AccentSecondary;
 
-        MaidIcon.DrawInline(statusIcon, statusColor, string.Empty);
-        ImGui.SameLine(0, 4f * s.Scale);
+        if (onExecute is not null)
+        {
+            if (MaidButton.Small(statusIcon, verb, theme, id: $"guidedExec_{op.OperationId}"))
+            {
+                onExecute(op.OperationId);
+            }
+            ImGui.SameLine(0, 6f * s.Scale);
+        }
+        else
+        {
+            MaidIcon.DrawInline(statusIcon, statusColor, string.Empty);
+            ImGui.SameLine(0, 4f * s.Scale);
+        }
 
         if (meta is not null && _assets.TryGetItemIcon(meta.IconId, isHq: false, out var tex) && tex is not null)
         {
@@ -813,7 +841,7 @@ public sealed class ExecutionWindow
         var srcName = containerNames.GetValueOrDefault(op.SourceContainerId, op.SourceContainerId);
         var dstName = containerNames.GetValueOrDefault(op.DestinationContainerId, op.DestinationContainerId);
         var textColor = isDone ? p.TextMuted : p.TextPrimary;
-        ImGui.TextColored(textColor, $"{verb}: {itemName} ×{op.Quantity}");
+        ImGui.TextColored(textColor, $"{itemName} ×{op.Quantity}");
         ImGui.SameLine(0, 8f * s.Scale);
         ImGui.TextColored(p.TextMuted, $"{srcName} → {dstName}");
     }
@@ -1017,9 +1045,9 @@ public sealed class ExecutionWindow
             .FirstOrDefault(e => e.Status is OperationJournalStatus.Pending or OperationJournalStatus.VerifiedBefore or OperationJournalStatus.Executed);
 
         var macroSteps = _autoMacroSteps;
-        if (macroSteps.Count == 0 && _state is not null && _plan is not null)
+        if (macroSteps.Count == 0 && _calculatedPlan is not null)
         {
-            macroSteps = ExecutionPlanMacroStepsService.BuildSteps(_state, _plan.MoveGraph);
+            macroSteps = _calculatedPlan.MacroSteps;
         }
 
         var completedSteps = macroSteps.Count(st => st.Operations.All(op =>

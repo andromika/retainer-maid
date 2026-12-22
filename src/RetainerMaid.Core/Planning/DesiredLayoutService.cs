@@ -17,8 +17,6 @@ namespace RetainerMaid.Core.Planning;
 public sealed class DesiredLayoutService
 {
     private readonly ILayoutOptimizationService _layoutOptimizer;
-    private readonly IMoveGraphService _moveGraphService;
-    private readonly IPlanValidationService _planValidator;
     private readonly IStackLayoutOverrideRepository? _repository;
 
     private readonly Dictionary<string, StackLayoutOverride> _activeOverrides = new(StringComparer.Ordinal);
@@ -37,26 +35,19 @@ public sealed class DesiredLayoutService
     private readonly HashSet<string> _limboSlotKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _nonMainContainerIds = new(StringComparer.Ordinal);
     private ReorganizationPlan? _currentPlan;
-    private ReorganizationPlan? _lockedPlan;
-    private bool _isLocked;
 
     public DesiredLayoutService(
         ILayoutOptimizationService? layoutOptimizer = null,
-        IMoveGraphService? moveGraphService = null,
-        IPlanValidationService? planValidator = null,
         IStackLayoutOverrideRepository? repository = null)
     {
         _layoutOptimizer = layoutOptimizer ?? new LayoutOptimizationService();
-        _moveGraphService = moveGraphService ?? new MoveGraphService();
-        _planValidator = planValidator ?? new PlanValidationService();
         _repository = repository;
     }
 
-    public ReorganizationPlan? CurrentPlan => _isLocked ? (_lockedPlan ?? _currentPlan) : _currentPlan;
-    public bool IsLocked => _isLocked;
+    public ReorganizationPlan? CurrentPlan => _currentPlan;
     public IReadOnlyDictionary<string, StackLayoutOverride> Overrides => _activeOverrides;
-    public bool CanUndo => !_isLocked && _undoStack.Count > 0;
-    public bool CanRedo => !_isLocked && _redoStack.Count > 0;
+    public bool CanUndo => _undoStack.Count > 0;
+    public bool CanRedo => _redoStack.Count > 0;
     public int UndoCount => _undoStack.Count;
     public int RedoCount => _redoStack.Count;
     public int AmbiguousOverrideCount => _activeOverrides.Values.Count(o => o.IsAmbiguous);
@@ -77,36 +68,12 @@ public sealed class DesiredLayoutService
            && settings.RetainerRoles.GetValueOrDefault(container.ContainerId)?.ExcludedFromPlanning != true;
 
     /// <summary>
-    /// Locks the current destination plan as immutable for the duration of an execution session.
-    /// While locked, no background scan, price refresh, or user edit can modify the plan.
+    /// Reconciles the current destination plan against a new inventory state. Preserves the
+    /// planned destination container targets by item contents and recalculates the layout
+    /// required to reach that destination.
     /// </summary>
-    public void LockForExecution()
-    {
-        if (_currentPlan is null)
-        {
-            return;
-        }
-
-        _lockedPlan = _currentPlan;
-        _isLocked = true;
-    }
-
-    /// <summary>
-    /// Unlocks the plan without recalculating (used on character logout/reset).
-    /// </summary>
-    public void UnlockExecution()
-    {
-        _isLocked = false;
-        _lockedPlan = null;
-    }
-
-    /// <summary>
-    /// Unlocks the plan after execution is aborted or completed, preserves the locked destination
-    /// container targets by item contents against <paramref name="postExecutionState"/>, and
-    /// recalculates the execution steps (MoveGraph) required to reach that destination.
-    /// </summary>
-    public ReorganizationPlan UnlockAndRecalculateExecution(
-        CharacterInventoryState postExecutionState,
+    public ReorganizationPlan SynchronizePreservingDestinations(
+        CharacterInventoryState newState,
         IMetadataService metadataService,
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
@@ -115,28 +82,26 @@ public sealed class DesiredLayoutService
         IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles = null,
         OwnershipAnalysisResult? ownership = null)
     {
-        ArgumentNullException.ThrowIfNull(postExecutionState);
+        ArgumentNullException.ThrowIfNull(newState);
         ArgumentNullException.ThrowIfNull(metadataService);
         ArgumentNullException.ThrowIfNull(dispositions);
         ArgumentNullException.ThrowIfNull(itemOverrides);
         ArgumentNullException.ThrowIfNull(planningSettings);
 
-        var destinationPlan = _lockedPlan ?? _currentPlan;
-        _isLocked = false;
-        _lockedPlan = null;
+        var destinationPlan = _currentPlan;
 
-        _state = postExecutionState;
+        _state = newState;
         _metadataService = metadataService;
         _dispositions = dispositions;
         _itemOverrides = itemOverrides;
         _planningSettings = planningSettings;
         _usageProfiles = usageProfiles;
-        _gearsetLockedKeys = BuildGearsetLockedKeys(postExecutionState, ownership);
+        _gearsetLockedKeys = BuildGearsetLockedKeys(newState, ownership);
 
         if (destinationPlan is null || destinationPlan.Layout.Placements.Count == 0)
         {
             return SynchronizeState(
-                postExecutionState,
+                newState,
                 metadataService,
                 dispositions,
                 itemOverrides,
@@ -176,7 +141,7 @@ public sealed class DesiredLayoutService
 
         _activeOverrides.Clear();
 
-        var plannerContainerIds = postExecutionState.Containers
+        var plannerContainerIds = newState.Containers
             .Select(c => c.Snapshot)
             .Where(c => IsPlannerInventory(c, planningSettings))
             .Select(c => c.ContainerId)
@@ -185,8 +150,8 @@ public sealed class DesiredLayoutService
         var unmatchedStacks = new List<(ContainerSnapshot Container, ItemStack Stack, string SlotKey, string IdentityKey)>();
 
         // Pass 1: Stacks already sitting in a container that wants that (ItemId, IdentityKey) stay put first
-        // (minimizes remaining execution steps — items already in their destination never move again).
-        foreach (var c in postExecutionState.Containers)
+        // (items already in their destination never need to move again).
+        foreach (var c in newState.Containers)
         {
             var snap = c.Snapshot;
             if (!plannerContainerIds.Contains(snap.ContainerId))
@@ -241,8 +206,8 @@ public sealed class DesiredLayoutService
             }
         }
 
-        // Pass 2: Assign remaining stacks (including items staged in Player Inventory during an aborted run)
-        // to their planned destination containers that still have unfulfilled quota.
+        // Pass 2: Assign remaining stacks to their planned destination containers that still have
+        // unfulfilled quota.
         foreach (var item in unmatchedStacks)
         {
             string targetContainerId = item.Container.ContainerId;
@@ -283,21 +248,12 @@ public sealed class DesiredLayoutService
         return RecomputePlan(nowUtc, sortPlacements: false);
     }
 
-    private DesiredLayoutEditResult? RejectIfLocked()
-        => _isLocked
-            ? DesiredLayoutEditResult.Rejected(
-                DesiredLayoutRejectionCode.PlanLockedForExecution,
-                "Plan is locked and immutable while execution is active. Abort execution first to unlock.")
-            : null;
-
     /// <summary>Replaces the draft with explicit assignments after validating the whole selection.</summary>
     public DesiredLayoutEditResult ApplyPlannerAssignments(IReadOnlyDictionary<string, string> destinations, DateTimeOffset nowUtc,
         IReadOnlyDictionary<string, int>? preferredSlots = null,
         IReadOnlyCollection<string>? limboSlotKeys = null,
         IReadOnlyCollection<string>? nonMainContainerIds = null)
     {
-        if (RejectIfLocked() is { } lockedApply)
-            return lockedApply;
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
 
@@ -411,8 +367,6 @@ public sealed class DesiredLayoutService
 
     public DesiredLayoutEditResult KeepRemainingInPlace(DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedKeep)
-            return lockedKeep;
         if (_state is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No inventory snapshot loaded.");
         var eligible = _state.Containers.Where(c => IsPlannerInventory(c.Snapshot, _planningSettings))
@@ -454,12 +408,6 @@ public sealed class DesiredLayoutService
         ArgumentNullException.ThrowIfNull(dispositions);
         ArgumentNullException.ThrowIfNull(itemOverrides);
         ArgumentNullException.ThrowIfNull(planningSettings);
-
-        // Once execution starts, the destination plan is LOCKED and IMMUTABLE until unlocked.
-        if (_isLocked && (_lockedPlan ?? _currentPlan) is { } frozenPlan)
-        {
-            return frozenPlan;
-        }
 
         var characterChanged = _state is not null && _state.CharacterContentId != state.CharacterContentId;
         if (characterChanged)
@@ -518,10 +466,6 @@ public sealed class DesiredLayoutService
         int? preferredTargetLinearSlot,
         DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedMove)
-        {
-            return lockedMove;
-        }
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1170,10 +1114,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult SetStacksProtected(IReadOnlyList<string> slotKeys, bool isProtected, DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedProtect)
-        {
-            return lockedProtect;
-        }
         if (_state is null || _metadataService is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1241,10 +1181,6 @@ public sealed class DesiredLayoutService
         bool marked,
         DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedMark)
-        {
-            return lockedMark;
-        }
         if (_state is null || _metadataService is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1315,10 +1251,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult RevertStacks(IReadOnlyList<string> slotKeys, DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedRevert)
-        {
-            return lockedRevert;
-        }
         if (_state is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1365,10 +1297,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ResolveAmbiguousOverride(string ambiguousOriginKey, string? newSlotKey, DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedResolve)
-        {
-            return lockedResolve;
-        }
         if (_state is null || _metadataService is null || !_activeOverrides.TryGetValue(ambiguousOriginKey, out var existing))
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "Ambiguous override not found.");
@@ -1413,10 +1341,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult Undo(DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedUndo)
-        {
-            return lockedUndo;
-        }
         if (!CanUndo)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to undo.");
@@ -1436,10 +1360,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult Redo(DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedRedo)
-        {
-            return lockedRedo;
-        }
         if (!CanRedo)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.NoSelection, "Nothing to redo.");
@@ -1460,10 +1380,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ResetToCurrentInventory(DateTimeOffset nowUtc, bool clearProtectionLocks = false)
     {
-        if (RejectIfLocked() is { } lockedReset)
-        {
-            return lockedReset;
-        }
         var hasChanges = clearProtectionLocks
             ? _activeOverrides.Count > 0 || _manualOrder.Count > 0 || _limboSlotKeys.Count > 0
             : _activeOverrides.Values.Any(o => !string.IsNullOrWhiteSpace(o.TargetContainerId) || o.IsAmbiguous)
@@ -1491,10 +1407,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult RecalculateProposal(DateTimeOffset nowUtc, Action<OrganizationPassSummary>? onPassProgress = null)
     {
-        if (RejectIfLocked() is { } lockedRecalc)
-        {
-            return lockedRecalc;
-        }
         CaptureCurrentVisualOrderForUndo();
         RecordUndoSnapshot();
         ClearManualOverrides(clearProtectionLocks: false, nowUtc);
@@ -1511,10 +1423,6 @@ public sealed class DesiredLayoutService
     /// </summary>
     public DesiredLayoutEditResult ReSort(DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedResort)
-        {
-            return lockedResort;
-        }
         if (_state is null || _metadataService is null || _currentPlan is null)
         {
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
@@ -1569,8 +1477,6 @@ public sealed class DesiredLayoutService
 
     public DesiredLayoutEditResult SortContainerByGameOrder(string containerId, DateTimeOffset nowUtc)
     {
-        if (RejectIfLocked() is { } lockedSort)
-            return lockedSort;
         if (_state is null || _metadataService is null || _currentPlan is null)
             return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
 
@@ -2063,9 +1969,19 @@ public sealed class DesiredLayoutService
                 SpaceAllocationImportance.DecisionLimboComparer)
             .ThenBy(k => k, StringComparer.Ordinal)
             .ToList();
-        // Partial drafts cannot be validated against occupied source slots yet.
-        var moveGraph = unassigned == 0 ? _moveGraphService.BuildMoveGraph(_state, layout, _metadataService) : new MoveGraph { IsFeasible = true };
-        var validation = unassigned == 0 ? _planValidator.Validate(_state, layout, moveGraph, _dispositions, _metadataService) : new PlanValidationResult();
+        if (unassigned == 0)
+        {
+            var guardWarnings = layout.Warnings.ToList();
+            var capacityChecked = PlanSpaceGuard.EnforceLayoutCapacity(layout, _state, guardWarnings);
+            layout = guardWarnings.Count > layout.Warnings.Count
+                ? PlanSpaceGuard.CopyWith(capacityChecked, capacityChecked.Placements, guardWarnings.Distinct(StringComparer.Ordinal).ToList())
+                : capacityChecked;
+        }
+
+        // The planner only produces the destination layout and exact slot accounting.
+        var moveGraph = new MoveGraph { IsFeasible = true };
+        var validation = new PlanValidationResult { Warnings = layout.Warnings };
+        var spaceBudget = PlanSpaceGuard.BuildSpaceBudget(_state, layout);
 
         _currentPlan = new ReorganizationPlan
         {
@@ -2075,6 +1991,7 @@ public sealed class DesiredLayoutService
             UnassignedStackCount = unassigned,
             DecisionLimboSlotKeys = limboKeys,
             NonMainContainerIds = new HashSet<string>(_nonMainContainerIds, StringComparer.Ordinal),
+            SpaceBudget = spaceBudget,
         };
         return _currentPlan;
     }

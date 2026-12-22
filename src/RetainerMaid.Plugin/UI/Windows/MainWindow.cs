@@ -265,7 +265,7 @@ public sealed class MainWindow : Window
     private void DrawSidebarNavigation(bool isCollapsed, bool autoCollapse, MaidTheme theme)
     {
         var orgMoves = (_plan?.Layout.PhysicalMoveCount ?? 0) + (_plan?.Layout.ConsolidationCount ?? 0);
-        var execOps = _plan?.MoveGraph.Operations.Count ?? 0;
+        var execOps = _organizerState.FreshExecutionPlan?.Plan.MoveGraph.Operations.Count ?? 0;
 
         if (MaidButton.NavItem("dashboard", FontAwesomeIcon.Gauge, "DASHBOARD", _activeSection == MaidNavSection.Dashboard, isCollapsed, theme))
         {
@@ -379,7 +379,7 @@ public sealed class MainWindow : Window
         ImGui.SameLine(0, 14f * s.Scale);
         ImGui.TextColored(p.TextMuted, $"Market: {_dashboardView.PriceFetchStatus}");
 
-        var warnCount = (_plan?.Validation.Warnings.Count ?? 0) + (_plan?.Validation.Errors.Count ?? 0);
+        var warnCount = (_plan?.Layout.Warnings.Count ?? 0) + (_plan?.SpaceBudget?.Issues.Count ?? 0);
         var rightText = $"Last scan: {_state.EvaluatedAtUtc:HH:mm:ss} UTC  •  {(warnCount == 0 ? "0 warnings" : $"{warnCount} notice(s)")}";
         var rw = ImGui.CalcTextSize(rightText).X;
         var avail = ImGui.GetContentRegionAvail().X;
@@ -392,7 +392,7 @@ public sealed class MainWindow : Window
             ImGui.SameLine();
         }
 
-        var rightCol = (_plan is not null && (!_plan.Validation.IsValid || !_plan.MoveGraph.IsFeasible))
+        var rightCol = (_plan?.SpaceBudget is { IsFeasible: false })
             ? MaidColors.StatusError
             : (warnCount > 0 ? MaidColors.StatusReview : p.TextSecondary);
         ImGui.TextColored(rightCol, rightText);

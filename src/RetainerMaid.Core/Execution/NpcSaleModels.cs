@@ -39,7 +39,6 @@ public sealed class NpcSaleSettings
     public int HighValueVendorThresholdGil { get; set; } = 10_000;
     public int HighValueMarketThresholdGil { get; set; } = 5_000;
     public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(350);
-    public TimeSpan AckTimeout { get; set; } = TimeSpan.FromSeconds(5);
 }
 
 [Flags]

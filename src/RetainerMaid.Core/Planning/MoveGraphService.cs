@@ -43,9 +43,15 @@ public sealed class MoveGraphService : IMoveGraphService
             c => Math.Max(0, c.Snapshot.Capacity - c.Snapshot.Items.Count),
             StringComparer.Ordinal);
 
+        var saddlebagIds = state.Containers
+            .Select(c => c.Snapshot)
+            .Where(s => s.IsAvailable && s.Type is ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
+            .OrderBy(s => s.Type == ContainerType.Saddlebag ? 0 : 1)
+            .ThenBy(s => s.ContainerId, StringComparer.Ordinal)
+            .Select(s => s.ContainerId)
+            .ToList();
+
         var initialFreePlayerSlots = freeSlots.GetValueOrDefault(playerId);
-        // The last two player inventory bags may be used as temporary buffer space
-        // when full destination containers create a capacity deadlock.
         var playerBufferFreeSlots = CountPlayerBufferFreeSlots(playerContainer);
 
         var operations = new List<MoveOperation>();
@@ -66,9 +72,6 @@ public sealed class MoveGraphService : IMoveGraphService
         ulong? GetRetainerId(string containerId)
             => containersById.TryGetValue(containerId, out var snap) ? snap.RetainerId : null;
 
-        // Track unique items across every intermediate container state so no operation ever places
-        // two copies of a Unique item into the same inventory scope (PlayerInventory + ArmouryChest
-        // + Equipped share one player scope; each Retainer and each Saddlebag is its own scope).
         string GetUniqueScope(string containerId)
         {
             if (containersById.TryGetValue(containerId, out var snap)
@@ -106,8 +109,6 @@ public sealed class MoveGraphService : IMoveGraphService
             }
         }
 
-        // Unique items with a second copy laying around anywhere in the character's inventories
-        // must be placed into their destination ASAP once in Player Inventory so they never block the other copy.
         var duplicateUniqueItemIds = uniqueCopyCounts
             .Where(kvp => kvp.Value > 1)
             .Select(kvp => kvp.Key)
@@ -166,7 +167,6 @@ public sealed class MoveGraphService : IMoveGraphService
                 return false;
             }
 
-            // Empty slots fill from the first bag onward, so buffer slots are consumed last.
             usedBuffer = bufferOnly || totalFree - 1 < playerBufferFreeSlots;
             freeSlots[playerId] = totalFree - 1;
             if (usedBuffer)
@@ -184,6 +184,25 @@ public sealed class MoveGraphService : IMoveGraphService
             {
                 playerBufferFreeSlots++;
             }
+        }
+
+        string? FindSaddlebagSink(string excludeSrc, string excludeDst, uint itemId)
+        {
+            foreach (var sbId in saddlebagIds)
+            {
+                if (string.Equals(sbId, excludeSrc, StringComparison.Ordinal)
+                    || string.Equals(sbId, excludeDst, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (freeSlots.GetValueOrDefault(sbId) > 0
+                    && !WouldViolateUnique(itemId, excludeSrc, sbId))
+                {
+                    return sbId;
+                }
+            }
+            return null;
         }
 
         MoveOperation AddStageOperation(PlannedItemPlacement move, int waveIndex, string reason)
@@ -235,9 +254,6 @@ public sealed class MoveGraphService : IMoveGraphService
             });
         }
 
-        // Partition placements into same-container consolidations, direct moves (out of vs into player inventory), and cross-container moves.
-        // First, minimize moves by inventory contents (order doesn't matter, contents do):
-        // cancel reciprocal identical moves (A->B + B->A) and short-circuit transitive chains (A->B + B->C => A->C).
         var reducedPlacements = MinimizeMovesByContent(layout.Placements);
 
         var sameContainerMerges = new List<PlannedItemPlacement>();
@@ -282,8 +298,7 @@ public sealed class MoveGraphService : IMoveGraphService
 
         string? lastVisitedContainerId = null;
 
-        // Wave 0a: Same-container stack consolidations (no staging needed; each merge frees 1 slot in its container)
-        // Group by visit stop (combining Regular + Premium Saddlebag) so consecutive operations stay together.
+        // Wave 0a: Same-container stack consolidations
         var orderedSameContainerMerges = sameContainerMerges
             .GroupBy(m => GetVisitGroupKey(m.SourceContainerId), StringComparer.Ordinal)
             .OrderByDescending(g => g.Count())
@@ -324,7 +339,7 @@ public sealed class MoveGraphService : IMoveGraphService
             waveIndex++;
         }
 
-        // Wave 0b: Prioritize Grand Company turn-in items first so turning them in frees slots before moving items around.
+        // Wave 0b: GC turn-ins
         static bool IsGcTurnInMove(PlannedItemPlacement p)
             => p.StageInInventory3Plus && p.Reason.Contains("Grand Company", StringComparison.OrdinalIgnoreCase);
 
@@ -404,8 +419,6 @@ public sealed class MoveGraphService : IMoveGraphService
             });
         }
 
-        // Visit a single destination container: empty player inventory into it as much as possible,
-        // then withdraw as much as possible from it before leaving (repeating while both make progress).
         bool VisitContainer(string containerId, int wave, bool allowTakeCross, bool allowTakeDirectIntoPlayer, bool allowPiggybackDirectIntoPlayer = false)
         {
             var containerProgressed = false;
@@ -414,7 +427,6 @@ public sealed class MoveGraphService : IMoveGraphService
             {
                 keepIterating = false;
 
-                // 1. Deposit staged items bound for this container.
                 foreach (var staged in stagedMoves.Where(s => string.Equals(s.Move.TargetContainerId, containerId, StringComparison.Ordinal)).ToList())
                 {
                     var isAbsorbed = IsAbsorbedConsolidation(staged.Move);
@@ -435,7 +447,6 @@ public sealed class MoveGraphService : IMoveGraphService
                     keepIterating = true;
                 }
 
-                // 2. Empty direct PlayerInventory -> containerId items into this container.
                 foreach (var move in directOutOfPlayer.Where(m => string.Equals(m.TargetContainerId, containerId, StringComparison.Ordinal)).ToList())
                 {
                     var isAbsorbed = IsAbsorbedConsolidation(move);
@@ -454,9 +465,6 @@ public sealed class MoveGraphService : IMoveGraphService
                     keepIterating = true;
                 }
 
-                // 3. Before leaving this container, take as many ready cross-container items from it as fit in PlayerInventory,
-                // grouped by target container (preferring targets we already carry items for, then largest target batches)
-                // so we maximize bulk deposits on subsequent visits.
                 if (allowTakeCross)
                 {
                     var stagedByTarget = stagedMoves
@@ -503,10 +511,6 @@ public sealed class MoveGraphService : IMoveGraphService
                     }
                 }
 
-                // 4. Take direct containerId -> PlayerInventory items when allowed, when this container
-                // is full and still has incoming items waiting to deposit into it, OR when piggybacking
-                // onto an existing visit with comfortable staging headroom (avoiding a separate return trip
-                // later just to grab 1-2 leftover items).
                 var hasBlockedDepositsHere = freeSlots.GetValueOrDefault(containerId) <= 0
                     && (stagedMoves.Any(s => string.Equals(s.Move.TargetContainerId, containerId, StringComparison.Ordinal))
                         || directOutOfPlayer.Any(m => string.Equals(m.TargetContainerId, containerId, StringComparison.Ordinal)));
@@ -534,9 +538,6 @@ public sealed class MoveGraphService : IMoveGraphService
             return containerProgressed;
         }
 
-        // Iterative optimal per-destination wave scheduling:
-        // Empty player inventory as much as possible in destinations, take as much as possible before leaving each destination,
-        // and break any remaining capacity deadlocks cleanly into waves.
         var maxWaves = Math.Max(256, (directOutOfPlayer.Count + directIntoPlayer.Count + crossMoves.Count + 16) * 8);
 
         bool IsSaddlebagPair(string? a, string? b)
@@ -560,10 +561,6 @@ public sealed class MoveGraphService : IMoveGraphService
         {
             var progressed = false;
 
-            // Phase A/B (Bulk-First Visit Selection):
-            // Maximize the number of items deposited + grabbed in each container visit, and defer small
-            // deposit-only micro-adjustments while other retainers still have bulk grabs (especially if
-            // more items for that destination are still waiting to be grabbed from other retainers).
             var playerFreeNow = freeSlots.GetValueOrDefault(playerId);
             var candidateIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var s in stagedMoves)
@@ -636,7 +633,6 @@ public sealed class MoveGraphService : IMoveGraphService
                     var canDeposit = reservedDeposits + absorbedDirectOut + Math.Min(freeHere, unreservedDeposits);
                     var playerFreeAfterDeposit = playerFreeNow + canDeposit;
 
-                    // Compute exact grabbable count: each target container can only accept up to its current freeSlots.
                     var readyCrossOut = 0;
                     var totalCrossOut = 0;
                     foreach (var g in crossMoves
@@ -663,9 +659,6 @@ public sealed class MoveGraphService : IMoveGraphService
                 {
                     var anyUrgentUnique = scoredCandidates.Any(c => c.HasUrgentUniqueDeposit);
                     var anyBulkGrabsRemaining = playerFreeNow > 0 && scoredCandidates.Any(c => c.CanGrab > 1);
-                    // Defer deposit-only stops when more items for them are still sitting in other retainers
-                    // and PlayerInventory still has free space to grab those items first — UNLESS an urgent
-                    // duplicate Unique item is waiting in PlayerInventory to be deposited ASAP.
                     var preferred = anyUrgentUnique
                         ? scoredCandidates.Where(c => c.HasUrgentUniqueDeposit).ToList()
                         : anyBulkGrabsRemaining
@@ -676,7 +669,6 @@ public sealed class MoveGraphService : IMoveGraphService
                         preferred = scoredCandidates;
                     }
 
-                    // If PlayerInventory is full (0 free slots), we must pick a container where we can deposit first.
                     if (playerFreeNow <= 0)
                     {
                         preferred = preferred.Where(c => c.CanDeposit > 0).ToList();
@@ -691,8 +683,6 @@ public sealed class MoveGraphService : IMoveGraphService
                         .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
                         .FirstOrDefault();
 
-                    // Avoid visiting a container just to grab 1 item when it has more items blocked by a tight target
-                    // that can be cleared first in Phase C / D1 so we can grab everything in a single trip.
                     var shouldDeferPartialSingleGrab = !string.IsNullOrEmpty(best.ContainerId)
                         && !IsSaddlebagPair(lastVisitedContainerId, best.ContainerId)
                         && best.CanDeposit == 0
@@ -725,8 +715,7 @@ public sealed class MoveGraphService : IMoveGraphService
                 }
             }
 
-            // Phase C: Pull direct Retainer -> PlayerInventory moves when all cross-moves are done, OR when pulling
-            // frees space in a full container that other moves are waiting to deposit into (preserving >= 1 staging slot).
+            // Phase C
             if (!progressed && directIntoPlayer.Count > 0 && freeSlots.GetValueOrDefault(playerId) > 0)
             {
                 var allCrossDone = crossMoves.Count == 0 && stagedMoves.Count == 0;
@@ -762,7 +751,7 @@ public sealed class MoveGraphService : IMoveGraphService
                 }
             }
 
-            // Phase D: Break any remaining capacity deadlock cleanly into waves.
+            // Phase D1: Stage crossMoves into PlayerInventory, spilling to Saddlebag/PremiumSaddlebag if PlayerInventory is full.
             if (!progressed)
             {
                 var awaitedDestinations = crossMoves.Select(m => m.TargetContainerId)
@@ -770,8 +759,6 @@ public sealed class MoveGraphService : IMoveGraphService
                     .Concat(stagedMoves.Where(s => !s.DestinationReserved).Select(s => s.Move.TargetContainerId))
                     .ToHashSet(StringComparer.Ordinal);
 
-                // D1: Stage as many items as fit from a full awaited source container into PlayerInventory
-                // in a single bulk wave instead of small half-sized micro-waves.
                 var breakSource = crossMoves
                     .Where(m => awaitedDestinations.Contains(m.SourceContainerId)
                         && !WouldViolateUnique(m.OriginalStack.ItemId, m.SourceContainerId, playerId))
@@ -782,7 +769,7 @@ public sealed class MoveGraphService : IMoveGraphService
                     .FirstOrDefault()
                     ?? crossMoves.FirstOrDefault(m => !WouldViolateUnique(m.OriginalStack.ItemId, m.SourceContainerId, playerId))?.SourceContainerId;
 
-                if (breakSource is not null && freeSlots.GetValueOrDefault(playerId) > 0)
+                if (breakSource is not null)
                 {
                     var breakCandidates = crossMoves
                         .Where(m => string.Equals(m.SourceContainerId, breakSource, StringComparison.Ordinal)
@@ -792,42 +779,91 @@ public sealed class MoveGraphService : IMoveGraphService
                         .ThenBy(g => g.Key, StringComparer.Ordinal)
                         .SelectMany(g => g)
                         .ToList();
-                    var maxWaveBreak = Math.Max(1, Math.Min(breakCandidates.Count, freeSlots.GetValueOrDefault(playerId)));
-                    var stagedInDeadlockWave = 0;
 
+                    var stagedInDeadlockWave = 0;
                     foreach (var candidate in breakCandidates)
                     {
-                        if (stagedInDeadlockWave >= maxWaveBreak) break;
                         if (WouldViolateUnique(candidate.OriginalStack.ItemId, candidate.SourceContainerId, playerId)) continue;
+
                         var gotSlot = TryTakePlayerSlot(bufferOnly: true, out var usedBufferSlot);
                         if (!gotSlot)
                         {
                             gotSlot = TryTakePlayerSlot(bufferOnly: false, out usedBufferSlot);
-                            if (gotSlot)
-                            {
-                                warnings.Add("Broke capacity conflict into waves using available player inventory staging slots.");
-                            }
                         }
 
-                        if (!gotSlot) break;
+                        if (gotSlot)
+                        {
+                            crossMoves.Remove(candidate);
+                            freeSlots[candidate.SourceContainerId] = freeSlots.GetValueOrDefault(candidate.SourceContainerId) + 1;
+                            ApplyUniqueMove(candidate.OriginalStack.ItemId, candidate.SourceContainerId, playerId);
+                            var stageOp = AddStageOperation(
+                                candidate,
+                                waveIndex,
+                                $"Wave {waveIndex + 1}: stage to player inventory to break capacity conflict for transfer to {candidate.TargetContainerId}.");
+                            stagedMoves.Add(new StagedMove(candidate, stageOp, DestinationReserved: false, usedBufferSlot));
+                            stagingInUse++;
+                            peakStagingUsed = Math.Max(peakStagingUsed, stagingInUse);
+                            stagedInDeadlockWave++;
+                            progressed = true;
+                            continue;
+                        }
 
-                        crossMoves.Remove(candidate);
-                        freeSlots[candidate.SourceContainerId] = freeSlots.GetValueOrDefault(candidate.SourceContainerId) + 1;
-                        ApplyUniqueMove(candidate.OriginalStack.ItemId, candidate.SourceContainerId, playerId);
-                        var stageOp = AddStageOperation(
-                            candidate,
-                            waveIndex,
-                            $"Wave {waveIndex + 1}: stage to player inventory to break capacity conflict for transfer to {candidate.TargetContainerId}.");
-                        stagedMoves.Add(new StagedMove(candidate, stageOp, DestinationReserved: false, usedBufferSlot));
-                        stagingInUse++;
-                        peakStagingUsed = Math.Max(peakStagingUsed, stagingInUse);
-                        stagedInDeadlockWave++;
-                        progressed = true;
+                        // Saddlebag spill fallback when PlayerInventory is full.
+                        var sbSink = FindSaddlebagSink(candidate.SourceContainerId, candidate.TargetContainerId, candidate.OriginalStack.ItemId);
+                        if (sbSink is not null)
+                        {
+                            crossMoves.Remove(candidate);
+                            freeSlots[candidate.SourceContainerId] = freeSlots.GetValueOrDefault(candidate.SourceContainerId) + 1;
+                            freeSlots[sbSink] = freeSlots.GetValueOrDefault(sbSink) - 1;
+                            ApplyUniqueMove(candidate.OriginalStack.ItemId, candidate.SourceContainerId, sbSink);
+                            var reqRetainer = GetRetainerId(candidate.SourceContainerId);
+                            RecordRetainer(reqRetainer);
+                            operations.Add(new MoveOperation
+                            {
+                                OperationId = NextOpId(),
+                                Kind = MoveOperationKind.DirectMove,
+                                ItemId = candidate.OriginalStack.ItemId,
+                                IdentityKey = candidate.OriginalStack.IdentityKey,
+                                Quantity = candidate.OriginalStack.Quantity,
+                                SourceContainerId = candidate.SourceContainerId,
+                                SourceSubContainerKey = candidate.OriginalStack.SubContainerKey,
+                                SourceSlotIndex = candidate.OriginalStack.SlotIndex,
+                                DestinationContainerId = sbSink,
+                                RequiredRetainerId = reqRetainer,
+                                WaveIndex = waveIndex,
+                                Reason = $"Wave {waveIndex + 1}: spill to saddlebag ({sbSink}) to declog capacity conflict.",
+                            });
+                            crossMoves.Add(new PlannedItemPlacement
+                            {
+                                OriginalStack = new ItemStack
+                                {
+                                    ContainerId = sbSink,
+                                    SubContainerKey = "Staging",
+                                    SlotIndex = -1,
+                                    ItemId = candidate.OriginalStack.ItemId,
+                                    Quantity = candidate.OriginalStack.Quantity,
+                                    IsHq = candidate.OriginalStack.IsHq,
+                                    IdentityKey = candidate.OriginalStack.IdentityKey,
+                                },
+                                SourceContainerId = sbSink,
+                                TargetContainerId = candidate.TargetContainerId,
+                                PlannedQuantity = candidate.PlannedQuantity,
+                                ChangeKind = PlannedChangeKind.Moved,
+                                Disposition = candidate.Disposition,
+                                Reason = candidate.Reason,
+                            });
+                            stagedInDeadlockWave++;
+                            progressed = true;
+                        }
+                    }
+
+                    if (stagedInDeadlockWave > 0)
+                    {
+                        warnings.Add("Broke capacity conflict into waves using player inventory and saddlebag staging.");
                     }
                 }
 
-                // D1b: If no crossMove could break the deadlock, pull a directIntoPlayer move from an awaited
-                // full container using any remaining free player slot (even if only 1 free slot remains).
+                // D1b
                 if (!progressed && directIntoPlayer.Count > 0 && freeSlots.GetValueOrDefault(playerId) > 0)
                 {
                     var directBreak = directIntoPlayer.FirstOrDefault(m =>
@@ -844,10 +880,7 @@ public sealed class MoveGraphService : IMoveGraphService
                     }
                 }
 
-                // D2: If a destination D is full (or blocked by a unique-item collision) and items in PlayerInventory
-                // (directOutOfPlayer or stagedMoves) want to go to D while D has outgoing moves waiting to be cleared,
-                // park those PlayerInventory items into the emptiest available retainer that does not violate uniqueness
-                // to free PlayerInventory space/uniqueness, then take items away from D in the next wave.
+                // D2: Park blocked items into emptiest retainer / saddlebag
                 if (!progressed)
                 {
                     var blockedFullDests = directOutOfPlayer
@@ -885,7 +918,6 @@ public sealed class MoveGraphService : IMoveGraphService
                             var parkId = emptiestContainer.ContainerId;
                             var parkedCount = 0;
 
-                            // Park as many directOutOfPlayer items bound for fullDestId as fit in the emptiest retainer.
                             foreach (var blockedOut in directOutOfPlayer
                                 .Where(m => string.Equals(m.TargetContainerId, fullDestId, StringComparison.Ordinal))
                                 .ToList())
@@ -939,7 +971,6 @@ public sealed class MoveGraphService : IMoveGraphService
                                 progressed = true;
                             }
 
-                            // Park as many stagedMoves bound for fullDestId as fit in the emptiest retainer.
                             foreach (var parkedStaged in stagedMoves
                                 .Where(s => string.Equals(s.Move.TargetContainerId, fullDestId, StringComparison.Ordinal))
                                 .ToList())
@@ -999,7 +1030,6 @@ public sealed class MoveGraphService : IMoveGraphService
                                 progressed = true;
                             }
 
-                            // Immediately take as many things away from fullDestId as possible into the newly-freed PlayerInventory slots!
                             if (parkedCount > 0 && freeSlots.GetValueOrDefault(playerId) > 0)
                             {
                                 waveIndex++;
@@ -1051,10 +1081,7 @@ public sealed class MoveGraphService : IMoveGraphService
                 }
             }
 
-            // Phase D3: Unique-item staging conflict resolution — if a cross-container move is blocked
-            // because an unchanged, unprotected copy of that Unique item is sitting in Player Inventory,
-            // temporarily park the Player Inventory copy in an available 3rd container, move the cross-item
-            // through Player Inventory, and return the parked copy back to Player Inventory.
+            // Phase D3: Unique-item staging conflict resolution
             if (!progressed && crossMoves.Count > 0 && freeSlots.GetValueOrDefault(playerId) > 0)
             {
                 var protectedSlotKeys = layout.Placements
@@ -1074,7 +1101,6 @@ public sealed class MoveGraphService : IMoveGraphService
                         i.ItemId == itemId
                         && !protectedSlotKeys.Contains($"{playerId}|{i.SubContainerKey}|{i.SlotIndex}"));
 
-                    // Ensure no Equipped or Armoury copy is also blocking player scope.
                     var hasNonPlayerScopeCopy = state.Containers
                         .Where(c => c.Snapshot.Type is ContainerType.Equipped or ContainerType.ArmouryChest)
                         .SelectMany(c => c.Snapshot.Items)
@@ -1102,7 +1128,6 @@ public sealed class MoveGraphService : IMoveGraphService
                             var parkRetainerId = GetRetainerId(parkId);
                             RecordRetainer(parkRetainerId);
 
-                            // 1. Temporarily park Player Inventory's copy in parkContainer.
                             var parkOp = new MoveOperation
                             {
                                 OperationId = NextOpId(),
@@ -1121,7 +1146,6 @@ public sealed class MoveGraphService : IMoveGraphService
                             operations.Add(parkOp);
                             ApplyUniqueMove(itemId, playerId, parkId);
 
-                            // 2. Stage cross-move from source -> Player Inventory.
                             waveIndex++;
                             var srcRetainerId = GetRetainerId(uniqueBlockedMove.SourceContainerId);
                             RecordRetainer(srcRetainerId);
@@ -1144,7 +1168,6 @@ public sealed class MoveGraphService : IMoveGraphService
                             operations.Add(stageOp);
                             ApplyUniqueMove(itemId, uniqueBlockedMove.SourceContainerId, playerId);
 
-                            // 3. Deposit into destination container.
                             waveIndex++;
                             var dstRetainerId = GetRetainerId(uniqueBlockedMove.TargetContainerId);
                             RecordRetainer(dstRetainerId);
@@ -1167,7 +1190,6 @@ public sealed class MoveGraphService : IMoveGraphService
                             operations.Add(depositOp);
                             ApplyUniqueMove(itemId, playerId, uniqueBlockedMove.TargetContainerId);
 
-                            // 4. Return parked copy from parkContainer -> Player Inventory.
                             waveIndex++;
                             operations.Add(new MoveOperation
                             {
@@ -1304,7 +1326,6 @@ public sealed class MoveGraphService : IMoveGraphService
 
         (string? ContainerId, string? ContainerName, string? SlotKey) FindConflictingCopy(uint itemId, string excludeContainerId, string targetContainerId)
         {
-            // Check player scope first (Equipped / Armoury / PlayerInventory), then target container.
             foreach (var c in state.Containers)
             {
                 var snap = c.Snapshot;
@@ -1526,7 +1547,6 @@ public sealed class MoveGraphService : IMoveGraphService
         {
             changed = false;
 
-            // 1. Cancel direct reciprocal pairs: A -> B and B -> A of identical (ItemId, IdentityKey, Quantity).
             for (var i = 0; i < reducible.Count; i++)
             {
                 var a = reducible[i];
@@ -1558,7 +1578,6 @@ public sealed class MoveGraphService : IMoveGraphService
                 continue;
             }
 
-            // 2. Short-circuit transitive chains: A -> B and B -> C => single A -> C (B keeps its identical stack).
             for (var i = 0; i < reducible.Count; i++)
             {
                 var first = reducible[i];

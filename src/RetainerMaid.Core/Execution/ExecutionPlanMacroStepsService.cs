@@ -1,6 +1,7 @@
 using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Planning;
 
-namespace RetainerMaid.Core.Planning;
+namespace RetainerMaid.Core.Execution;
 
 public enum ExecutionMacroActionKind
 {

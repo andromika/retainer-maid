@@ -9,4 +9,5 @@ public interface IExecutionJournalRepository
     void UpsertJournalEntry(ExecutionJournalEntry entry);
     ExecutionRunRecord? LoadExecutionRun(string executionId);
     ExecutionRunRecord? LoadLatestActiveRun(ulong characterContentId);
+    void ClearExecutionRuns(ulong characterContentId);
 }

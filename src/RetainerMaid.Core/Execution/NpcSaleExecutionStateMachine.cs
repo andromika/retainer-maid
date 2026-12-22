@@ -35,7 +35,6 @@ public sealed class NpcSaleExecutionStateMachine
     private ulong _baselineGil;
     private int _baselineSlotQty;
     private string _activeVendorName = "NPC Vendor";
-    private DateTimeOffset _ackDeadlineUtc;
     private DateTimeOffset _nextAllowedOpUtc = DateTimeOffset.MinValue;
     private bool _emergencyStopRequested;
 
@@ -267,9 +266,8 @@ public sealed class NpcSaleExecutionStateMachine
         }
 
         _inFlightItem = next;
-        _ackDeadlineUtc = nowUtc + _settings.AckTimeout;
         State = NpcSaleExecutionState.WaitingForAck;
-        StatusMessage = $"Selling {next.ItemName} x{next.Quantity}; awaiting server confirmation...";
+        StatusMessage = $"Selling {next.ItemName} x{next.Quantity}; awaiting interface confirmation...";
     }
 
     private void HandleWaitingForAck(DateTimeOffset nowUtc)
@@ -324,36 +322,8 @@ public sealed class NpcSaleExecutionStateMachine
             }
         }
 
-        if (nowUtc >= _ackDeadlineUtc)
-        {
-            _auditRepository.AppendSaleAudit(new NpcSaleAuditRecord
-            {
-                AuditId = Guid.NewGuid().ToString("N"),
-                SaleBatchId = _saleBatchId,
-                CharacterContentId = _characterContentId,
-                VendorName = _activeVendorName,
-                ItemId = item.ItemId,
-                ItemName = item.ItemName,
-                IdentityKey = item.IdentityKey,
-                Quantity = item.Quantity,
-                IsHq = item.IsHq,
-                SourceContainerId = item.SourceContainerId,
-                SourceSubContainerKey = item.SourceSubContainerKey,
-                SourceSlotIndex = item.SourceSlotIndex,
-                ExpectedUnitVendorGil = item.UnitVendorGil,
-                ExpectedTotalVendorGil = item.TotalVendorGil,
-                ActualGilDelta = null,
-                Status = NpcSaleAuditStatus.HaltedUncertain,
-                ErrorMessage = "Sale acknowledgement timed out; result uncertain. Re-scan inventory before taking further action.",
-                TimestampUtc = nowUtc,
-            });
-
-            _pending.Clear();
-            _inFlightItem = null;
-            State = NpcSaleExecutionState.HaltedUncertain;
-            StatusMessage = $"HALTED (Uncertain): {item.ItemName} timed out awaiting vendor confirmation. Do not retry blindly.";
-            _log.Warning(StatusMessage);
-        }
+        // Interface action verification waits for the live inventory result. There is no server
+        // acknowledgement requirement and therefore no timeout or uncertain halt here.
     }
 
     private void RecordRejectionAndHalt(

@@ -203,20 +203,40 @@ public sealed class PlanValidationService : IPlanValidationService
             }
         }
 
-        // 6. Quantity conservation across original vs planned layout
+        // 6. Quantity conservation across movable original inventory vs planned layout
+        var movableContainerIds = state.Containers
+            .Where(c => c.Snapshot.IsAvailable
+                && c.Snapshot.Type is ContainerType.PlayerInventory
+                    or ContainerType.Retainer
+                    or ContainerType.Saddlebag
+                    or ContainerType.PremiumSaddlebag
+                    or ContainerType.ArmouryChest)
+            .Select(c => c.Snapshot.ContainerId)
+            .ToHashSet(StringComparer.Ordinal);
+
         var originalQtyByKey = state.Containers
+            .Where(c => movableContainerIds.Contains(c.Snapshot.ContainerId))
             .SelectMany(c => c.Snapshot.Items)
             .GroupBy(i => string.IsNullOrEmpty(i.IdentityKey) ? $"item:{i.ItemId}:{(i.IsHq ? 1 : 0)}" : i.IdentityKey, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Sum(x => x.Quantity), StringComparer.Ordinal);
 
         var plannedQtyByKey = layout.Placements
+            .Where(p => movableContainerIds.Contains(p.SourceContainerId))
             .GroupBy(p => string.IsNullOrEmpty(p.OriginalStack.IdentityKey) ? $"item:{p.OriginalStack.ItemId}:{(p.OriginalStack.IsHq ? 1 : 0)}" : p.OriginalStack.IdentityKey, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Sum(x => x.PlannedQuantity), StringComparer.Ordinal);
 
-        if (originalQtyByKey.Count != plannedQtyByKey.Count
-            || originalQtyByKey.Any(kvp => plannedQtyByKey.GetValueOrDefault(kvp.Key) != kvp.Value))
+        var allKeys = new HashSet<string>(originalQtyByKey.Keys, StringComparer.Ordinal);
+        allKeys.UnionWith(plannedQtyByKey.Keys);
+
+        var mismatches = allKeys
+            .Where(k => originalQtyByKey.GetValueOrDefault(k) != plannedQtyByKey.GetValueOrDefault(k))
+            .ToList();
+
+        if (mismatches.Count > 0)
         {
-            errors.Add("Quantity conservation check failed between original inventory and proposed layout.");
+            var sample = string.Join(", ", mismatches.Take(5).Select(k =>
+                $"{k} (orig={originalQtyByKey.GetValueOrDefault(k)}, planned={plannedQtyByKey.GetValueOrDefault(k)})"));
+            errors.Add($"Quantity conservation check failed between original inventory and proposed layout: {sample}.");
         }
 
         // 7. Freshness warnings for touched containers

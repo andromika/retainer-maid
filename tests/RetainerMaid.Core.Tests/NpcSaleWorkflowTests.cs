@@ -257,7 +257,7 @@ public sealed class NpcSaleWorkflowTests : IDisposable
         var machine = new NpcSaleExecutionStateMachine(
             driver,
             _repository,
-            new NpcSaleSettings { OperationCooldown = TimeSpan.FromMilliseconds(50), AckTimeout = TimeSpan.FromSeconds(5) });
+            new NpcSaleSettings { OperationCooldown = TimeSpan.FromMilliseconds(50) });
 
         Assert.True(machine.Start(999, session, new Dictionary<string, DispositionDecision>(), now));
         // Confirmations reset immediately after Start
@@ -310,7 +310,7 @@ public sealed class NpcSaleWorkflowTests : IDisposable
     }
 
     [Fact]
-    public void AckTimeout_HaltsUncertainWithoutRetrying_AndLogsUncertainAudit()
+    public void WaitingForInterfaceSale_DoesNotTimeout_AndVerifiesWhenCommitted()
     {
         var now = DateTimeOffset.UtcNow;
         var stack = MakeStack("player:inventory", "Inventory1", 0, 55, 1, false, now);
@@ -321,22 +321,26 @@ public sealed class NpcSaleWorkflowTests : IDisposable
         session.SetTypedConfirmation("SELL");
 
         var driver = new FakeNpcVendorDriver([stack], initialGil: 500) { IsVendorOpen = true };
-        var machine = new NpcSaleExecutionStateMachine(driver, _repository, new NpcSaleSettings { AckTimeout = TimeSpan.FromSeconds(2) });
+        var machine = new NpcSaleExecutionStateMachine(driver, _repository, new NpcSaleSettings());
 
         Assert.True(machine.Start(777, session, new Dictionary<string, DispositionDecision>(), now));
         machine.Tick(now);
         Assert.Single(driver.SoldCommands);
+        Assert.Equal(NpcSaleExecutionState.WaitingForAck, machine.State);
 
-        // Do not commit pending sale -> timeout
-        machine.Tick(now.AddSeconds(3));
-        Assert.Equal(NpcSaleExecutionState.HaltedUncertain, machine.State);
-
-        machine.Tick(now.AddSeconds(10));
+        // Do not commit pending sale yet -> interface wait never times out or halts.
+        machine.Tick(now.AddMinutes(5));
+        Assert.Equal(NpcSaleExecutionState.WaitingForAck, machine.State);
         Assert.Single(driver.SoldCommands);
+        Assert.Empty(_repository.GetSaleAuditHistory(777));
 
+        // Interface action completes -> verified sale is recorded.
+        driver.CommitPendingSale(120);
+        machine.Tick(now.AddMinutes(5).AddMilliseconds(100));
+        Assert.Equal(NpcSaleExecutionState.Running, machine.State);
         var audit = _repository.GetSaleAuditHistory(777);
         Assert.Single(audit);
-        Assert.Equal(NpcSaleAuditStatus.HaltedUncertain, audit[0].Status);
+        Assert.Equal(NpcSaleAuditStatus.VerifiedSold, audit[0].Status);
     }
 
     [Fact]

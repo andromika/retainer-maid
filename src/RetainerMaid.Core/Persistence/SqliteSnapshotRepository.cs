@@ -1340,6 +1340,44 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
         }
     }
 
+    public void ClearExecutionRuns(ulong characterContentId)
+    {
+        if (characterContentId == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var conn = EnsureOpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var deleteEntries = conn.CreateCommand())
+            {
+                deleteEntries.Transaction = tx;
+                deleteEntries.CommandText = """
+                    DELETE FROM execution_journal_entries
+                    WHERE execution_id IN (
+                        SELECT execution_id FROM execution_runs WHERE character_content_id = $charId
+                    );
+                    """;
+                deleteEntries.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                deleteEntries.ExecuteNonQuery();
+            }
+
+            using (var deleteRuns = conn.CreateCommand())
+            {
+                deleteRuns.Transaction = tx;
+                deleteRuns.CommandText = "DELETE FROM execution_runs WHERE character_content_id = $charId;";
+                deleteRuns.Parameters.AddWithValue("$charId", unchecked((long)characterContentId));
+                deleteRuns.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+    }
+
     private static void UpsertJournalEntryInternal(SqliteConnection conn, SqliteTransaction tx, ExecutionJournalEntry entry)
     {
         using var cmd = conn.CreateCommand();

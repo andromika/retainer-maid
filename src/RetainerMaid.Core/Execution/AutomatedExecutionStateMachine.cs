@@ -25,8 +25,7 @@ public enum AutomatedExecutionState
 public sealed class AutomatedExecutionSettings
 {
     public bool EnableAutomatedMode { get; set; }
-    public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(250);
-    public TimeSpan AckTimeout { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan OperationCooldown { get; set; } = TimeSpan.FromMilliseconds(320);
     public TimeSpan RetainerSwitchTimeout { get; set; } = TimeSpan.FromSeconds(20);
 }
 
@@ -57,7 +56,10 @@ public sealed class AutomatedExecutionStateMachine
     private readonly Dictionary<string, int> _deferralCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceOverride> _sourceOverrides = new(StringComparer.Ordinal);
     private readonly HashSet<(string ContainerId, uint ItemId, string IdentityKey)> _excludedInCurrentPass = new();
+    private readonly Dictionary<string, int> _spaceResolveAttempts = new(StringComparer.Ordinal);
     private int _recalcCountInPass;
+    private int _resolutionCounter;
+    private const int MaxSpaceResolutionAttempts = 12;
 
     private ExecutionJournalEntry? _inFlightEntry;
     private MovementCommand? _inFlightCommand;
@@ -66,7 +68,6 @@ public sealed class AutomatedExecutionStateMachine
     private bool _sortedPlayerOnFinalExit;
     private int _baselineSourceQty;
     private int _baselineDestTotalQty;
-    private DateTimeOffset _ackDeadlineUtc;
     private DateTimeOffset? _retainerWaitDeadlineUtc;
     private DateTimeOffset _nextAllowedOpUtc = DateTimeOffset.MinValue;
     private bool _emergencyStopRequested;
@@ -192,6 +193,8 @@ public sealed class AutomatedExecutionStateMachine
         _deferralCounts.Clear();
         _sourceOverrides.Clear();
         _excludedInCurrentPass.Clear();
+        _spaceResolveAttempts.Clear();
+        _resolutionCounter = 0;
         _recalcCountInPass = 0;
         RecalculationCount = 0;
         DeferredCount = 0;
@@ -511,9 +514,8 @@ public sealed class AutomatedExecutionStateMachine
 
         _inFlightEntry = next;
         _inFlightCommand = command;
-        _ackDeadlineUtc = nowUtc + _settings.AckTimeout;
         State = AutomatedExecutionState.WaitingForAck;
-        StatusMessage = $"Issued {next.OperationId}; awaiting server verification...";
+        StatusMessage = $"Issued {next.OperationId}; awaiting interface verification...";
     }
 
     private void HandleWaitingForAck(DateTimeOffset nowUtc)
@@ -564,21 +566,46 @@ public sealed class AutomatedExecutionStateMachine
             }
         }
 
-        if (nowUtc >= _ackDeadlineUtc)
-        {
-            _inFlightEntry = null;
-            _inFlightCommand = null;
-            _nextAllowedOpUtc = nowUtc + _settings.OperationCooldown;
-            State = AutomatedExecutionState.Running;
+        // Interface action verification waits for the live inventory result. There is no server
+        // acknowledgement requirement and therefore no timeout or skip here.
+    }
 
-            // Never halt on ack timeout: reset to Pending and defer once, or skip cleanly if retries exhausted.
-            entry.Status = OperationJournalStatus.Pending;
-            entry.ErrorMessage = "Ack timeout — deferred for verification.";
-            entry.TimestampUtc = nowUtc;
-            _journalRepository.UpsertJournalEntry(entry);
-
-            DeferOrSkipOperation(entry, $"Ack timeout on {entry.OperationId}", nowUtc);
-        }
+    /// <summary>
+    /// Erases all execution state (queue, journal run, in-flight operation, counters) and
+    /// returns the machine to Idle.
+    /// </summary>
+    public void Reset()
+    {
+        _baselineState = null;
+        _desiredQuantities.Clear();
+        _latestSnapshots.Clear();
+        _protectedSlotKeys.Clear();
+        _queue.Clear();
+        _deferralCounts.Clear();
+        _sourceOverrides.Clear();
+        _excludedInCurrentPass.Clear();
+        _spaceResolveAttempts.Clear();
+        _recalcCountInPass = 0;
+        _resolutionCounter = 0;
+        _inFlightEntry = null;
+        _inFlightCommand = null;
+        _currentStopContainerId = null;
+        _touchedCurrentStop = false;
+        _sortedPlayerOnFinalExit = false;
+        _baselineSourceQty = 0;
+        _baselineDestTotalQty = 0;
+        _retainerWaitDeadlineUtc = null;
+        _nextAllowedOpUtc = DateTimeOffset.MinValue;
+        _emergencyStopRequested = false;
+        ActiveRun = null;
+        MacroSteps = [];
+        WaitingForRetainerId = null;
+        CurrentPass = 1;
+        RecalculationCount = 0;
+        DeferredCount = 0;
+        SkippedCount = 0;
+        State = AutomatedExecutionState.Idle;
+        StatusMessage = "Idle.";
     }
 
     private bool HandleNavigationResult(
@@ -771,35 +798,73 @@ public sealed class AutomatedExecutionStateMachine
             .Select(e => e.OperationId)
             .ToHashSet(StringComparer.Ordinal);
 
-        // Find the next ready Deposit step (PlayerInventory -> another container) to free up space!
-        var nextDeposit = _queue.FirstOrDefault(op =>
+        bool IsReady(ExecutionJournalEntry op) =>
             op.Status == OperationJournalStatus.Pending
             && !string.Equals(op.OperationId, next.OperationId, StringComparison.Ordinal)
+            && op.DependsOnOperationIds.All(completedIds.Contains);
+
+        var attempts = _spaceResolveAttempts.GetValueOrDefault(next.OperationId);
+        if (attempts >= MaxSpaceResolutionAttempts)
+        {
+            DeferOrSkipOperation(
+                next,
+                $"Insufficient space in '{liveDest.DisplayName}' for {next.OperationId}.",
+                nowUtc);
+            return;
+        }
+
+        _spaceResolveAttempts[next.OperationId] = attempts + 1;
+
+        // 1. Ready outgoing moves from the full destination free real slots.
+        var freeingOps = _queue
+            .Where(op => IsReady(op)
+                && string.Equals(GetEffectiveSourceContainerId(op), liveDest.ContainerId, StringComparison.Ordinal)
+                && !string.Equals(op.DestinationContainerId, liveDest.ContainerId, StringComparison.Ordinal))
+            .ToList();
+        if (freeingOps.Count > 0)
+        {
+            var previousDeferrals = GetDeferralCount(next.OperationId);
+            DeferOperation(
+                next,
+                $"'{liveDest.DisplayName}' is full ({liveDest.Items.Count}/{liveDest.Capacity}); moving {freeingOps.Count} outgoing operation(s) first to free space.",
+                nowUtc,
+                promoteBatch: freeingOps);
+            _deferralCounts[next.OperationId] = previousDeferrals;
+            return;
+        }
+
+        // 2. Full inventories are resolved during automation: relocate a stack out of the full
+        //    destination into any container with free space and update the desired plan to match.
+        if (TryResolveFullDestination(next, liveDest, nowUtc))
+        {
+            return;
+        }
+
+        // 3. Free a player-inventory staging slot by running ready deposits out of the player inventory.
+        var nextDeposit = _queue.FirstOrDefault(op =>
+            IsReady(op)
             && string.Equals(GetEffectiveSourceContainerId(op), _playerContainerId, StringComparison.Ordinal)
             && !string.Equals(op.DestinationContainerId, _playerContainerId, StringComparison.Ordinal)
             && (!string.Equals(op.DestinationContainerId, liveDest.ContainerId, StringComparison.Ordinal)
-                || liveDest.Type == ContainerType.PlayerInventory)
-            && op.DependsOnOperationIds.All(completedIds.Contains));
+                || liveDest.Type == ContainerType.PlayerInventory));
 
-        if (nextDeposit is not null && GetDeferralCount(next.OperationId) < MaxDeferralsPerOperation)
+        if (nextDeposit is not null)
         {
-            // Promote the entire deposit batch for that destination container to the front of the queue
-            // so we free space in bulk before retrying the deferred operation.
             var depositTargetId = nextDeposit.DestinationContainerId;
             var depositBatch = _queue
                 .Where(op =>
-                    op.Status == OperationJournalStatus.Pending
-                    && !string.Equals(op.OperationId, next.OperationId, StringComparison.Ordinal)
+                    IsReady(op)
                     && string.Equals(GetEffectiveSourceContainerId(op), _playerContainerId, StringComparison.Ordinal)
-                    && string.Equals(op.DestinationContainerId, depositTargetId, StringComparison.Ordinal)
-                    && op.DependsOnOperationIds.All(completedIds.Contains))
+                    && string.Equals(op.DestinationContainerId, depositTargetId, StringComparison.Ordinal))
                 .ToList();
 
+            var previousDeferrals = GetDeferralCount(next.OperationId);
             DeferOperation(
                 next,
                 $"Insufficient space in '{liveDest.DisplayName}' for {next.OperationId}; moving to deposit step ({depositTargetId}) and deferring.",
                 nowUtc,
                 promoteBatch: depositBatch);
+            _deferralCounts[next.OperationId] = previousDeferrals;
             return;
         }
 
@@ -807,6 +872,286 @@ public sealed class AutomatedExecutionStateMachine
             next,
             $"Insufficient space in '{liveDest.DisplayName}' for {next.OperationId}.",
             nowUtc);
+    }
+
+    /// <summary>
+    /// Resolves a full destination live: picks a stack in the full container that can leave
+    /// (surplus items first, protected stacks never) and moves it to a container with a free
+    /// slot. The desired plan is updated so the relocated stack stays in its new home and the
+    /// blocked operation can continue immediately afterward.
+    /// </summary>
+    private bool TryResolveFullDestination(
+        ExecutionJournalEntry next,
+        ContainerSnapshot liveDest,
+        DateTimeOffset nowUtc)
+    {
+        if (_baselineState is null || ActiveRun is null)
+        {
+            return false;
+        }
+
+        var snappedContainers = _baselineState.Containers.Select(c => c.Snapshot).ToList();
+        var playerSnapshot = snappedContainers.FirstOrDefault(s => s.Type == ContainerType.PlayerInventory);
+        var playerLive = playerSnapshot is null
+            ? null
+            : string.Equals(playerSnapshot.ContainerId, liveDest.ContainerId, StringComparison.Ordinal)
+                ? liveDest
+                : ReadAndCacheLiveContainer(playerSnapshot.ContainerId, nowUtc);
+        var playerFree = playerLive is null || playerLive.Capacity <= 0
+            ? 0
+            : Math.Max(0, playerLive.Capacity - playerLive.Items.Count);
+
+        var sinks = new List<ContainerSnapshot>();
+        foreach (var snap in snappedContainers
+            .Where(s => s.Type is ContainerType.PlayerInventory or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
+            .OrderBy(s => s.Type == ContainerType.PlayerInventory ? 0 : s.Type == ContainerType.Saddlebag ? 1 : 2))
+        {
+            if (string.Equals(snap.ContainerId, liveDest.ContainerId, StringComparison.Ordinal) || !snap.IsAvailable)
+            {
+                continue;
+            }
+
+            var live = ReadAndCacheLiveContainer(snap.ContainerId, nowUtc);
+            if (live is null || (live.Capacity > 0 && live.Items.Count >= live.Capacity))
+            {
+                continue;
+            }
+
+            if (!sinks.Any(s => string.Equals(s.ContainerId, live.ContainerId, StringComparison.Ordinal)))
+            {
+                sinks.Add(live);
+            }
+        }
+
+        foreach (var snap in snappedContainers
+            .Where(s => s.Type is ContainerType.Retainer or ContainerType.PlayerInventory or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
+            .OrderBy(s => s.Type == ContainerType.Retainer ? 0 : 1)
+            .ThenBy(s => s.ContainerId, StringComparer.Ordinal))
+        {
+            if (string.Equals(snap.ContainerId, liveDest.ContainerId, StringComparison.Ordinal)
+                || !snap.IsAvailable
+                || sinks.Any(s => string.Equals(s.ContainerId, snap.ContainerId, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            var cached = _latestSnapshots.GetValueOrDefault(snap.ContainerId, snap);
+            if (cached.Capacity > 0 && cached.Items.Count >= cached.Capacity)
+            {
+                continue;
+            }
+
+            sinks.Add(cached);
+        }
+
+        if (sinks.Count == 0 || liveDest.Items.Count == 0)
+        {
+            return false;
+        }
+
+        var desiredForDest = new Dictionary<(uint ItemId, string IdentityKey), int>();
+        foreach (var kvp in _desiredQuantities)
+        {
+            if (!string.Equals(kvp.Key.ContainerId, liveDest.ContainerId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var key = (kvp.Key.ItemId, kvp.Key.IdentityKey);
+            desiredForDest[key] = desiredForDest.GetValueOrDefault(key) + kvp.Value;
+        }
+
+        var liveQtyByKey = liveDest.Items
+            .GroupBy(i => (i.ItemId, NormalizeIdentity(i)))
+            .ToDictionary(g => g.Key, g => g.Sum(x => x.Quantity));
+
+        var victims = liveDest.Items
+            .Where(i => !_protectedSlotKeys.Contains(OwnershipAssessment.MakeSlotKey(
+                liveDest.ContainerId, i.SubContainerKey, i.SlotIndex)))
+            .Where(i => !(i.ItemId == next.ItemId
+                && string.Equals(NormalizeIdentity(i), next.IdentityKey, StringComparison.Ordinal)))
+            .Select(i =>
+            {
+                var idKey = NormalizeIdentity(i);
+                var liveQty = liveQtyByKey.GetValueOrDefault((i.ItemId, idKey));
+                var desired = desiredForDest.GetValueOrDefault((i.ItemId, idKey));
+                return (Item: i, IdentityKey: idKey, Surplus: liveQty - desired);
+            })
+            .OrderByDescending(x => x.Surplus)
+            .ThenBy(x => x.Item.Quantity)
+            .ThenBy(x => x.Item.ItemId)
+            .ThenBy(x => x.Item.SlotIndex)
+            .ToList();
+
+        foreach (var victim in victims)
+        {
+            var isUnique = _metadataService.GetItemMetadata(victim.Item.ItemId)?.IsUnique == true;
+            foreach (var sink in sinks)
+            {
+                if (isUnique && SinkHoldsUniqueItem(sink, victim.Item.ItemId, snappedContainers))
+                {
+                    continue;
+                }
+
+                var sourceIsPlayer = liveDest.Type == ContainerType.PlayerInventory;
+                var sinkIsPlayer = sink.Type == ContainerType.PlayerInventory;
+                var needsStaging = !sourceIsPlayer && !sinkIsPlayer;
+                if (needsStaging && playerFree <= 0)
+                {
+                    continue;
+                }
+
+                EmitSpaceResolutionOperations(next, liveDest, sink, victim.Item, victim.IdentityKey, needsStaging, nowUtc);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool SinkHoldsUniqueItem(
+        ContainerSnapshot sink,
+        uint itemId,
+        List<ContainerSnapshot> allSnapshots)
+    {
+        if (sink.Items.Any(i => i.ItemId == itemId))
+        {
+            return true;
+        }
+
+        if (sink.Type != ContainerType.PlayerInventory)
+        {
+            return false;
+        }
+
+        return allSnapshots.Any(c => c.Type is ContainerType.ArmouryChest or ContainerType.Equipped
+            && c.Items.Any(i => i.ItemId == itemId));
+    }
+
+    private void EmitSpaceResolutionOperations(
+        ExecutionJournalEntry next,
+        ContainerSnapshot liveDest,
+        ContainerSnapshot sink,
+        ItemStack victim,
+        string identityKey,
+        bool needsStaging,
+        DateTimeOffset nowUtc)
+    {
+        var prefix = $"s{++_resolutionCounter}_";
+        var seqBase = ActiveRun!.Entries.Count;
+        var newEntries = new List<ExecutionJournalEntry>();
+
+        ulong? MoveRetainerId(ContainerSnapshot from, ContainerSnapshot to)
+        {
+            if (from.Type == ContainerType.Retainer)
+            {
+                return from.RetainerId;
+            }
+
+            if (to.Type == ContainerType.Retainer)
+            {
+                return to.RetainerId;
+            }
+
+            return null;
+        }
+
+        if (!needsStaging)
+        {
+            newEntries.Add(new ExecutionJournalEntry
+            {
+                ExecutionId = ActiveRun.ExecutionId,
+                OperationId = $"{prefix}op_0001",
+                SequenceOrder = seqBase,
+                WaveIndex = next.WaveIndex,
+                Kind = MoveOperationKind.DirectMove,
+                ItemId = victim.ItemId,
+                IdentityKey = identityKey,
+                Quantity = victim.Quantity,
+                SourceContainerId = liveDest.ContainerId,
+                SourceSubContainerKey = victim.SubContainerKey,
+                SourceSlotIndex = victim.SlotIndex,
+                DestinationContainerId = sink.ContainerId,
+                RequiredRetainerId = MoveRetainerId(liveDest, sink),
+                DependsOnOperationIds = [],
+                Status = OperationJournalStatus.Pending,
+                TimestampUtc = nowUtc,
+            });
+        }
+        else
+        {
+            var stageOp = new ExecutionJournalEntry
+            {
+                ExecutionId = ActiveRun.ExecutionId,
+                OperationId = $"{prefix}op_0001",
+                SequenceOrder = seqBase,
+                WaveIndex = next.WaveIndex,
+                Kind = MoveOperationKind.StageToPlayer,
+                ItemId = victim.ItemId,
+                IdentityKey = identityKey,
+                Quantity = victim.Quantity,
+                SourceContainerId = liveDest.ContainerId,
+                SourceSubContainerKey = victim.SubContainerKey,
+                SourceSlotIndex = victim.SlotIndex,
+                DestinationContainerId = _playerContainerId,
+                RequiredRetainerId = liveDest.RetainerId,
+                DependsOnOperationIds = [],
+                Status = OperationJournalStatus.Pending,
+                TimestampUtc = nowUtc,
+            };
+            var depositOp = new ExecutionJournalEntry
+            {
+                ExecutionId = ActiveRun.ExecutionId,
+                OperationId = $"{prefix}op_0002",
+                SequenceOrder = seqBase + 1,
+                WaveIndex = next.WaveIndex,
+                Kind = MoveOperationKind.DepositFromPlayer,
+                ItemId = victim.ItemId,
+                IdentityKey = identityKey,
+                Quantity = victim.Quantity,
+                SourceContainerId = _playerContainerId,
+                SourceSubContainerKey = "Staging",
+                SourceSlotIndex = -1,
+                DestinationContainerId = sink.ContainerId,
+                RequiredRetainerId = sink.RetainerId,
+                DependsOnOperationIds = [stageOp.OperationId],
+                Status = OperationJournalStatus.Pending,
+                TimestampUtc = nowUtc,
+            };
+            newEntries.Add(stageOp);
+            newEntries.Add(depositOp);
+        }
+
+        foreach (var entry in newEntries)
+        {
+            ActiveRun.Entries.Add(entry);
+            _journalRepository.UpsertJournalEntry(entry);
+        }
+
+        // The relocated stack now belongs to the sink container: keep the plan and the next
+        // reconciliation pass in agreement with what automation just did.
+        var sourceKey = (liveDest.ContainerId, victim.ItemId, identityKey);
+        var remaining = _desiredQuantities.GetValueOrDefault(sourceKey) - victim.Quantity;
+        if (remaining > 0)
+        {
+            _desiredQuantities[sourceKey] = remaining;
+        }
+        else
+        {
+            _desiredQuantities.Remove(sourceKey);
+        }
+
+        var sinkKey = (sink.ContainerId, victim.ItemId, identityKey);
+        _desiredQuantities[sinkKey] = _desiredQuantities.GetValueOrDefault(sinkKey) + victim.Quantity;
+
+        var previousDeferrals = GetDeferralCount(next.OperationId);
+        DeferOperation(
+            next,
+            $"'{liveDest.DisplayName}' is full ({liveDest.Items.Count}/{liveDest.Capacity}); moving item #{victim.ItemId} to '{sink.DisplayName}' to free a slot for {next.OperationId}.",
+            nowUtc,
+            promoteBatch: newEntries);
+        _deferralCounts[next.OperationId] = previousDeferrals;
+        _log.Info($"[AutoSpace] {StatusMessage}");
     }
 
     private (string ContainerId, string DisplayName, ulong? RetainerId, ItemStack Stack)? FindItemElsewhere(

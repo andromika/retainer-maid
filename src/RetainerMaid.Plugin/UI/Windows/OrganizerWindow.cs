@@ -48,11 +48,13 @@ public sealed class OrganizerWindow
     private readonly Action _onResetToProposal;
     private readonly Action _onRecalculatePlan;
     private readonly Action _onNavigateToExecution;
+    private readonly Action _onCalculateExecutionPlan;
     private readonly ExecutionPlanStepsWindow _executionPlanSteps;
     private readonly Action _onScanRequested;
     private readonly OriginalInventoryWindow _originalInventoryWindow;
     private readonly Action _onOpenOrganizationPreferences;
     private readonly Action _publishDraft;
+    private readonly Func<bool> _isPlanLocked;
     private readonly PlannerWizardPanel _smartPlanner = new();
     private bool _splitView;
     private bool _showExecutionStepsPane;
@@ -72,11 +74,13 @@ public sealed class OrganizerWindow
         Action onResetToProposal,
         Action onRecalculatePlan,
         Action onNavigateToExecution,
+        Action onCalculateExecutionPlan,
         ExecutionPlanStepsWindow executionPlanSteps,
         Action onScanRequested,
         OriginalInventoryWindow originalInventoryWindow,
         Action onOpenOrganizationPreferences,
-        Action publishDraft)
+        Action publishDraft,
+        Func<bool> isPlanLocked)
     {
         _themeManager = themeManager;
         _assets = assets;
@@ -89,11 +93,13 @@ public sealed class OrganizerWindow
         _onResetToProposal = onResetToProposal;
         _onRecalculatePlan = onRecalculatePlan;
         _onNavigateToExecution = onNavigateToExecution;
+        _onCalculateExecutionPlan = onCalculateExecutionPlan;
         _executionPlanSteps = executionPlanSteps;
         _onScanRequested = onScanRequested;
         _originalInventoryWindow = originalInventoryWindow;
         _onOpenOrganizationPreferences = onOpenOrganizationPreferences;
         _publishDraft = publishDraft;
+        _isPlanLocked = isPlanLocked;
     }
 
     public void OnLeavingPlanner() => _smartPlanner.OnLeavingPlanner(_organizerState);
@@ -166,7 +172,7 @@ public sealed class OrganizerWindow
         }
 
         // 2. Status / Ambiguity / Validation Banners
-        if (_desiredLayout.IsLocked)
+        if (_isPlanLocked())
         {
             using var lockBorder = ImRaii.PushColor(ImGuiCol.Border, MaidColors.StatusReview);
             using var lockPanel = MaidPanel.BeginSubtlePanel("##PlanLockedBanner", theme, Vector2.Zero, border: true);
@@ -388,11 +394,11 @@ public sealed class OrganizerWindow
             return;
         }
 
-        if (ImGui.IsKeyPressed(ImGuiKey.Z, repeat: false) && _desiredLayout.CanUndo)
+        if (ImGui.IsKeyPressed(ImGuiKey.Z, repeat: false) && !_isPlanLocked() && _desiredLayout.CanUndo)
         {
             _onUndo();
         }
-        else if (ImGui.IsKeyPressed(ImGuiKey.Y, repeat: false) && _desiredLayout.CanRedo)
+        else if (ImGui.IsKeyPressed(ImGuiKey.Y, repeat: false) && !_isPlanLocked() && _desiredLayout.CanRedo)
         {
             _onRedo();
         }
@@ -776,13 +782,13 @@ public sealed class OrganizerWindow
             }
         }
 
-        // Surface infeasible desired-layout conflicts while preserving user's editable draft (Section 6.4)
-        if (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
+        // Surface layout capacity conflicts while preserving the editable draft.
+        if (plan.SpaceBudget is { IsFeasible: false })
         {
             MaidIcon.DrawInline(
                 FontAwesomeIcon.TimesCircle,
                 MaidColors.StatusError,
-                $"Plan Conflict (Execution Blocked — Draft Preserved): {plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Validation failed."}");
+                $"Plan Conflict (Draft Preserved): {plan.SpaceBudget.Issues.FirstOrDefault() ?? "Layout capacity check failed."}");
         }
     }
 
@@ -811,7 +817,7 @@ public sealed class OrganizerWindow
             .Count();
         ImGui.TextColored(
             p.TextSecondary,
-            $"{moveGroups} grouped destination action(s) · {plan.MoveGraph.RetainersToVisit.Count} retainer stop(s) · {(plan.MoveGraph.IsFeasible && plan.Validation.IsValid ? "Move order is ready" : "Needs review before moving")}");
+            $"{moveGroups} grouped destination action(s) · {plan.Layout.RetainerVisitCount} retainer stop(s) · {(plan.SpaceBudget?.IsFeasible != false ? "Layout ready · open the plan to calculate execution" : "Needs review before moving")}");
         ImGui.Spacing();
     }
 
@@ -976,18 +982,15 @@ public sealed class OrganizerWindow
         ImGui.SetCursorPosX(MathF.Max(ImGui.GetCursorPosX(), rightEdge - controlsWidth));
         DrawExpandCollapseControls(theme);
 
-        var ready = plan.Validation.IsValid && plan.MoveGraph.IsFeasible;
+        var ready = plan.SpaceBudget?.IsFeasible != false;
         using var panel = MaidPanel.BeginSubtlePanel("##PlanAnalysisSummary", theme, Vector2.Zero, border: true);
         MaidIcon.DrawInline(
             ready ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.ExclamationTriangle,
             ready ? MaidColors.StatusFresh : MaidColors.StatusReview,
-            ready ? "Plan analysis complete" : "Plan analysis found items to review");
+            ready ? "Layout analysis complete" : "Layout analysis found items to review");
         if (!ready)
         {
-            var blockedCount = plan.MoveGraph.Deadlock?.BlockedItems.Count ?? 0;
-            var btnLabel = blockedCount > 0
-                ? $"Review Problematic Items ({blockedCount})"
-                : "Review Problematic Items";
+            var btnLabel = "Review Problematic Items";
             ImGui.SameLine(0, 8f * theme.Style.Scale);
             if (MaidButton.Small(
                 FontAwesomeIcon.Search,
@@ -1008,8 +1011,8 @@ public sealed class OrganizerWindow
         ImGui.TextColored(p.TextMuted, "Protected items checked → categories matched → duplicates grouped → space balanced → move order checked");
         ImGui.TextColored(p.TextSecondary,
             ready
-                ? "The plan follows your receiver priorities where space and safety allow. Review the highlighted changes before starting."
-                : plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Review the notices below before starting.");
+                ? "The layout follows your receiver priorities where space and safety allow. Open the plan to calculate execution."
+                : plan.SpaceBudget?.Issues.FirstOrDefault() ?? "Review the notices below before starting.");
     }
 
     private void DrawReviewIssuesPane(ReorganizationPlan plan, float height, MaidTheme theme)
@@ -1065,9 +1068,10 @@ public sealed class OrganizerWindow
             ImGui.Spacing();
         }
 
-        if (plan.Validation.Errors.Count > 0)
+        var layoutIssues = plan.SpaceBudget?.Issues ?? [];
+        if (layoutIssues.Count > 0)
         {
-            foreach (var err in plan.Validation.Errors)
+            foreach (var err in layoutIssues)
             {
                 if (deadlock is not null && string.Equals(err, deadlock.Reason, StringComparison.Ordinal))
                 {
@@ -1083,7 +1087,7 @@ public sealed class OrganizerWindow
         var blockedItems = deadlock?.BlockedItems ?? [];
         if (blockedItems.Count == 0)
         {
-            if (plan.Validation.IsValid && plan.MoveGraph.IsFeasible)
+            if (plan.Validation.IsValid && plan.MoveGraph.IsFeasible && plan.SpaceBudget?.IsFeasible != false)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, MaidColors.StatusSuccess);
                 ImGui.TextWrapped("All deadlock and validation issues have been resolved.");
@@ -1183,8 +1187,9 @@ public sealed class OrganizerWindow
         var s = theme.Style;
         var toolbarIconPad = new Vector2(7f * s.Scale, 7f * s.Scale);
 
-        var warningCount = plan.Validation.Warnings.Count + plan.Validation.Errors.Count + _desiredLayout.AmbiguousOverrideCount;
-        var warnColor = (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible)
+        var layoutIssues = plan.SpaceBudget?.Issues ?? [];
+        var warningCount = plan.Layout.Warnings.Count + layoutIssues.Count + _desiredLayout.AmbiguousOverrideCount;
+        var warnColor = plan.SpaceBudget is { IsFeasible: false }
             ? MaidColors.StatusError
             : (warningCount > 0 ? MaidColors.StatusReview : MaidColors.StatusFresh);
 
@@ -1197,9 +1202,9 @@ public sealed class OrganizerWindow
             ? $"Decision Limbo - {plan.DecisionLimboSlotKeys.Count} stack(s) to resolve"
             : !plan.IsComplete
                 ? $"Draft - {plan.UnassignedStackCount} stacks remaining"
-                : plan.Validation.IsValid && plan.MoveGraph.IsFeasible
-                    ? "Plan ready"
-                    : "Review plan";
+                : plan.SpaceBudget?.IsFeasible != false
+                    ? "Layout ready"
+                    : "Review layout";
         ImGui.TextColored(p.TextPrimary, $"{statusPrefix} - {groupedActions} grouped actions");
         if (plan.IsComplete)
         {
@@ -1208,7 +1213,7 @@ public sealed class OrganizerWindow
         }
 
         // Buttons on their own row (no text on this row).
-        using (ImRaii.Disabled(!_desiredLayout.CanUndo))
+        using (ImRaii.Disabled(_isPlanLocked() || !_desiredLayout.CanUndo))
         {
             if (MaidButton.Icon(
                     FontAwesomeIcon.Undo,
@@ -1222,7 +1227,7 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        using (ImRaii.Disabled(!_desiredLayout.CanRedo))
+        using (ImRaii.Disabled(_isPlanLocked() || !_desiredLayout.CanRedo))
         {
             if (MaidButton.Icon(
                     FontAwesomeIcon.Redo,
@@ -1237,7 +1242,7 @@ public sealed class OrganizerWindow
 
         ImGui.SameLine(0, 6f * s.Scale);
         var ctrlHeld = ImGui.GetIO().KeyCtrl;
-        using (ImRaii.Disabled(!ctrlHeld || _desiredLayout.IsLocked))
+        using (ImRaii.Disabled(!ctrlHeld || _isPlanLocked()))
         {
             if (MaidButton.Icon(
                     FontAwesomeIcon.Trash,
@@ -1252,7 +1257,7 @@ public sealed class OrganizerWindow
         }
 
         ImGui.SameLine(0, 6f * s.Scale);
-        using (ImRaii.Disabled(_desiredLayout.IsLocked))
+        using (ImRaii.Disabled(_isPlanLocked()))
         {
             DrawSmartPlannerSplitButton(theme);
         }
@@ -1270,14 +1275,16 @@ public sealed class OrganizerWindow
                 {
                     _showReviewIssuesPane = false;
                     _smartPlanner.Close(_organizerState);
+                    _onCalculateExecutionPlan();
                 }
             }
         }
 
         ImGui.SameLine(0, 12f * s.Scale);
-        using (ImRaii.Disabled(!plan.IsComplete || !plan.Validation.IsValid || !plan.MoveGraph.IsFeasible))
+        using (ImRaii.Disabled(!plan.IsComplete))
         if (MaidButton.Primary(FontAwesomeIcon.ArrowRight, "Review Execution Plan", theme, id: "reviewPlan"))
         {
+            _onCalculateExecutionPlan();
             _onNavigateToExecution();
         }
     }

@@ -897,9 +897,25 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         // the current order so manual moves, undo/redo and refreshes never re-sort.
         BeginPass(8, "In-Container Grouping & Sort", sortPlacements ? "Grouping and sorting slots inside each container..." : "Finalizing container summaries...");
         var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
+        // Exact space check: never hand an over-capacity layout to execution.
+        var spaceChecked = PlanSpaceGuard.EnforceLayoutCapacity(
+            new ProposedLayout
+            {
+                CharacterContentId = state.CharacterContentId,
+                GeneratedAtUtc = nowUtc,
+                Placements = rawPlacements,
+                Warnings = warnings,
+            },
+            state,
+            warnings);
+        rawPlacements = spaceChecked.Placements.ToList();
         var orderedPlacements = sortPlacements
             ? SortAndGroupPlacements(rawPlacements, metadataById, containerMeta)
             : rawPlacements;
+        var finalPlannedCounts = orderedPlacements
+            .Where(p => !PlanSpaceGuard.IsAbsorbedPlacement(p))
+            .GroupBy(p => p.TargetContainerId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
         var containerSummaries = state.Containers.Select(entry =>
         {
@@ -930,7 +946,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 Capacity = meta.Capacity,
                 EffectiveCapacity = meta.EffectiveCapacity,
                 OriginalOccupiedSlots = entry.Snapshot.Items.Count,
-                PlannedOccupiedSlots = plannedSlotsUsed[meta.ContainerId],
+                PlannedOccupiedSlots = finalPlannedCounts.GetValueOrDefault(meta.ContainerId, plannedSlotsUsed[meta.ContainerId]),
                 IncomingCount = incoming,
                 OutgoingCount = outgoing,
                 Freshness = entry.Freshness,
@@ -1958,9 +1974,42 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 return true;
             }
 
+            // Respect the retainer role's category share and secondary reservation when consolidating
+            // crafting materials so the final layout never breaks the configured space balance.
+            bool PrimaryAllowsCategory(ItemMetadata? meta)
+            {
+                var role = primaryMaterialsRetainer.Role;
+                if (role is null || primaryMaterialsRetainer.EffectiveCapacity <= 0) return true;
+                var uiCat = NormalizeCategory(meta?.UiCategoryName);
+                var maxShare = Math.Clamp(role.MaxCategoryShare, 0.05, 1.0);
+                if (maxShare < 1.0)
+                {
+                    var maxForCat = Math.Max(1, (int)Math.Floor(primaryMaterialsRetainer.EffectiveCapacity * maxShare));
+                    var alreadyInCat = allSlots.Count(s =>
+                        string.Equals(placements[s.SlotKey].TargetContainerId, primaryId, StringComparison.Ordinal)
+                        && string.Equals(NormalizeCategory(metadataById.GetValueOrDefault(s.Item.ItemId)?.UiCategoryName), uiCat, StringComparison.OrdinalIgnoreCase));
+                    if (alreadyInCat + 1 > maxForCat) return false;
+                }
+
+                var minSecShare = Math.Clamp(role.MinSecondaryShare, 0.0, 0.95);
+                if (minSecShare > 0.0 && role.SecondaryCategories.Count > 0 && !role.SecondaryCategories.Contains(uiCat))
+                {
+                    var reservedSecondary = (int)Math.Ceiling(primaryMaterialsRetainer.EffectiveCapacity * minSecShare);
+                    var currentSecondary = allSlots.Count(s =>
+                        string.Equals(placements[s.SlotKey].TargetContainerId, primaryId, StringComparison.Ordinal)
+                        && role.SecondaryCategories.Contains(NormalizeCategory(metadataById.GetValueOrDefault(s.Item.ItemId)?.UiCategoryName)));
+                    var remainingFreeAfter = primaryMaterialsRetainer.EffectiveCapacity - (plannedSlotsUsed[primaryId] + 1);
+                    if (remainingFreeAfter < Math.Max(0, reservedSecondary - currentSecondary)) return false;
+                }
+
+                return true;
+            }
+
             void TryMoveMaterialBatch(List<(SlotEntry Slot, ItemMetadata Meta, string KindKey)> batch)
             {
-                var remainingMembers = batch.Where(m => !movedKeys.Contains(m.Slot.SlotKey)).ToList();
+                var remainingMembers = batch
+                    .Where(m => !movedKeys.Contains(m.Slot.SlotKey) && PrimaryAllowsCategory(m.Meta))
+                    .ToList();
                 if (remainingMembers.Count == 0) return;
 
                 var hasUniqueConflict = remainingMembers.Any(m => m.Meta.IsUnique && plannedUniqueItemIds[primaryId].Contains(m.Slot.Item.ItemId));
@@ -1970,6 +2019,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
                 foreach (var member in remainingMembers)
                 {
+                    if (!PrimaryAllowsCategory(member.Meta)) continue;
                     MoveSingleMaterial(member);
                 }
             }
@@ -1997,6 +2047,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             foreach (var member in outsideMaterials.Where(x => !movedKeys.Contains(x.Slot.SlotKey)))
             {
                 if (!HasRegularSpace(primaryId, member.Meta, member.Slot.Item.ItemId)) break;
+                if (!PrimaryAllowsCategory(member.Meta)) continue;
                 MoveSingleMaterial(member);
             }
         }

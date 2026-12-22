@@ -1,3 +1,4 @@
+// plan manager.cs
 using System.Security.Cryptography;
 using System.Text;
 using RetainerMaid.Core.Disposition;
@@ -28,7 +29,7 @@ public sealed class CalculatedExecutionPlan
 /// <summary>
 /// Manages the separately calculated execution plan derived from the current Planner state.
 /// Automatically invalidates any previously calculated execution plan whenever the Planner
-/// layout or underlying inventory snapshot changes, ensuring no execution mode accepts a stale plan.
+/// layout, constraints, or underlying inventory snapshot change.
 /// </summary>
 public sealed class ExecutionPlanManager
 {
@@ -65,34 +66,27 @@ public sealed class ExecutionPlanManager
 
     public bool IsFresh => Status == ExecutionPlanStatus.Fresh;
 
-    /// <summary>
-    /// Returns the calculated execution plan ONLY when it matches the current Planner state;
-    /// returns null when not yet calculated or invalidated.
-    /// </summary>
     public CalculatedExecutionPlan? FreshPlan => IsFresh ? _calculatedPlan : null;
 
     public string? InvalidationReason => Status == ExecutionPlanStatus.Invalidated ? _invalidationReason : null;
 
-    /// <summary>
-    /// Updates the tracked Planner fingerprint. If a previously calculated execution plan no longer
-    /// matches the Planner state, it is invalidated and discarded.
-    /// Returns true if a fresh execution plan was just invalidated.
-    /// </summary>
     public bool NotifyPlannerState(
         CharacterInventoryState? state,
         ReorganizationPlan? plannerPlan,
-        string? reason = null)
+        string? reason = null,
+        IReadOnlySet<string>? protectedSlotKeys = null,
+        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null)
     {
-        var newFingerprint = ComputePlannerFingerprint(state, plannerPlan);
+        var newFingerprint = ComputePlannerFingerprint(state, plannerPlan, protectedSlotKeys, excludedContainerItems);
+        var hadFingerprint = !string.IsNullOrEmpty(_currentPlannerFingerprint);
+        var plannerChanged = hadFingerprint
+            && !string.Equals(_currentPlannerFingerprint, newFingerprint, StringComparison.Ordinal);
+        var hadPlan = _calculatedPlan is not null;
         _currentPlannerFingerprint = newFingerprint;
 
-        if (_calculatedPlan is null)
-        {
-            return false;
-        }
-
-        if (string.IsNullOrEmpty(newFingerprint)
-            || !string.Equals(_calculatedPlan.PlannerFingerprint, newFingerprint, StringComparison.Ordinal))
+        if (hadPlan
+            && (string.IsNullOrEmpty(newFingerprint)
+                || !string.Equals(_calculatedPlan!.PlannerFingerprint, newFingerprint, StringComparison.Ordinal)))
         {
             _calculatedPlan = null;
             _wasInvalidated = true;
@@ -100,24 +94,38 @@ public sealed class ExecutionPlanManager
             return true;
         }
 
+        if (plannerChanged)
+        {
+            _calculatedPlan = null;
+            _wasInvalidated = true;
+            _invalidationReason = reason ?? "Planner changed. Execution was reset; open the plan to calculate a new execution plan.";
+            return true;
+        }
+
         return false;
     }
 
-    /// <summary>
-    /// Recalculates a fresh execution plan completely from scratch (MoveGraph + PlanValidation + MacroSteps)
-    /// based on the current Planner layout and inventory snapshot.
-    /// </summary>
     public CalculatedExecutionPlan? CalculateFromScratch(
         CharacterInventoryState? state,
         ReorganizationPlan? plannerPlan,
         IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IMetadataService metadataService,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null)
     {
         ArgumentNullException.ThrowIfNull(dispositions);
         ArgumentNullException.ThrowIfNull(metadataService);
 
-        _currentPlannerFingerprint = ComputePlannerFingerprint(state, plannerPlan);
+        var protectedSlotKeys = plannerPlan?.Layout.Placements
+            .Where(p => p.IsProtected)
+            .Select(p => OwnershipAssessment.MakeSlotKey(
+                p.OriginalStack.ContainerId,
+                p.OriginalStack.SubContainerKey,
+                p.OriginalStack.SlotIndex))
+            .ToHashSet(StringComparer.Ordinal)
+            ?? new HashSet<string>(StringComparer.Ordinal);
+
+        _currentPlannerFingerprint = ComputePlannerFingerprint(state, plannerPlan, protectedSlotKeys, excludedContainerItems);
 
         if (state is null
             || state.CharacterContentId == 0
@@ -130,16 +138,7 @@ public sealed class ExecutionPlanManager
             return null;
         }
 
-        // Compute a straight-path execution plan directly from current container contents to the
-        // planner's desired container contents so items already in the right place are never moved.
         var desiredQuantities = ExecutionPlanReconciler.ComputeDesiredQuantities(state, plannerPlan);
-        var protectedSlotKeys = plannerPlan.Layout.Placements
-            .Where(p => p.IsProtected)
-            .Select(p => OwnershipAssessment.MakeSlotKey(
-                p.OriginalStack.ContainerId,
-                p.OriginalStack.SubContainerKey,
-                p.OriginalStack.SlotIndex))
-            .ToHashSet(StringComparer.Ordinal);
 
         var (straightLayout, moveGraph) = ExecutionPlanReconciler.BuildStraightPath(
             state,
@@ -147,22 +146,27 @@ public sealed class ExecutionPlanManager
             protectedSlotKeys,
             metadataService,
             nowUtc,
+            excludedContainerItems: excludedContainerItems,
             moveGraphService: _moveGraphService);
 
         var effectiveLayout = straightLayout ?? plannerPlan.Layout;
-        var validation = _planValidator.Validate(state, effectiveLayout, moveGraph, dispositions, metadataService);
+        var effectiveMoveGraph = moveGraph;
+        var validation = _planValidator.Validate(state, effectiveLayout, effectiveMoveGraph, dispositions, metadataService);
+
+        var macroSteps = effectiveMoveGraph.Operations.Count == 0
+            ? []
+            : ExecutionPlanMacroStepsService.BuildSteps(state, effectiveMoveGraph);
 
         var freshReorgPlan = new ReorganizationPlan
         {
             Layout = effectiveLayout,
-            MoveGraph = moveGraph,
+            MoveGraph = effectiveMoveGraph,
             Validation = validation,
             UnassignedStackCount = plannerPlan.UnassignedStackCount,
             DecisionLimboSlotKeys = plannerPlan.DecisionLimboSlotKeys,
             NonMainContainerIds = plannerPlan.NonMainContainerIds,
+            SpaceBudget = PlanSpaceGuard.BuildSpaceBudget(state, effectiveLayout, effectiveMoveGraph),
         };
-
-        var macroSteps = ExecutionPlanMacroStepsService.BuildSteps(state, moveGraph);
 
         _calculatedPlan = new CalculatedExecutionPlan
         {
@@ -196,7 +200,11 @@ public sealed class ExecutionPlanManager
         _invalidationReason = null;
     }
 
-    public static string? ComputePlannerFingerprint(CharacterInventoryState? state, ReorganizationPlan? plannerPlan)
+    public static string? ComputePlannerFingerprint(
+        CharacterInventoryState? state,
+        ReorganizationPlan? plannerPlan,
+        IReadOnlySet<string>? protectedSlotKeys = null,
+        IReadOnlySet<(string ContainerId, uint ItemId, string IdentityKey)>? excludedContainerItems = null)
     {
         if (state is null || state.CharacterContentId == 0 || plannerPlan is null)
         {
@@ -215,6 +223,25 @@ public sealed class ExecutionPlanManager
         foreach (var nonMain in plannerPlan.NonMainContainerIds.OrderBy(k => k, StringComparer.Ordinal))
         {
             sb.Append("nonmain:").Append(nonMain).Append('\n');
+        }
+
+        if (protectedSlotKeys is not null)
+        {
+            foreach (var slotKey in protectedSlotKeys.OrderBy(k => k, StringComparer.Ordinal))
+            {
+                sb.Append("protected:").Append(slotKey).Append('\n');
+            }
+        }
+
+        if (excludedContainerItems is not null)
+        {
+            foreach (var (cid, itemId, idKey) in excludedContainerItems
+                         .OrderBy(x => x.ContainerId, StringComparer.Ordinal)
+                         .ThenBy(x => x.ItemId)
+                         .ThenBy(x => x.IdentityKey, StringComparer.Ordinal))
+            {
+                sb.Append("excluded:").Append(cid).Append('|').Append(itemId).Append('|').Append(idKey).Append('\n');
+            }
         }
 
         foreach (var c in state.Containers

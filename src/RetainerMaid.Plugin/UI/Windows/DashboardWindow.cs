@@ -130,7 +130,7 @@ public sealed class DashboardWindow
         ImGui.TextColored(p.TextPrimary, "Storage dashboard");
         ImGui.SameLine(0, 10f * s.Scale);
         ImGui.TextColored(p.TextMuted, $"{state.CharacterName} @ {state.HomeWorld}");
-        var hasCritical = _plan is not null && (!_plan.Validation.IsValid || !_plan.MoveGraph.IsFeasible);
+        var hasCritical = _plan is not null && _plan.SpaceBudget is { IsFeasible: false };
         if (hasCritical || metrics.StaleContainers > 0 || metrics.UnavailableWithItems > 0 || _ambiguousOverrideCount > 0)
         {
             ImGui.Spacing();
@@ -194,12 +194,12 @@ public sealed class DashboardWindow
             ? "Welcome back!"
             : $"Welcome back, {state.CharacterName}!";
 
-        if (plan is not null && (!plan.Validation.IsValid || !plan.MoveGraph.IsFeasible))
+        if (plan is not null && plan.SpaceBudget is { IsFeasible: false })
         {
             return (
                 MaidMascotExpression.Surprised,
-                $"{greetPrefix} Blocking plan conflicts require resolution.",
-                plan.Validation.Errors.FirstOrDefault() ?? plan.MoveGraph.InfeasibilityReason ?? "Review the Organizer to resolve capacity or staging conflicts.",
+                $"{greetPrefix} Blocking layout conflicts require resolution.",
+                plan.SpaceBudget.Issues.FirstOrDefault() ?? "Review the Organizer to resolve layout capacity conflicts.",
                 MaidColors.StatusError);
         }
 
