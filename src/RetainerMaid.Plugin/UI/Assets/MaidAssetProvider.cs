@@ -18,6 +18,8 @@ public sealed class MaidAssetProvider : IDisposable
     private readonly ConcurrentDictionary<(uint IconId, bool IsHq), ISharedImmediateTexture> _itemIconCache = new();
     private readonly Dictionary<MaidMascotExpression, ISharedImmediateTexture?> _fileMascotCache = new();
     private readonly Dictionary<MaidMascotExpression, IDalamudTextureWrap?> _generatedMascotCache = new();
+    private ISharedImmediateTexture? _fileFullbody;
+    private bool _fileFullbodyChecked;
     private bool _disposed;
 
     public MaidAssetProvider(ITextureProvider? textureProvider = null, string? assetsRootPath = null)
@@ -103,6 +105,38 @@ public sealed class MaidAssetProvider : IDisposable
 
             wrap = generated;
             return wrap is not null;
+        }
+        catch
+        {
+            wrap = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to load the optional full-body maid PNG from UI/Assets/Mascot/maid_fullbody.png.
+    /// Returns false cleanly when the file or texture provider is unavailable.
+    /// </summary>
+    public bool TryGetFullbodySprite(out IDalamudTextureWrap? wrap)
+    {
+        wrap = null;
+        if (_disposed || _textureProvider is null || string.IsNullOrWhiteSpace(_assetsRootPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!_fileFullbodyChecked)
+            {
+                _fileFullbodyChecked = true;
+                var candidatePath = Path.Combine(_assetsRootPath, "Mascot", "maid_fullbody.png");
+                _fileFullbody = File.Exists(candidatePath)
+                    ? _textureProvider.GetFromFile(candidatePath)
+                    : null;
+            }
+
+            return _fileFullbody is not null && _fileFullbody.TryGetWrap(out wrap, out _) && wrap is not null;
         }
         catch
         {
@@ -284,6 +318,7 @@ public sealed class MaidAssetProvider : IDisposable
         }
         _generatedMascotCache.Clear();
         _fileMascotCache.Clear();
+        _fileFullbody = null;
         _itemIconCache.Clear();
     }
 }

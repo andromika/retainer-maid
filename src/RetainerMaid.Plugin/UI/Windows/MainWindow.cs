@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Planning;
+using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Components;
 using RetainerMaid.Plugin.UI.Theme;
 
@@ -18,6 +19,7 @@ namespace RetainerMaid.Plugin.UI.Windows;
 public sealed class MainWindow : Window
 {
     private readonly ThemeManager _themeManager;
+    private readonly MaidAssetProvider _assets;
     private readonly OrganizerState _organizerState;
     private readonly DashboardWindow _dashboardView;
     private readonly OrganizerWindow _organizerView;
@@ -40,6 +42,7 @@ public sealed class MainWindow : Window
 
     public MainWindow(
         ThemeManager themeManager,
+        MaidAssetProvider assets,
         OrganizerState organizerState,
         DashboardWindow dashboardView,
         OrganizerWindow organizerView,
@@ -53,6 +56,7 @@ public sealed class MainWindow : Window
         : base("MAID'S INVENTORY — Personal Storage Management###RetainerMaidMain")
     {
         _themeManager = themeManager;
+        _assets = assets;
         _organizerState = organizerState;
         _dashboardView = dashboardView;
         _organizerView = organizerView;
@@ -174,6 +178,8 @@ public sealed class MainWindow : Window
                 if (body)
                 {
                     using (var sideBg = ImRaii.PushColor(ImGuiCol.ChildBg, theme.Palette.SidebarBg))
+                    using (var sidePad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(0f, s.WindowPadding.Y)))
+                    using (var sideSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(s.ItemSpacing.X, MathF.Max(2f, s.ItemSpacing.Y * 0.5f))))
                     using (var sidebar = ImRaii.Child("##MaidSidebar", new Vector2(sidebarWidth, 0), true))
                     {
                         if (sidebar)
@@ -314,6 +320,25 @@ public sealed class MainWindow : Window
             {
                 theme.Settings.SidebarCollapsed = !theme.Settings.SidebarCollapsed;
                 _onPersistSettings();
+            }
+        }
+
+        if (!isCollapsed && theme.ShowSidebarMascot && _assets.TryGetFullbodySprite(out var fullbody) && fullbody is not null)
+        {
+            var s = theme.Style;
+            var avail = ImGui.GetContentRegionAvail();
+            if (avail.X > 20f && avail.Y > 60f * s.Scale)
+            {
+                var ratio = (float)fullbody.Width / MathF.Max(1, fullbody.Height);
+                var maxHeight = avail.Y - (6f * s.Scale);
+                var maxWidth = avail.X - (8f * s.Scale);
+                var height = MathF.Min(maxHeight, maxWidth / ratio);
+                var width = height * ratio;
+                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (avail.X - width) * 0.5f));
+                using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, theme.SidebarMascotOpacity))
+                {
+                    ImGui.Image(fullbody.Handle, new Vector2(width, height));
+                }
             }
         }
 

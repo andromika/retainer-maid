@@ -321,7 +321,8 @@ public static class InventoryItemCell
                     cell.Disposition,
                     cell.DisplayQuantity,
                     signerName,
-                    cell.IsLocked);
+                    cell.IsLocked,
+                    cell.Supercategory);
             }
 
             if (!organizerState.IsDragActive)

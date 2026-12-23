@@ -43,9 +43,19 @@ public sealed class MaidThemeSettings
 
     public MaidUiDensity Density { get; set; } = MaidUiDensity.Comfortable;
     public bool ShowMascot { get; set; } = true;
+    public bool ShowSidebarMascot { get; set; } = true;
+
+    private float _sidebarMascotOpacity = 0.85f;
+    public float SidebarMascotOpacity
+    {
+        get => _sidebarMascotOpacity;
+        set => _sidebarMascotOpacity = Math.Clamp(value, 0.05f, 1.00f);
+    }
+
     public bool ShowDecorativeElements { get; set; } = true;
     public bool SidebarCollapsed { get; set; }
     public bool ShowReadOnlyContainersInOrganizer { get; set; } = true;
+    public bool ShowAdvancedTooltip { get; set; }
 }
 
 /// <summary>

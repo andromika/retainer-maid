@@ -18,6 +18,9 @@ public sealed class MaidTheme
 
     public bool ShowDecorations => Settings.ShowDecorativeElements;
     public bool ShowMascot => Settings.ShowMascot;
+    public bool ShowSidebarMascot => Settings.ShowSidebarMascot;
+    public float SidebarMascotOpacity => Settings.SidebarMascotOpacity;
+    public bool ShowAdvancedTooltip => Settings.ShowAdvancedTooltip;
 
     /// <summary>
     /// Returns color, compact symbol, and explicit label so freshness is never communicated by color alone.
