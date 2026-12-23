@@ -83,3 +83,24 @@ public interface IRuleEvaluator
     bool CanBeDisabled { get; }
     RuleEvaluation? Evaluate(ItemEvaluationContext context);
 }
+
+public static class RuleDisplayNames
+{
+    public static string Format(string ruleId) => ruleId switch
+    {
+        "p0.protected" => "Protected & Safety",
+        "p1.immediately_useful" => "Immediately Useful",
+        "p2.active_goals" => "Active Goals",
+        "p3.ownership_redundancy" => "Ownership & Duplicates",
+        "p4.storage_optimization" => "Storage Optimization",
+        "p5.marketable_now" => "Market Board Candidates",
+        "p6.commodities" => "Commodities & Bulk Materials",
+        "p7.npc_trash" => "NPC Vendor Candidates",
+        "p8.short_term" => "Short-Term Storage",
+        "p9.long_term" => "Long-Term Storage",
+        "p10.unknown" => "Unknown / Needs Review",
+        "user.custom_tag" => "User Tag",
+        _ when ruleId.StartsWith("custom.", StringComparison.Ordinal) => "Custom Rule",
+        _ => ruleId,
+    };
+}
