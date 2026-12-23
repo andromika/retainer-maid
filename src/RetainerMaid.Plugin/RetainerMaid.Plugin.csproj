@@ -7,10 +7,26 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IconUrl>https://i.imgur.com/qLCLJs2.png</IconUrl>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <!-- Set -p:EnableAutomation=false to build a 100% automation-free Dalamud-compliant plugin binary -->
+    <EnableAutomation Condition="'$(EnableAutomation)' == ''">true</EnableAutomation>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(EnableAutomation)' == 'true'">
+    <DefineConstants>$(DefineConstants);AUTOMATION_ENABLED</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\RetainerMaid.Core\RetainerMaid.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(EnableAutomation)' == 'true'">
+    <ProjectReference Include="..\RetainerMaid.Automation\RetainerMaid.Automation.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(EnableAutomation)' != 'true'">
+    <Compile Remove="Automation\DalamudMovementAdapter.cs" />
+    <Compile Remove="Automation\DalamudVendorAdapter.cs" />
+    <Compile Remove="Automation\PluginAutomationModule.cs" />
   </ItemGroup>
 
   <ItemGroup>

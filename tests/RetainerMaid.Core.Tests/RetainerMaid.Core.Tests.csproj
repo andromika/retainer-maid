@@ -19,5 +19,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\RetainerMaid.Core\RetainerMaid.Core.csproj" />
+    <ProjectReference Include="..\..\src\RetainerMaid.Automation\RetainerMaid.Automation.csproj" />
   </ItemGroup>
 </Project>

@@ -6,6 +6,7 @@ using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Planning;
+using RetainerMaid.Plugin.Automation;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Components;
 using RetainerMaid.Plugin.UI.Theme;
@@ -29,7 +30,7 @@ public sealed class ExecutionWindow
     private readonly ThemeManager _themeManager;
     private readonly MaidAssetProvider _assets;
     private readonly IMetadataService _metadataService;
-    private readonly AutomatedExecutionSettings _automatedSettings;
+    private readonly IAutomationService _automation;
 
     // Execution plan calculation callback
     private readonly Action _onCalculateExecutionPlan;
@@ -73,15 +74,7 @@ public sealed class ExecutionWindow
     private bool _guidedFeedbackIsError;
 
     // Automated state
-    private AutomatedExecutionState _autoState = AutomatedExecutionState.Idle;
-    private bool _autoHighlightEnabled = true;
-    private ExecutionRunRecord? _autoRun;
-    private IReadOnlyList<ExecutionMacroStep> _autoMacroSteps = [];
-    private string _autoStatusMessage = "Idle.";
-    private ulong? _autoWaitingRetainerId;
-    private int _autoCurrentPass = 1;
-    private int _autoDeferredCount;
-    private int _autoSkippedCount;
+    private AutomatedViewSnapshot _autoSnapshot = AutomatedViewSnapshot.Idle;
     private ReconciliationReport? _autoReconciliation;
     private ExecutionCompletionReport? _completionReport;
     private IReadOnlyList<string> _containersNeedingRefresh = [];
@@ -90,7 +83,7 @@ public sealed class ExecutionWindow
         ThemeManager themeManager,
         MaidAssetProvider assets,
         IMetadataService metadataService,
-        AutomatedExecutionSettings automatedSettings,
+        IAutomationService automation,
         Action onCalculateExecutionPlan,
         Action onLoadDryRun,
         Action onStartGuided,
@@ -110,7 +103,7 @@ public sealed class ExecutionWindow
         _themeManager = themeManager;
         _assets = assets;
         _metadataService = metadataService;
-        _automatedSettings = automatedSettings;
+        _automation = automation;
         _onCalculateExecutionPlan = onCalculateExecutionPlan;
         _onLoadDryRun = onLoadDryRun;
         _onStartGuided = onStartGuided;
@@ -131,12 +124,12 @@ public sealed class ExecutionWindow
     public ExecutionWorkOrderMode SelectedMode
     {
         get => _selectedMode;
-        set => _selectedMode = value;
+        set => _selectedMode = value == ExecutionWorkOrderMode.Automated && !_automation.IsEnabled
+            ? ExecutionWorkOrderMode.Guided
+            : value;
     }
 
-    public bool IsAutomatedRunning => _autoState is AutomatedExecutionState.Running
-        or AutomatedExecutionState.WaitingForRetainer
-        or AutomatedExecutionState.WaitingForAck;
+    public bool IsAutomatedRunning => _automation.IsEnabled && _autoSnapshot.IsRunning;
 
     public void SetPlanLocked(bool isLocked)
     {
@@ -197,39 +190,24 @@ public sealed class ExecutionWindow
     public void UpdateAutomatedView(
         CharacterInventoryState? state,
         ReorganizationPlan? plan,
-        AutomatedExecutionState machineState,
-        ExecutionRunRecord? run,
-        string statusMessage,
-        ulong? waitingRetainerId,
-        ReconciliationReport? reconciliation = null,
-        IReadOnlyList<ExecutionMacroStep>? macroSteps = null,
-        int deferredCount = 0,
-        int skippedCount = 0,
-        int currentPass = 1,
-        bool highlightEnabled = true)
+        AutomatedViewSnapshot snapshot)
     {
         _state = state;
         _plan = plan;
-        _autoState = machineState;
-        _autoHighlightEnabled = highlightEnabled;
-        _autoRun = run;
-        _autoStatusMessage = statusMessage;
-        _autoWaitingRetainerId = waitingRetainerId;
-        if (macroSteps is not null)
+        _autoSnapshot = snapshot;
+        if (snapshot.Reconciliation is not null)
         {
-            _autoMacroSteps = macroSteps;
-        }
-        _autoDeferredCount = deferredCount;
-        _autoSkippedCount = skippedCount;
-        _autoCurrentPass = currentPass;
-        if (reconciliation is not null)
-        {
-            _autoReconciliation = reconciliation;
+            _autoReconciliation = snapshot.Reconciliation;
         }
     }
 
     public void Draw()
     {
+        if (!_automation.IsEnabled && _selectedMode == ExecutionWorkOrderMode.Automated)
+        {
+            _selectedMode = ExecutionWorkOrderMode.Guided;
+        }
+
         var theme = _themeManager.Current;
         var p = theme.Palette;
         var s = theme.Style;
@@ -317,11 +295,14 @@ public sealed class ExecutionWindow
         {
             _selectedMode = ExecutionWorkOrderMode.Guided;
         }
-        ImGui.SameLine(0, 6f * s.Scale);
 
-        if (DrawModeButton("AUTOMATED MODE", _selectedMode == ExecutionWorkOrderMode.Automated, theme))
+        if (_automation.IsEnabled)
         {
-            _selectedMode = ExecutionWorkOrderMode.Automated;
+            ImGui.SameLine(0, 6f * s.Scale);
+            if (DrawModeButton("AUTOMATED MODE", _selectedMode == ExecutionWorkOrderMode.Automated, theme))
+            {
+                _selectedMode = ExecutionWorkOrderMode.Automated;
+            }
         }
 
         // Prominent Abort / Emergency Stop always visible in header
@@ -345,7 +326,7 @@ public sealed class ExecutionWindow
 
     private void TriggerActiveEmergencyStop()
     {
-        if (IsAutomatedRunning || _autoState == AutomatedExecutionState.Paused)
+        if (_autoSnapshot.IsRunningOrPaused)
         {
             _onEmergencyStopAutomated();
         }
@@ -752,7 +733,7 @@ public sealed class ExecutionWindow
                 containerNames,
                 playerId,
                 theme,
-                onExecute: isDone || session.IsFinished ? null : _onExecuteGuidedOperation);
+                onExecute: !isDone && !session.IsFinished ? _onExecuteGuidedOperation : null);
         }
 
         ImGui.Spacing();
@@ -988,18 +969,16 @@ public sealed class ExecutionWindow
     {
         var p = theme.Palette;
         var s = theme.Style;
+        var snap = _autoSnapshot;
+        var autoState = snap.State;
+        var autoRun = snap.Run;
+
         ImGui.TextColored(
             MaidColors.StatusReview,
             "AUTOMATED MODE — Executes the Execution Plan Steps one verified operation at a time with unique-item guards and non-halting deferral/recovery.");
 
-        var optIn = _automatedSettings.EnableAutomatedMode;
-        if (ImGui.Checkbox("Enable Automated Movement Execution (I have reviewed the Diff and Dry Run)", ref optIn))
-        {
-            _automatedSettings.EnableAutomatedMode = optIn;
-        }
-
         var execPlan = ActiveExecutionPlan;
-        var canStart = _automatedSettings.EnableAutomatedMode
+        var canStart = _automation.IsEnabled
             && !IsAutomatedRunning
             && HasFreshExecutionPlan
             && execPlan is { IsComplete: true }
@@ -1016,7 +995,7 @@ public sealed class ExecutionWindow
         }
 
         ImGui.SameLine();
-        using (ImRaii.Disabled(_autoState != AutomatedExecutionState.Paused))
+        using (ImRaii.Disabled(autoState != AutomatedViewState.Paused))
         {
             if (MaidButton.Secondary("Resume Paused Work Order", theme))
             {
@@ -1027,14 +1006,14 @@ public sealed class ExecutionWindow
         ImGui.SameLine();
         if (MaidButton.Secondary(
             FontAwesomeIcon.Highlighter,
-            _autoHighlightEnabled ? "Highlighter: ON" : "Highlighter: OFF",
+            snap.HighlightEnabled ? "Highlighter: ON" : "Highlighter: OFF",
             theme,
             id: "autoToggleHighlight"))
         {
             _onToggleAutomatedHighlight();
         }
 
-        if (_autoRun is not null && _autoState is AutomatedExecutionState.HaltedUncertain or AutomatedExecutionState.HaltedError or AutomatedExecutionState.Paused)
+        if (autoRun is not null && autoState is AutomatedViewState.HaltedUncertain or AutomatedViewState.HaltedError or AutomatedViewState.Paused)
         {
             ImGui.SameLine();
             if (MaidButton.Neutral("Reconcile Against Live Inventory", theme))
@@ -1043,22 +1022,22 @@ public sealed class ExecutionWindow
             }
         }
 
-        var statusSem = _autoState switch
+        var statusSem = autoState switch
         {
-            AutomatedExecutionState.Completed => MaidSemanticStatus.Successful,
-            AutomatedExecutionState.Running or AutomatedExecutionState.WaitingForAck or AutomatedExecutionState.WaitingForRetainer => MaidSemanticStatus.Pending,
-            AutomatedExecutionState.Paused => MaidSemanticStatus.RequiresReview,
-            AutomatedExecutionState.EmergencyStopped or AutomatedExecutionState.HaltedError or AutomatedExecutionState.HaltedUncertain => MaidSemanticStatus.Error,
+            AutomatedViewState.Completed => MaidSemanticStatus.Successful,
+            AutomatedViewState.Running or AutomatedViewState.WaitingForAck or AutomatedViewState.WaitingForRetainer => MaidSemanticStatus.Pending,
+            AutomatedViewState.Paused => MaidSemanticStatus.RequiresReview,
+            AutomatedViewState.EmergencyStopped or AutomatedViewState.HaltedError or AutomatedViewState.HaltedUncertain => MaidSemanticStatus.Error,
             _ => MaidSemanticStatus.Unknown,
         };
 
         ImGui.SameLine();
-        StatusIndicator.DrawInline(statusSem, $"{_autoState}: {_autoStatusMessage}");
+        StatusIndicator.DrawInline(statusSem, $"{autoState}: {snap.StatusMessage}");
 
-        if (_autoWaitingRetainerId.HasValue)
+        if (snap.WaitingRetainerId.HasValue)
         {
-            var retName = _state?.Containers.FirstOrDefault(c => c.Snapshot.RetainerId == _autoWaitingRetainerId.Value)?.Snapshot.DisplayName
-                ?? $"Retainer {_autoWaitingRetainerId.Value}";
+            var retName = _state?.Containers.FirstOrDefault(c => c.Snapshot.RetainerId == snap.WaitingRetainerId.Value)?.Snapshot.DisplayName
+                ?? $"Retainer {snap.WaitingRetainerId.Value}";
             MaidIcon.DrawInline(
                 FontAwesomeIcon.Hourglass,
                 MaidColors.StatusCached,
@@ -1071,7 +1050,7 @@ public sealed class ExecutionWindow
             DrawCompletionReportCard(_completionReport, theme);
         }
 
-        if (_autoRun is null)
+        if (autoRun is null)
         {
             ImGui.Spacing();
             DrawPreviewMacroStepsIfAvailable(theme);
@@ -1085,13 +1064,13 @@ public sealed class ExecutionWindow
             .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
             ?.ContainerId ?? "player:inventory";
 
-        var entriesByOpId = _autoRun.Entries.ToDictionary(e => e.OperationId, StringComparer.Ordinal);
-        var completed = _autoRun.Entries.Count(e => e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled);
-        var current = _autoRun.Entries
+        var entriesByOpId = autoRun.Entries.ToDictionary(e => e.OperationId, StringComparer.Ordinal);
+        var completed = autoRun.Entries.Count(e => e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled);
+        var current = autoRun.Entries
             .OrderBy(e => e.SequenceOrder)
             .FirstOrDefault(e => e.Status is OperationJournalStatus.Pending or OperationJournalStatus.VerifiedBefore or OperationJournalStatus.Executed);
 
-        var macroSteps = _autoMacroSteps;
+        var macroSteps = snap.MacroSteps;
         if (macroSteps.Count == 0 && _calculatedPlan is not null)
         {
             macroSteps = _calculatedPlan.MacroSteps;
@@ -1102,31 +1081,31 @@ public sealed class ExecutionWindow
             && e.Status is OperationJournalStatus.VerifiedAfter or OperationJournalStatus.Skipped or OperationJournalStatus.Reconciled));
 
         ImGui.Spacing();
-        var progressSuffix = (_autoDeferredCount > 0 || _autoSkippedCount > 0)
-            ? $"   ·   Deferred {_autoDeferredCount}   ·   Skipped {_autoSkippedCount}"
+        var progressSuffix = (snap.DeferredCount > 0 || snap.SkippedCount > 0)
+            ? $"   ·   Deferred {snap.DeferredCount}   ·   Skipped {snap.SkippedCount}"
             : string.Empty;
-        var passPrefix = _autoCurrentPass > 1 ? $"Pass {_autoCurrentPass}   ·   " : string.Empty;
+        var passPrefix = snap.CurrentPass > 1 ? $"Pass {snap.CurrentPass}   ·   " : string.Empty;
         MaidProgressBar.DrawOperationProgress(
             completed,
-            _autoRun.Entries.Count,
+            autoRun.Entries.Count,
             theme,
-            $"{passPrefix}Steps {completedSteps}/{macroSteps.Count}   ·   Ops {completed}/{_autoRun.Entries.Count}{progressSuffix}");
+            $"{passPrefix}Steps {completedSteps}/{macroSteps.Count}   ·   Ops {completed}/{autoRun.Entries.Count}{progressSuffix}");
 
         ImGui.Spacing();
         OperationTimeline.DrawCurrentOperationCard(
             current,
             completed,
-            _autoRun.Entries.Count,
+            autoRun.Entries.Count,
             containerNames,
             _metadataService,
             _assets,
             theme,
-            $"AUTOMATED • {_autoState}",
-            preconditionsOk: _autoState is not (AutomatedExecutionState.HaltedError or AutomatedExecutionState.HaltedUncertain),
-            sourceVerified: _autoState is AutomatedExecutionState.Running or AutomatedExecutionState.WaitingForAck or AutomatedExecutionState.Completed,
-            retainerConfirmed: !_autoWaitingRetainerId.HasValue,
-            operationIssued: _autoState is AutomatedExecutionState.WaitingForAck or AutomatedExecutionState.Completed,
-            postVerified: _autoState == AutomatedExecutionState.Completed);
+            $"AUTOMATED • {autoState}",
+            preconditionsOk: autoState is not (AutomatedViewState.HaltedError or AutomatedViewState.HaltedUncertain),
+            sourceVerified: autoState is AutomatedViewState.Running or AutomatedViewState.WaitingForAck or AutomatedViewState.Completed,
+            retainerConfirmed: !snap.WaitingRetainerId.HasValue,
+            operationIssued: autoState is AutomatedViewState.WaitingForAck or AutomatedViewState.Completed,
+            postVerified: autoState == AutomatedViewState.Completed);
 
         DrawReconciliationSummary(_autoReconciliation, theme);
 
@@ -1172,9 +1151,9 @@ public sealed class ExecutionWindow
             }
         }
 
-        if (ImGui.TreeNode($"Operation Journal ({_autoRun.Entries.Count} ops)##AutoJournalTree"))
+        if (ImGui.TreeNode($"Operation Journal ({autoRun.Entries.Count} ops)##AutoJournalTree"))
         {
-            OperationTimeline.DrawJournalTimelineTable("##AutoTimelineTbl", _autoRun.Entries, containerNames, _metadataService, _assets, theme);
+            OperationTimeline.DrawJournalTimelineTable("##AutoTimelineTbl", autoRun.Entries, containerNames, _metadataService, _assets, theme);
             ImGui.TreePop();
         }
     }
