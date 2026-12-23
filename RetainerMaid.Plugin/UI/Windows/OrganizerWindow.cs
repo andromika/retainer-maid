@@ -53,7 +53,15 @@ public sealed class OrganizerWindow
     private readonly Action _onOpenOrganizationPreferences;
     private readonly Action _publishDraft;
     private readonly Func<bool> _isPlanLocked;
+    private readonly Func<IReadOnlyList<string>> _getPlanNames;
+    private readonly Action<string> _savePlan;
+    private readonly Action<string> _loadPlan;
+    private readonly Action<string> _exportPlan;
     private readonly PlannerWizardPanel _smartPlanner = new();
+
+    private string _planNameInput = "";
+    private string _selectedPlanName = "";
+    private bool _showPlansPopup;
     private bool _splitView;
     private bool _showReviewIssuesPane;
 
@@ -75,7 +83,11 @@ public sealed class OrganizerWindow
         OriginalInventoryWindow originalInventoryWindow,
         Action onOpenOrganizationPreferences,
         Action publishDraft,
-        Func<bool> isPlanLocked)
+        Func<bool> isPlanLocked,
+        Func<IReadOnlyList<string>> getPlanNames,
+        Action<string> savePlan,
+        Action<string> loadPlan,
+        Action<string> exportPlan)
     {
         _themeManager = themeManager;
         _assets = assets;
@@ -93,6 +105,10 @@ public sealed class OrganizerWindow
         _onOpenOrganizationPreferences = onOpenOrganizationPreferences;
         _publishDraft = publishDraft;
         _isPlanLocked = isPlanLocked;
+        _getPlanNames = getPlanNames;
+        _savePlan = savePlan;
+        _loadPlan = loadPlan;
+        _exportPlan = exportPlan;
     }
 
     public void OnLeavingPlanner() => _smartPlanner.OnLeavingPlanner(_organizerState);

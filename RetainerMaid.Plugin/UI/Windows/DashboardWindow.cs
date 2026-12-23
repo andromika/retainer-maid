@@ -445,14 +445,11 @@ public sealed class DashboardWindow
             ImGui.TextColored(p.TextPrimary, cat);
             var right = $"{items} items";
             var rw = ImGui.CalcTextSize(right).X;
+            ImGui.SameLine();
             var avail = ImGui.GetContentRegionAvail().X;
             if (avail > rw + 8f)
             {
-                ImGui.SameLine(ImGui.GetCursorPosX() + avail - rw);
-            }
-            else
-            {
-                ImGui.SameLine();
+                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + avail - rw);
             }
             ImGui.TextColored(p.AccentSecondary, right);
         }
