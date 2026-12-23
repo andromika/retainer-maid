@@ -15,7 +15,8 @@ namespace RetainerMaid.Plugin.UI.Components;
 
 /// <summary>
 /// Rich, legible Gothic Maid item tooltip presenting FFXIV icon, metadata, market price &amp; velocity,
-/// ownership evidence, protection/pin state, planned movement reason, and rule trace.
+/// ownership evidence, protection/pin state, and planned movement reason.
+/// Advanced view adds item ID, classification tags, and rule trace.
 /// </summary>
 public static class MaidTooltip
 {
@@ -34,7 +35,8 @@ public static class MaidTooltip
         DispositionDecision? disposition = null,
         int? consolidatedDisplayQuantity = null,
         string? signerName = null,
-        bool isGearsetLocked = false)
+        bool isGearsetLocked = false,
+        ItemSupercategory supercategory = ItemSupercategory.None)
     {
         using var tip = ImRaii.Tooltip();
         if (!tip.Alive)
@@ -63,13 +65,35 @@ public static class MaidTooltip
             var hqSuffix = item.IsHq ? " [HQ]" : string.Empty;
             ImGui.TextColored(rarityColor, $"{itemName}{hqSuffix}");
             var catName = !string.IsNullOrWhiteSpace(meta?.UiCategoryName) ? meta.UiCategoryName : "Uncategorized";
-            var qtyDetail = consolidatedDisplayQuantity.HasValue && consolidatedDisplayQuantity.Value != item.Quantity
-                ? $"Qty: {displayQty:N0} (merged from {item.Quantity:N0})"
-                : $"Qty: {item.Quantity:N0}";
-            ImGui.TextColored(p.TextSecondary, $"{catName}  •  {qtyDetail}  •  ID #{item.ItemId}");
+            var subCatName = ItemSupercategoryResolver.DisplayName(supercategory);
+            var categoryLine = !string.IsNullOrWhiteSpace(subCatName)
+                && !string.Equals(subCatName, catName, StringComparison.OrdinalIgnoreCase)
+                ? $"{catName}  •  {subCatName}"
+                : catName;
+            if (theme.ShowAdvancedTooltip)
+            {
+                categoryLine += $"  •  ID #{item.ItemId}";
+            }
+            ImGui.TextColored(p.TextSecondary, categoryLine);
         }
 
         MaidPanel.DrawLaceSeparator(theme);
+
+        // Metadata attributes (top area)
+        if (meta is not null)
+        {
+            var flags = new List<string>();
+            if (meta.ItemLevel > 0) flags.Add($"iLvl {meta.ItemLevel}");
+            if (meta.EquipLevel > 1) flags.Add($"Lv {meta.EquipLevel}");
+            if (meta.IsUnique) flags.Add("Unique");
+            if (meta.IsUntradable) flags.Add("Untradable");
+            if (meta.IsCraftingIngredient) flags.Add("Crafting Mat");
+            if (meta.IsArmoireEligible) flags.Add("Armoire Eligible");
+            if (flags.Count > 0)
+            {
+                ImGui.TextColored(p.TextMuted, string.Join("  |  ", flags));
+            }
+        }
 
         if (meta?.ItemId == CuratedArrangementRules.CeremonyInvitationItemId)
         {
@@ -160,27 +184,16 @@ public static class MaidTooltip
                 $"Ambiguous Override: {stackOverride.AmbiguityReason}");
         }
 
-        // Metadata attributes
-        if (meta is not null)
-        {
-            var flags = new List<string>();
-            if (meta.ItemLevel > 0) flags.Add($"iLvl {meta.ItemLevel}");
-            if (meta.EquipLevel > 1) flags.Add($"Lv {meta.EquipLevel}");
-            if (meta.IsUnique) flags.Add("Unique");
-            if (meta.IsUntradable) flags.Add("Untradable");
-            if (meta.IsCraftingIngredient) flags.Add("Crafting Mat");
-            if (meta.IsArmoireEligible) flags.Add("Armoire Eligible");
-            if (flags.Count > 0)
-            {
-                ImGui.TextColored(p.TextMuted, string.Join("  |  ", flags));
-            }
-        }
-
         // Market & Vendor intelligence
         ImGui.Spacing();
         var vendorUnit = meta?.VendorSellPrice ?? 0;
         var vendorTotal = (long)vendorUnit * displayQty;
-        ImGui.TextColored(p.TextSecondary, $"Vendor: {vendorUnit:N0}g each ({vendorTotal:N0}g total)");
+        DrawInlineSegments(
+            ("Vendor: ", p.TextSecondary),
+            ($"{vendorUnit:N0}g", MaidColors.Gold),
+            (" each (", p.TextSecondary),
+            ($"{vendorTotal:N0}g", MaidColors.Gold),
+            (" total)", p.TextSecondary));
 
         if (meta?.IsUntradable == true || priceEval?.Reliability == MarketDataReliability.NonTradable)
         {
@@ -192,19 +205,26 @@ public static class MaidTooltip
         }
         else if (priceEval?.Record is { } rec && rec.GetEstimatedUnitPrice(item.IsHq) is { } unitMarket)
         {
-            var scopeLabel = priceEval.Scope == MarketScope.HomeWorld ? "Home World" : "Data Center";
-            var relColor = priceEval.Reliability switch
-            {
-                MarketDataReliability.Fresh => MaidColors.StatusFresh,
-                MarketDataReliability.Cached => MaidColors.StatusCached,
-                _ => MaidColors.StatusStale,
-            };
-            var priceBasis = rec.AveragePurchasePrice3Days.HasValue
+            var scopeLabel = priceEval.Scope == MarketScope.HomeWorld ? "Home" : "Data Center";
+            var hasPurchaseAverage = rec.AveragePurchasePrice3Days.HasValue
                 || rec.AveragePurchasePrice3DaysNq.HasValue
-                || rec.AveragePurchasePrice3DaysHq.HasValue
-                ? "3d avg"
-                : "est";
-            ImGui.TextColored(relColor, $"Market ({scopeLabel}, {priceEval.Reliability}): {unitMarket:N0}g ({priceBasis})  •  Velocity: {rec.EffectiveVelocity:0.0}/day");
+                || rec.AveragePurchasePrice3DaysHq.HasValue;
+            var segments = new List<(string Text, Vector4? Color)>
+            {
+                ($"Market ({scopeLabel}): ", p.TextSecondary),
+                ($"{unitMarket:N0}g", MaidColors.Gold),
+                (" (", p.TextSecondary),
+            };
+            if (hasPurchaseAverage)
+            {
+                segments.Add(("3d avg)  •  ", p.TextSecondary));
+            }
+            else
+            {
+                segments.Add(("est)  •  ", p.TextSecondary));
+            }
+            segments.Add(($"{rec.EffectiveVelocity:0.0}/day", p.TextSecondary));
+            DrawInlineSegments(segments.ToArray());
         }
         else
         {
@@ -227,33 +247,50 @@ public static class MaidTooltip
             }
         }
 
-        // Classification tags, Disposition & Rule Trace
+        // Safety restrictions are always shown; tags and rule trace only in advanced view.
         if (disposition is not null)
         {
-            ImGui.Spacing();
-            var (dCol, dIcon, dLbl) = MaidTheme.DescribeDisposition(disposition.Action);
-            ImGui.TextColored(p.TextSecondary, "Disposition:");
-            ImGui.SameLine(0, 6f * s.Scale);
-            MaidIcon.DrawInline(dIcon, dCol, $"{dLbl} ({disposition.Confidence:P0} confidence)");
-            ImGui.TextColored(p.TextSecondary, disposition.Reason);
-
-            if (disposition.Classification.Tags.Count > 0)
-            {
-                ImGui.TextColored(p.AccentSecondary, $"Tags: {string.Join(", ", disposition.Classification.Tags)}");
-            }
-
             foreach (var safety in disposition.SafetyRestrictions)
             {
                 MaidIcon.DrawInline(FontAwesomeIcon.ShieldAlt, MaidColors.StatusReview, safety);
             }
 
-            if (disposition.Classification.Evaluations.Count > 0)
+            if (theme.ShowAdvancedTooltip)
             {
-                ImGui.TextColored(p.TextMuted, "Rule Trace:");
-                foreach (var rule in disposition.Classification.Evaluations.Take(4))
+                if (disposition.Classification.Tags.Count > 0)
                 {
-                    ImGui.TextColored(p.TextMuted, $"  [{rule.RuleId}] {rule.Explanation}");
+                    ImGui.TextColored(p.AccentSecondary, $"Tags: {string.Join(", ", disposition.Classification.Tags)}");
                 }
+
+                if (disposition.Classification.Evaluations.Count > 0)
+                {
+                    ImGui.TextColored(p.TextMuted, "Rule Trace:");
+                    foreach (var rule in disposition.Classification.Evaluations.Take(4))
+                    {
+                        ImGui.TextColored(p.TextMuted, $"  [{rule.RuleId}] {rule.Explanation}");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void DrawInlineSegments(params (string Text, Vector4? Color)[] segments)
+    {
+        for (var i = 0; i < segments.Length; i++)
+        {
+            if (i > 0)
+            {
+                ImGui.SameLine(0f, 0f);
+            }
+
+            var (text, color) = segments[i];
+            if (color.HasValue)
+            {
+                ImGui.TextColored(color.Value, text);
+            }
+            else
+            {
+                ImGui.TextUnformatted(text);
             }
         }
     }

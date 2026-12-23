@@ -42,12 +42,14 @@ public sealed class SettingsWindow
     private readonly PlanningSettings _planningSettings;
     private readonly MarketDataSettings _marketSettings;
     private readonly FreshnessSettings _freshnessSettings;
-    private readonly AutomatedExecutionSettings _automatedSettings;
+    private readonly AutomationFeatureSettings _automationSettings;
+    private readonly bool _isAutomationCompiledIn;
     private readonly NpcSaleSettings _npcSaleSettings;
     private readonly UsageTrackingSettings _usageSettings;
     private readonly string _sqliteDbPath;
 
     private readonly Action _onPersistSettings;
+    private readonly Action<bool> _onAutomationFlagChanged;
     private readonly Action<RetainerTemplatePreset> _onApplyPreset;
     private readonly Action _onSettingsAndPlanChanged;
     private readonly Action _onSaveRetainerRoles;
@@ -87,11 +89,13 @@ public sealed class SettingsWindow
         PlanningSettings planningSettings,
         MarketDataSettings marketSettings,
         FreshnessSettings freshnessSettings,
-        AutomatedExecutionSettings automatedSettings,
+        AutomationFeatureSettings automationSettings,
+        bool isAutomationCompiledIn,
         NpcSaleSettings npcSaleSettings,
         UsageTrackingSettings usageSettings,
         string sqliteDbPath,
         Action onPersistSettings,
+        Action<bool> onAutomationFlagChanged,
         Action<RetainerTemplatePreset> onApplyPreset,
         Action onSettingsAndPlanChanged,
         Action onSaveRetainerRoles,
@@ -109,11 +113,13 @@ public sealed class SettingsWindow
         _planningSettings = planningSettings;
         _marketSettings = marketSettings;
         _freshnessSettings = freshnessSettings;
-        _automatedSettings = automatedSettings;
+        _automationSettings = automationSettings;
+        _isAutomationCompiledIn = isAutomationCompiledIn;
         _npcSaleSettings = npcSaleSettings;
         _usageSettings = usageSettings;
         _sqliteDbPath = sqliteDbPath;
         _onPersistSettings = onPersistSettings;
+        _onAutomationFlagChanged = onAutomationFlagChanged;
         _onApplyPreset = onApplyPreset;
         _onSettingsAndPlanChanged = onSettingsAndPlanChanged;
         _onSaveRetainerRoles = onSaveRetainerRoles;
@@ -280,6 +286,25 @@ public sealed class SettingsWindow
             _onPersistSettings();
         }
 
+        var showSidebarMascot = settings.ShowSidebarMascot;
+        if (ImGui.Checkbox("Show Maid Fullbody Image in Sidebar", ref showSidebarMascot))
+        {
+            settings.ShowSidebarMascot = showSidebarMascot;
+            _themeManager.Rebuild();
+            _onPersistSettings();
+        }
+
+        if (settings.ShowSidebarMascot)
+        {
+            ImGui.SetNextItemWidth(220f * s.Scale);
+            var sidebarOpacity = settings.SidebarMascotOpacity * 100f;
+            if (ImGui.SliderFloat("Sidebar Image Opacity (%)", ref sidebarOpacity, 5f, 100f, "%.0f%%"))
+            {
+                settings.SidebarMascotOpacity = sidebarOpacity / 100f;
+                _onPersistSettings();
+            }
+        }
+
         var showDecor = settings.ShowDecorativeElements;
         if (ImGui.Checkbox("Show Subtle Lace Dividers & Ribbon Flourishes", ref showDecor))
         {
@@ -292,6 +317,13 @@ public sealed class SettingsWindow
         if (ImGui.Checkbox("Show Read-Only Compartments (Armoury Chest & Equipped Gear) in Organizer", ref showRo))
         {
             settings.ShowReadOnlyContainersInOrganizer = showRo;
+            _onPersistSettings();
+        }
+
+        var showAdvanced = settings.ShowAdvancedTooltip;
+        if (ImGui.Checkbox("Advanced view (show item ID, tags, and rule trace in hover cards)", ref showAdvanced))
+        {
+            settings.ShowAdvancedTooltip = showAdvanced;
             _onPersistSettings();
         }
 
@@ -768,11 +800,22 @@ public sealed class SettingsWindow
         ImGui.TextColored(p.TextSecondary, "Safety invariants (P0 protection, live pre/post slot verification, and two-stage SELL confirmation) are always enforced.");
         ImGui.Spacing();
 
-        var autoOptIn = _automatedSettings.EnableAutomatedMode;
-        if (ImGui.Checkbox("Allow Automated Movement Execution Mode (opt-in)", ref autoOptIn))
+        if (_isAutomationCompiledIn)
         {
-            _automatedSettings.EnableAutomatedMode = autoOptIn;
-            _onPersistSettings();
+            var autoEnabled = _automationSettings.EnableAutomation;
+            if (ImGui.Checkbox("Enable Automated Actions (Automated Movement, Guided Auto-Navigation / Auto-Sort, Batch NPC Selling)", ref autoEnabled))
+            {
+                _onAutomationFlagChanged(autoEnabled);
+                SetStatus(
+                    autoEnabled
+                        ? "Automated actions enabled."
+                        : "Automated actions disabled and any active automated tasks halted.",
+                    isError: false);
+            }
+            ImGui.TextColored(
+                p.TextMuted,
+                "Master switch for non-1:1 automated game actions. Disabling shuts down automation immediately; 1:1 user actions (such as single-item Guided moves) remain available.");
+            ImGui.Spacing();
         }
 
         var allowHqTrash = _ruleSettings.AllowHqNpcTrash;
