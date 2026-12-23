@@ -184,8 +184,14 @@ public sealed class Plugin : IDalamudPlugin
 
         _metadataService = new LuminaMetadataService(dataManager);
         var identityService = new InventoryIdentityService();
-        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, _gameInventory, identityService, _metadataService);
-        _snapshotService = new InventorySnapshotService(_discoveryAdapter, _repository, _freshnessSettings, logSink);
+        _discoveryAdapter = new DalamudInventoryAdapter(_clientState, _playerState, _gameInventory, identityService, _metadataService)
+        {
+            AnonymizeRetainerNames = themeSettings.AnonymizeRetainerNames,
+        };
+        _snapshotService = new InventorySnapshotService(_discoveryAdapter, _repository, _freshnessSettings, logSink)
+        {
+            AnonymizeRetainerNames = themeSettings.AnonymizeRetainerNames,
+        };
 
         var ownershipProbe = new DalamudOwnershipProbe();
         _ownershipService = new OwnershipService(ownershipProbe, _repository, logSink);
@@ -2411,6 +2417,49 @@ public sealed class Plugin : IDalamudPlugin
         catch (Exception ex)
         {
             _pluginLog.Error(ex, "Failed to persist plugin settings to SQLite.");
+        }
+
+        SyncRetainerNameAnonymization();
+    }
+
+    private void SyncRetainerNameAnonymization()
+    {
+        var anonymize = _themeManager.Settings.AnonymizeRetainerNames;
+        if (_discoveryAdapter.AnonymizeRetainerNames == anonymize)
+        {
+            return;
+        }
+
+        // Auto-generated role names copy the retainer display name. Clear them before the
+        // names change, so a real retainer name is not left behind on the container card.
+        var rolesChanged = false;
+        if (_latestState is not null)
+        {
+            foreach (var entry in _latestState.Containers)
+            {
+                var snapshot = entry.Snapshot;
+                if (snapshot.Type is not (ContainerType.Retainer or ContainerType.RetainerMarket))
+                {
+                    continue;
+                }
+                if (_planningSettings.RetainerRoles.TryGetValue(snapshot.ContainerId, out var role)
+                    && string.Equals(role.RoleName?.Trim(), snapshot.DisplayName?.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    role.RoleName = string.Empty;
+                    rolesChanged = true;
+                }
+            }
+            if (rolesChanged && _latestState.CharacterContentId != 0)
+            {
+                _repository.SaveRetainerRoles(_latestState.CharacterContentId, _planningSettings.RetainerRoles, DateTimeOffset.UtcNow);
+            }
+        }
+
+        _discoveryAdapter.AnonymizeRetainerNames = anonymize;
+        _snapshotService.AnonymizeRetainerNames = anonymize;
+        if (_discoveryAdapter.IsCharacterLoaded)
+        {
+            _scanDebouncer.Debounce();
         }
     }
 

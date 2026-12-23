@@ -37,6 +37,9 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
     private readonly FreshnessSettings _freshnessSettings;
     private readonly ILogSink _log;
 
+    /// <summary>When true, retainer display names are replaced with numeric placeholders on every result.</summary>
+    public bool AnonymizeRetainerNames { get; set; }
+
     public InventorySnapshotService(
         IInventoryDiscoveryService discovery,
         ISnapshotRepository repository,
@@ -201,7 +204,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
 
         _log.Debug($"Scanned character {charName}@{homeWorld} ({charId}): {entries.Count} containers.");
 
-        return new CharacterInventoryState
+        var result = new CharacterInventoryState
         {
             CharacterContentId = charId,
             CharacterName = charName,
@@ -210,6 +213,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             EvaluatedAtUtc = nowUtc,
             Containers = ContainerOrdering.OrderContainerEntries(entries),
         };
+        return AnonymizeRetainerNames ? RetainerNameAnonymizer.Apply(result) : result;
     }
 
     public CharacterInventoryState LoadFromCache(ulong characterContentId, string characterName, string homeWorld, string dataCenter, DateTimeOffset nowUtc)
@@ -236,7 +240,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             })
             .ToList();
 
-        return new CharacterInventoryState
+        var result = new CharacterInventoryState
         {
             CharacterContentId = characterContentId,
             CharacterName = characterName,
@@ -245,6 +249,7 @@ public sealed class InventorySnapshotService : IInventorySnapshotService
             EvaluatedAtUtc = nowUtc,
             Containers = ContainerOrdering.OrderContainerEntries(entries),
         };
+        return AnonymizeRetainerNames ? RetainerNameAnonymizer.Apply(result) : result;
     }
 
     private static bool HasSameItemSummary(IReadOnlyList<ItemStack> a, IReadOnlyList<ItemStack> b)
