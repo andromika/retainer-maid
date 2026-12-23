@@ -97,6 +97,7 @@ public sealed class PluginAutomationModule : IAutomationService
             condition,
             playerState,
             gameGui,
+            dataManager,
             discoveryAdapter,
             logSink);
 
