@@ -1,0 +1,93 @@
+name: Update dalamud-plugins manifest
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to set (leave empty to read from repo.json)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  update-plugins-repo:
+    # Skip prereleases (e.g. the automation-enabled build) so only the main release updates the public manifest.
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout retainer-maid
+        uses: actions/checkout@v4
+
+      - name: Checkout dalamud-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: andromika/dalamud-plugins
+          ref: main
+          token: ${{ secrets.PLUGINS_REPO_TOKEN }}
+          path: plugins-repo
+
+      - name: Configure git
+        working-directory: plugins-repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            VERSION="${{ github.event.release.tag_name }}"
+            VERSION="${VERSION#v}"
+            VERSION="${VERSION%%-*}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=$(python3 - <<'PY'
+            import json
+            with open("repo.json") as f:
+                data = json.load(f)
+            for entry in data:
+                if entry.get("Name") == "Retainer Maid":
+                    print(entry["AssemblyVersion"])
+            PY
+            )
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+
+      - name: Update plugins-public.json
+        working-directory: plugins-repo
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          python3 - "$VERSION" <<'PY'
+          import json, sys
+          version = sys.argv[1]
+          path = "plugins-public.json"
+          with open(path) as f:
+              data = json.load(f)
+          updated = False
+          for entry in data:
+              if entry.get("Name") == "Retainer Maid":
+                  entry["AssemblyVersion"] = version
+                  updated = True
+          if not updated:
+              raise SystemExit("Retainer Maid entry not found in plugins-public.json")
+          with open(path, "w") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          print("Updated Retainer Maid to", version)
+          PY
+
+      - name: Commit and push
+        working-directory: plugins-repo
+        run: |
+          git add plugins-public.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "chore: update Retainer Maid to ${{ steps.ver.outputs.version }} [skip ci]"
+            git push origin main
+          fi
