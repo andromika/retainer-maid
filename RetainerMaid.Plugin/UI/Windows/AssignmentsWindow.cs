@@ -121,14 +121,21 @@ public sealed class AssignmentsWindow
 
         // 2. Three-Zone Workspace (InventorySidebar | AssignmentEditor | PlanSummary)
         var footerHeight = 42f * s.Scale;
-        var footerSpacing = 8f * s.Scale;
         var avail = ImGui.GetContentRegionAvail();
-        var workspaceHeight = MathF.Max(220f * s.Scale, avail.Y - footerHeight - footerSpacing);
+        var workspaceHeight = MathF.Max(180f * s.Scale, avail.Y - footerHeight - s.ItemSpacing.Y);
         var panelGap = 10f * s.Scale;
+        var usableWidth = MathF.Max(300f * s.Scale, avail.X - (panelGap * 2f));
 
-        var sidebarWidth = Math.Clamp(avail.X * 0.19f, 165f * s.Scale, 215f * s.Scale);
-        var summaryWidth = Math.Clamp(avail.X * 0.25f, 215f * s.Scale, 280f * s.Scale);
-        var editorWidth = MathF.Max(280f * s.Scale, avail.X - sidebarWidth - summaryWidth - (panelGap * 2f));
+        var sidebarWidth = Math.Clamp(usableWidth * 0.19f, 150f * s.Scale, 210f * s.Scale);
+        var summaryWidth = Math.Clamp(usableWidth * 0.25f, 195f * s.Scale, 275f * s.Scale);
+        var editorWidth = MathF.Max(180f * s.Scale, usableWidth - sidebarWidth - summaryWidth);
+        if (sidebarWidth + editorWidth + summaryWidth > usableWidth)
+        {
+            var scaleDown = usableWidth / (sidebarWidth + editorWidth + summaryWidth);
+            sidebarWidth *= scaleDown;
+            summaryWidth *= scaleDown;
+            editorWidth = MathF.Max(100f, usableWidth - sidebarWidth - summaryWidth);
+        }
 
         DrawInventorySidebar(receivers, sidebarWidth, workspaceHeight, theme);
         ImGui.SameLine(0f, panelGap);
@@ -147,7 +154,6 @@ public sealed class AssignmentsWindow
         DrawCategoryPopup(categoryMatches, theme);
 
         // 3. Persistent Sticky Save Bar
-        ImGui.Dummy(new Vector2(0f, MathF.Max(2f, footerSpacing - s.ItemSpacing.Y)));
         DrawStickySaveBar(receivers, selected, hasState, footerHeight, theme);
     }
 
@@ -268,7 +274,7 @@ public sealed class AssignmentsWindow
         using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, p.PanelBg);
         using var border = ImRaii.PushColor(ImGuiCol.Border, p.Border);
         using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * s.Scale, 10f * s.Scale));
-        using var child = ImRaii.Child("##InventorySidebar", new Vector2(width, height), true);
+        using var child = ImRaii.Child("##InventorySidebar", new Vector2(width, height), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         if (!child)
         {
             return;
@@ -436,7 +442,7 @@ public sealed class AssignmentsWindow
         using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, p.PanelBg);
         using var border = ImRaii.PushColor(ImGuiCol.Border, p.Border);
         using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * s.Scale, 10f * s.Scale));
-        using var child = ImRaii.Child("##AssignmentEditor", new Vector2(width, height), true);
+        using var child = ImRaii.Child("##AssignmentEditor", new Vector2(width, height), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         if (!child)
         {
             return;
