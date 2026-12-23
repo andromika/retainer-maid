@@ -290,7 +290,11 @@ public sealed class Plugin : IDalamudPlugin
             _originalInventoryWindow,
             OpenOrganizationPreferences,
             PublishPlannerDraft,
-            () => _isPlanLockedForExecution);
+            () => _isPlanLockedForExecution,
+            GetSavedPlanNames,
+            SaveOrganizerPlan,
+            LoadOrganizerPlan,
+            ExportOrganizerPlan);
 
         _assignmentsView = new AssignmentsWindow(
             _themeManager,
@@ -1198,6 +1202,115 @@ public sealed class Plugin : IDalamudPlugin
         {
             _latestPlan = res.UpdatedPlan;
             PublishPlanToAllViews();
+        }
+    }
+
+    private sealed class SavedOrganizerPlan
+    {
+        public string Name { get; set; } = "";
+        public Dictionary<string, StackLayoutOverride> Overrides { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<string>> Order { get; set; } = new(StringComparer.Ordinal);
+        public DateTimeOffset SavedAt { get; set; }
+    }
+
+    private IReadOnlyList<string> GetSavedPlanNames()
+    {
+        return LoadSavedOrganizerPlans().Select(p => p.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private List<SavedOrganizerPlan> LoadSavedOrganizerPlans()
+    {
+        try
+        {
+            var json = _repository.LoadSettingJson("organizer.savedPlans");
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return [];
+            }
+            return JsonSerializer.Deserialize<List<SavedOrganizerPlan>>(json, SettingsJsonOptions) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private void SaveOrganizerPlan(string name)
+    {
+        if (_latestState is null)
+        {
+            _organizerState.SetFeedback("No inventory snapshot loaded.", isError: true);
+            return;
+        }
+
+        var plans = LoadSavedOrganizerPlans();
+        plans.RemoveAll(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        plans.Add(new SavedOrganizerPlan
+        {
+            Name = name,
+            Overrides = new Dictionary<string, StackLayoutOverride>(_desiredLayout.Overrides, StringComparer.Ordinal),
+            Order = _desiredLayout.ManualOrder.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToList(), StringComparer.Ordinal),
+            SavedAt = DateTimeOffset.UtcNow,
+        });
+        _repository.SaveSettingJson("organizer.savedPlans", JsonSerializer.Serialize(plans, SettingsJsonOptions), DateTimeOffset.UtcNow);
+        _organizerState.SetFeedback($"Saved plan '{name}'.", isError: false);
+    }
+
+    private void LoadOrganizerPlan(string name)
+    {
+        if (_latestState is null)
+        {
+            _organizerState.SetFeedback("No inventory snapshot loaded.", isError: true);
+            return;
+        }
+
+        var plan = LoadSavedOrganizerPlans().FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (plan is null)
+        {
+            _organizerState.SetFeedback($"Plan '{name}' not found.", isError: true);
+            return;
+        }
+
+        var loadedOverrides = plan.Overrides;
+        var loadedOrder = plan.Order;
+        var updatedPlan = _desiredLayout.SynchronizeState(
+            _latestState,
+            _metadataService,
+            _latestDispositions,
+            _latestOverrides,
+            _planningSettings,
+            DateTimeOffset.UtcNow,
+            _latestUsageProfiles,
+            loadedOverrides,
+            loadedOrder,
+            _latestOwnership);
+        _latestPlan = updatedPlan;
+        PublishPlanToAllViews();
+        _organizerState.SetFeedback($"Loaded plan '{name}'.", isError: false);
+    }
+
+    private void ExportOrganizerPlan(string name)
+    {
+        var plan = LoadSavedOrganizerPlans().FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (plan is null)
+        {
+            _organizerState.SetFeedback($"Plan '{name}' not found.", isError: true);
+            return;
+        }
+
+        try
+        {
+            var dir = Path.Combine(_pluginInterface.ConfigDirectory.FullName, "plans");
+            Directory.CreateDirectory(dir);
+            var safe = string.Concat(name.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
+            var path = Path.Combine(dir, $"{safe}.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(plan, SettingsJsonOptions));
+            _organizerState.SetFeedback($"Exported plan to {path}", isError: false);
+        }
+        catch (Exception ex)
+        {
+            _pluginLog.Error(ex, "Failed to export organizer plan.");
+            _organizerState.SetFeedback("Failed to export plan.", isError: true);
         }
     }
 

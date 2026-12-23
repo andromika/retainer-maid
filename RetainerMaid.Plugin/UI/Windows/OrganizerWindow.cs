@@ -1198,6 +1198,76 @@ public sealed class OrganizerWindow
         {
             _onNavigateToExecution();
         }
+
+        ImGui.SameLine(0, 12f * s.Scale);
+        if (MaidButton.Small("Plans", theme))
+        {
+            _showPlansPopup = true;
+        }
+
+        // Plans popup
+        if (_showPlansPopup)
+        {
+            ImGui.OpenPopup("##OrganizerPlansPopup");
+            _showPlansPopup = false;
+        }
+        bool popupOpen = true;
+        if (ImGui.BeginPopupModal("##OrganizerPlansPopup", ref popupOpen, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            var names = _getPlanNames();
+            if (_selectedPlanName.Length == 0 && names.Count > 0)
+            {
+                _selectedPlanName = names[0];
+            }
+
+            ImGui.TextColored(theme.Palette.TextPrimary, "Saved Plans");
+            ImGui.SetNextItemWidth(220f * theme.Style.Scale);
+            using (var combo = ImRaii.Combo("##planCombo", _selectedPlanName.Length > 0 ? _selectedPlanName : "(none)"))
+            {
+                if (combo)
+                {
+                    foreach (var n in names)
+                    {
+                        if (ImGui.Selectable(n, string.Equals(_selectedPlanName, n, StringComparison.Ordinal)))
+                        {
+                            _selectedPlanName = n;
+                        }
+                    }
+                }
+            }
+
+            ImGui.InputText("Name", ref _planNameInput, 64);
+
+            if (MaidButton.Small("Save", theme))
+            {
+                if (!string.IsNullOrWhiteSpace(_planNameInput))
+                {
+                    _savePlan(_planNameInput.Trim());
+                }
+            }
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            if (MaidButton.Small("Load", theme))
+            {
+                if (!string.IsNullOrWhiteSpace(_selectedPlanName))
+                {
+                    _loadPlan(_selectedPlanName);
+                }
+            }
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            if (MaidButton.Small("Export", theme))
+            {
+                if (!string.IsNullOrWhiteSpace(_selectedPlanName))
+                {
+                    _exportPlan(_selectedPlanName);
+                }
+            }
+            ImGui.SameLine(0, 6f * theme.Style.Scale);
+            if (MaidButton.Small("Close", theme))
+            {
+                ImGui.CloseCurrentPopup();
+            }
+            ImGui.EndPopup();
+        }
     }
 
     private void DrawSmartPlannerSplitButton(MaidTheme theme)
