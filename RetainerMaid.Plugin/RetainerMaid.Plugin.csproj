@@ -8,6 +8,7 @@
     <IconUrl>https://i.imgur.com/qLCLJs2.png</IconUrl>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
     <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <!-- Automation is disabled by default for official Dalamud repo compliance.
          Set -p:EnableAutomation=true to build the automation-enabled variant. -->
     <EnableAutomation Condition="'$(EnableAutomation)' == ''">false</EnableAutomation>
