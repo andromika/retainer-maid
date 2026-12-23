@@ -39,6 +39,7 @@ public sealed class AssignmentsWindow
     private CharacterInventoryState? _cachedInventoryState;
     private Dictionary<string, CategoryMatch>? _cachedCategoryMatches;
     private string? _activeCategoryRuleId;
+    private bool _openCategoryPopupPending;
 
     public AssignmentsWindow(
         ThemeManager themeManager,
@@ -173,7 +174,6 @@ public sealed class AssignmentsWindow
         ImGui.Spacing();
 
         var categoryMatches = GetHeuristicCategoryMatches(state, receivers);
-        DrawCategoryPopup(categoryMatches, theme);
 
         using (var body = ImRaii.Child("##AssignmentUnifiedBody", new Vector2(0, -48f * s.Scale), false))
         {
@@ -197,6 +197,15 @@ public sealed class AssignmentsWindow
                 }
             }
         }
+
+        if (_openCategoryPopupPending && _activeCategoryRuleId is not null)
+        {
+            _openCategoryPopupPending = false;
+            ImGui.PushID(_activeCategoryRuleId);
+            ImGui.OpenPopup("##matchingHeuristicItems");
+            ImGui.PopID();
+        }
+        DrawCategoryPopup(categoryMatches, theme);
 
         if (MaidButton.Primary(FontAwesomeIcon.Save, "Save Assignments & Recalculate Plan", theme, id: "saveHeuristicAssignments"))
         {
@@ -271,7 +280,7 @@ public sealed class AssignmentsWindow
                 if (MaidButton.Icon(FontAwesomeIcon.ThLarge, theme, "showMatchingItems", "Show items matched by this rule"))
                 {
                     _activeCategoryRuleId = category.RuleId;
-                    ImGui.OpenPopup("##matchingHeuristicItems");
+                    _openCategoryPopupPending = true;
                 }
                 ImGui.PopID();
 
