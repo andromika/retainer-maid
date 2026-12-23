@@ -171,7 +171,7 @@ public sealed class MaidAssetProvider : IDisposable
     }
 
     /// <summary>
-    /// Attempts to load the optional ribbon decoration SVG from UI/Assets/Decorations/ribbon.svg.
+    /// Attempts to load the optional ribbon decoration PNG from UI/Assets/Decorations/ribbon.png.
     /// Returns false cleanly when the file or texture provider is unavailable.
     /// </summary>
     public bool TryGetRibbonDecoration(out IDalamudTextureWrap? wrap)
@@ -187,7 +187,7 @@ public sealed class MaidAssetProvider : IDisposable
             if (!_fileRibbonChecked)
             {
                 _fileRibbonChecked = true;
-                var candidatePath = Path.Combine(_assetsRootPath, "Decorations", "ribbon.svg");
+                var candidatePath = Path.Combine(_assetsRootPath, "Decorations", "ribbon.png");
                 _fileRibbon = File.Exists(candidatePath)
                     ? _textureProvider.GetFromFile(candidatePath)
                     : null;
