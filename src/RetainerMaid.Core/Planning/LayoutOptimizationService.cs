@@ -29,6 +29,15 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
     private static readonly InventoryHeuristicEngine HeuristicEngine = InventoryHeuristicEngine.CreateDefault();
     public const int TotalOrganizationPasses = 8;
 
+    /// <summary>Maximum number of extra planning rounds used to reach a stable (idempotent) layout.</summary>
+    private const int MaxStabilizationRounds = 4;
+
+    /// <summary>
+    /// Generates the proposed layout. The result is deterministic and idempotent: the planner is re-run
+    /// over the simulated outcome of its own plan until no further cross-container moves are proposed,
+    /// and the rounds are composed into a single plan. Running the planner again on an executed plan
+    /// therefore proposes no additional moves.
+    /// </summary>
     public ProposedLayout GenerateLayout(
         CharacterInventoryState state,
         IMetadataService metadataService,
@@ -41,6 +50,380 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         bool sortPlacements = true,
         IReadOnlySet<string>? gearsetLockedSlotKeys = null,
         Action<OrganizationPassSummary>? onPassProgress = null)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(metadataService);
+        ArgumentNullException.ThrowIfNull(dispositions);
+        ArgumentNullException.ThrowIfNull(overrides);
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var first = GenerateLayoutCore(state, metadataService, dispositions, overrides, settings, nowUtc,
+            usageProfiles, stackOverrides, gearsetLockedSlotKeys, onPassProgress);
+
+        // Composite plan, keyed by the ORIGINAL slot key.
+        var composite = first.Placements.ToDictionary(KeyOfPlacement, p => p, StringComparer.Ordinal);
+        var order = first.Placements.Select(KeyOfPlacement).ToList();
+
+        var roundState = state;
+        var roundPlacements = first.Placements;
+        var roundDispositions = dispositions;
+        var roundStackOverrides = stackOverrides;
+        var roundGearset = gearsetLockedSlotKeys;
+        // Current slot key (in roundState) -> original slot key, for stacks that still exist as a stack.
+        var currentToOriginal = order.ToDictionary(k => k, k => k, StringComparer.Ordinal);
+
+        for (var round = 0; round < MaxStabilizationRounds; round++)
+        {
+            var sim = SimulateApplied(roundState, roundPlacements, metadataService, first.MetadataById, first.ContainerMeta, sortPlacements, nowUtc);
+            var nextCurrentToOriginal = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (oldKey, newKey) in sim.KeyMap)
+            {
+                if (currentToOriginal.TryGetValue(oldKey, out var orig))
+                {
+                    nextCurrentToOriginal[newKey] = orig;
+                }
+            }
+
+            roundDispositions = RemapKeys(roundDispositions, sim.KeyMap, sim.OverflowSourceKeys);
+            roundStackOverrides = roundStackOverrides is null
+                ? null
+                : RemapKeys(roundStackOverrides, sim.KeyMap, rewrite: (o, k) => o with { OriginSlotKey = k });
+            roundGearset = roundGearset is null
+                ? null
+                : roundGearset.Where(sim.KeyMap.ContainsKey).Select(k => sim.KeyMap[k]).ToHashSet(StringComparer.Ordinal);
+
+            var next = GenerateLayoutCore(sim.State, metadataService, roundDispositions, overrides, settings, nowUtc,
+                usageProfiles, roundStackOverrides, roundGearset, onPassProgress: null);
+
+            var changed = false;
+            foreach (var p in next.Placements)
+            {
+                var isMove = !string.Equals(p.SourceContainerId, p.TargetContainerId, StringComparison.Ordinal);
+                if (!isMove && p.ConsolidateIntoSlotKey is null)
+                {
+                    continue;
+                }
+
+                if (!nextCurrentToOriginal.TryGetValue(KeyOfPlacement(p), out var origKey)
+                    || !composite.TryGetValue(origKey, out var prior))
+                {
+                    continue;
+                }
+
+                string? anchorOrig = null;
+                if (p.ConsolidateIntoSlotKey is not null
+                    && !nextCurrentToOriginal.TryGetValue(p.ConsolidateIntoSlotKey, out anchorOrig))
+                {
+                    continue;
+                }
+
+                changed = true;
+                var backHome = string.Equals(prior.SourceContainerId, p.TargetContainerId, StringComparison.Ordinal);
+                composite[origKey] = new PlannedItemPlacement
+                {
+                    OriginalStack = prior.OriginalStack,
+                    SourceContainerId = prior.SourceContainerId,
+                    TargetContainerId = p.TargetContainerId,
+                    PlannedQuantity = prior.PlannedQuantity,
+                    ChangeKind = anchorOrig is not null
+                        ? PlannedChangeKind.Consolidated
+                        : backHome ? PlannedChangeKind.Unchanged : PlannedChangeKind.Moved,
+                    Disposition = p.Disposition,
+                    Reason = backHome && anchorOrig is null
+                        ? "Already in a suitable place; kept there to avoid an unnecessary move."
+                        : RewriteSourceName(p.Reason, roundContainerName(p.SourceContainerId), roundContainerName(prior.SourceContainerId)),
+                    IsProtected = p.IsProtected,
+                    IsUserPinned = p.IsUserPinned,
+                    StageInInventory3Plus = p.StageInInventory3Plus,
+                    PreferredTargetLinearSlot = p.PreferredTargetLinearSlot,
+                    ConsolidateIntoSlotKey = anchorOrig ?? prior.ConsolidateIntoSlotKey,
+                };
+            }
+
+            if (!changed)
+            {
+                break;
+            }
+
+            ResolveConsolidationChains(composite);
+            roundState = sim.State;
+            roundPlacements = next.Placements;
+            currentToOriginal = nextCurrentToOriginal;
+        }
+
+        string roundContainerName(string containerId)
+            => first.ContainerMeta.TryGetValue(containerId, out var cm) ? cm.DisplayName : containerId;
+
+        var final = order.Select(k => composite[k]).ToList();
+        return BuildLayout(state, first, final, settings, nowUtc, sortPlacements, onPassProgress);
+    }
+
+    private static string KeyOfPlacement(PlannedItemPlacement p) => PlannedSlotLayout.KeyOf(p);
+
+    private static string RewriteSourceName(string reason, string roundSource, string originalSource)
+        => string.IsNullOrEmpty(roundSource) || string.Equals(roundSource, originalSource, StringComparison.Ordinal)
+            ? reason
+            : reason.Replace($"from {roundSource}", $"from {originalSource}", StringComparison.Ordinal);
+
+    /// <summary>Absorbed stacks always follow the final container of the stack they merge into.</summary>
+    private static void ResolveConsolidationChains(Dictionary<string, PlannedItemPlacement> composite)
+    {
+        foreach (var key in composite.Keys.ToList())
+        {
+            var p = composite[key];
+            if (p.ConsolidateIntoSlotKey is null)
+            {
+                continue;
+            }
+
+            var root = p.ConsolidateIntoSlotKey;
+            var guard = 0;
+            while (composite.TryGetValue(root, out var anchor) && anchor.ConsolidateIntoSlotKey is { } nextRoot
+                && !string.Equals(nextRoot, root, StringComparison.Ordinal) && guard++ < 16)
+            {
+                root = nextRoot;
+            }
+
+            if (!composite.TryGetValue(root, out var rootPlacement))
+            {
+                continue;
+            }
+
+            if (!string.Equals(root, p.ConsolidateIntoSlotKey, StringComparison.Ordinal)
+                || !string.Equals(rootPlacement.TargetContainerId, p.TargetContainerId, StringComparison.Ordinal))
+            {
+                composite[key] = new PlannedItemPlacement
+                {
+                    OriginalStack = p.OriginalStack,
+                    SourceContainerId = p.SourceContainerId,
+                    TargetContainerId = rootPlacement.TargetContainerId,
+                    PlannedQuantity = p.PlannedQuantity,
+                    ChangeKind = PlannedChangeKind.Consolidated,
+                    Disposition = p.Disposition,
+                    Reason = p.Reason,
+                    IsProtected = p.IsProtected,
+                    IsUserPinned = p.IsUserPinned,
+                    StageInInventory3Plus = p.StageInInventory3Plus,
+                    PreferredTargetLinearSlot = p.PreferredTargetLinearSlot,
+                    ConsolidateIntoSlotKey = root,
+                };
+            }
+        }
+    }
+
+    private static IReadOnlyDictionary<string, T> RemapKeys<T>(
+        IReadOnlyDictionary<string, T> source,
+        IReadOnlyDictionary<string, string> keyMap,
+        IReadOnlyDictionary<string, string>? extraNewToOld = null,
+        Func<T, string, T>? rewrite = null)
+    {
+        var result = new Dictionary<string, T>(StringComparer.Ordinal);
+        foreach (var (oldKey, value) in source)
+        {
+            if (keyMap.TryGetValue(oldKey, out var newKey))
+            {
+                result[newKey] = rewrite is null ? value : rewrite(value, newKey);
+            }
+        }
+
+        if (extraNewToOld is not null)
+        {
+            foreach (var (newKey, oldKey) in extraNewToOld)
+            {
+                if (!result.ContainsKey(newKey) && source.TryGetValue(oldKey, out var value))
+                {
+                    result[newKey] = rewrite is null ? value : rewrite(value, newKey);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private sealed record SimulatedState(
+        CharacterInventoryState State,
+        Dictionary<string, string> KeyMap,
+        Dictionary<string, string> OverflowSourceKeys);
+
+    /// <summary>
+    /// Builds the inventory state that results from executing <paramref name="placements"/>: every stack lands
+    /// at its planned slot in its target container and absorbed stacks merge into their anchor.
+    /// </summary>
+    private static SimulatedState SimulateApplied(
+        CharacterInventoryState state,
+        IReadOnlyList<PlannedItemPlacement> placements,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<uint, ItemMetadata> metadataById,
+        Dictionary<string, ContainerMeta> containerMeta,
+        bool sortPlacements,
+        DateTimeOffset nowUtc)
+    {
+        var ordered = sortPlacements
+            ? SortAndGroupPlacements(placements.ToList(), metadataById, containerMeta)
+            : placements.ToList();
+        var layout = new ProposedLayout { CharacterContentId = state.CharacterContentId, GeneratedAtUtc = nowUtc, Placements = ordered };
+        var slots = PlannedSlotLayout.Compute(layout, state, metadataService);
+        var mergedQty = ordered
+            .Where(p => p.ConsolidateIntoSlotKey is not null)
+            .GroupBy(p => p.ConsolidateIntoSlotKey!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Sum(p => p.PlannedQuantity), StringComparer.Ordinal);
+        var byTarget = ordered
+            .Where(p => p.ConsolidateIntoSlotKey is null)
+            .GroupBy(p => p.TargetContainerId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+        var keyMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        var overflowSourceKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+        var entries = new List<ContainerStateEntry>(state.Containers.Count);
+        foreach (var entry in state.Containers)
+        {
+            var c = entry.Snapshot;
+            var items = new List<ItemStack>();
+            var usedLinear = new HashSet<int>();
+            var usedPhysical = new HashSet<(string, int)>();
+            var nextLinear = 0;
+
+            (string Sub, int Index) NextFree(string fallbackSub)
+            {
+                while (true)
+                {
+                    var linear = nextLinear++;
+                    var pos = SlotLinearMapper.FromLinear(c.Type, linear, fallbackSub);
+                    if (usedLinear.Add(linear) && usedPhysical.Add(pos))
+                    {
+                        return pos;
+                    }
+                }
+            }
+
+            ItemStack Place(ItemStack source, string sub, int index, int qty) => new()
+            {
+                ContainerId = c.ContainerId,
+                SubContainerKey = sub,
+                SlotIndex = index,
+                ItemId = source.ItemId,
+                Quantity = qty,
+                IsHq = source.IsHq,
+                SpiritbondOrCollectability = source.SpiritbondOrCollectability,
+                Condition = source.Condition,
+                MateriaIds = source.MateriaIds,
+                MateriaGrades = source.MateriaGrades,
+                StainIds = source.StainIds,
+                GlamourId = source.GlamourId,
+                CrafterContentId = source.CrafterContentId,
+                Flags = source.Flags,
+                CapturedAtUtc = source.CapturedAtUtc,
+                IdentityKey = source.IdentityKey,
+            };
+
+            if (!byTarget.TryGetValue(c.ContainerId, out var incoming))
+            {
+                incoming = [];
+            }
+
+            // Stacks staying in a container without a computed slot keep their physical position.
+            var positioned = new List<(PlannedItemPlacement P, string Sub, int Index)>();
+            var deferred = new List<PlannedItemPlacement>();
+            foreach (var p in incoming)
+            {
+                var key = KeyOfPlacement(p);
+                if (slots.TryGetValue(key, out var linear) && !usedLinear.Contains(linear))
+                {
+                    var pos = SlotLinearMapper.FromLinear(c.Type, linear, p.OriginalStack.SubContainerKey);
+                    if (usedPhysical.Add(pos))
+                    {
+                        usedLinear.Add(linear);
+                        positioned.Add((p, pos.SubContainerKey, pos.SlotIndex));
+                        continue;
+                    }
+                }
+
+                if (string.Equals(p.SourceContainerId, c.ContainerId, StringComparison.Ordinal)
+                    && usedPhysical.Add((p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex)))
+                {
+                    positioned.Add((p, p.OriginalStack.SubContainerKey, p.OriginalStack.SlotIndex));
+                    continue;
+                }
+
+                deferred.Add(p);
+            }
+
+            foreach (var p in deferred)
+            {
+                var pos = NextFree(p.OriginalStack.SubContainerKey);
+                positioned.Add((p, pos.Sub, pos.Index));
+            }
+
+            foreach (var (p, sub, index) in positioned)
+            {
+                var key = KeyOfPlacement(p);
+                var total = p.PlannedQuantity + mergedQty.GetValueOrDefault(key);
+                var max = Math.Max(1, metadataById.GetValueOrDefault(p.OriginalStack.ItemId)?.StackSize ?? 1);
+                items.Add(Place(p.OriginalStack, sub, index, Math.Min(total, max)));
+                keyMap[key] = Core.Ownership.OwnershipAssessment.MakeSlotKey(c.ContainerId, sub, index);
+                total -= Math.Min(total, max);
+                while (total > 0)
+                {
+                    var overflow = NextFree(sub);
+                    items.Add(Place(p.OriginalStack, overflow.Sub, overflow.Index, Math.Min(total, max)));
+                    overflowSourceKeys[Core.Ownership.OwnershipAssessment.MakeSlotKey(c.ContainerId, overflow.Sub, overflow.Index)] = key;
+                    total -= Math.Min(total, max);
+                }
+            }
+
+            entries.Add(new ContainerStateEntry
+            {
+                Freshness = entry.Freshness,
+                Snapshot = new ContainerSnapshot
+                {
+                    ContainerId = c.ContainerId,
+                    DisplayName = c.DisplayName,
+                    Type = c.Type,
+                    Capacity = c.Capacity,
+                    IsAvailable = c.IsAvailable,
+                    Access = c.Access,
+                    Capabilities = c.Capabilities,
+                    RetainerId = c.RetainerId,
+                    RetainerOrder = c.RetainerOrder,
+                    IsPaidRetainer = c.IsPaidRetainer,
+                    CapturedAtUtc = c.CapturedAtUtc,
+                    IsLiveCapture = c.IsLiveCapture,
+                    Items = items,
+                },
+            });
+        }
+
+        return new SimulatedState(new CharacterInventoryState
+        {
+            CharacterContentId = state.CharacterContentId,
+            CharacterName = state.CharacterName,
+            HomeWorld = state.HomeWorld,
+            DataCenter = state.DataCenter,
+            EvaluatedAtUtc = state.EvaluatedAtUtc,
+            Containers = entries,
+        }, keyMap, overflowSourceKeys);
+    }
+
+    private sealed record CoreResult(
+        List<PlannedItemPlacement> Placements,
+        List<string> Warnings,
+        List<OrganizationPassSummary> PassLog,
+        IReadOnlyList<string> PruningCandidates,
+        int SlotsFreedByConsolidation,
+        Dictionary<string, ContainerMeta> ContainerMeta,
+        IReadOnlyDictionary<uint, ItemMetadata> MetadataById);
+
+    private CoreResult GenerateLayoutCore(
+        CharacterInventoryState state,
+        IMetadataService metadataService,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions,
+        IReadOnlyDictionary<uint, UserItemOverride> overrides,
+        PlanningSettings settings,
+        DateTimeOffset nowUtc,
+        IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles,
+        IReadOnlyDictionary<string, StackLayoutOverride>? stackOverrides,
+        IReadOnlySet<string>? gearsetLockedSlotKeys,
+        Action<OrganizationPassSummary>? onPassProgress)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(metadataService);
@@ -587,6 +970,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             var anchorSlotKey = members
                 .Where(m => string.Equals(m.Container.ContainerId, targetId, StringComparison.Ordinal))
                 .OrderByDescending(m => m.Slot.Item.Quantity)
+                .ThenBy(m => m.Slot.SlotKey, StringComparer.Ordinal)
                 .Select(m => m.Slot.SlotKey)
                 .FirstOrDefault() ?? members[0].Slot.SlotKey;
 
@@ -893,9 +1277,6 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             ? $"Refined {refinementMoves} placement(s) for curated priority, Eureka/Occult consolidation, and Inventory 3+ staging."
             : "All refined constraints already satisfied.");
 
-        // Pass 8: A new proposal sorts and groups placements once. Later recomputes keep
-        // the current order so manual moves, undo/redo and refreshes never re-sort.
-        BeginPass(8, "In-Container Grouping & Sort", sortPlacements ? "Grouping and sorting slots inside each container..." : "Finalizing container summaries...");
         var rawPlacements = allSlots.Select(s => placements[s.SlotKey]).ToList();
         // Exact space check: never hand an over-capacity layout to execution.
         var spaceChecked = PlanSpaceGuard.EnforceLayoutCapacity(
@@ -908,7 +1289,46 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             },
             state,
             warnings);
-        rawPlacements = spaceChecked.Placements.ToList();
+        return new CoreResult(
+            spaceChecked.Placements.ToList(),
+            warnings,
+            passLog,
+            craftingPruningCandidates,
+            slotsFreedByConsolidation,
+            containerMeta,
+            metadataById);
+    }
+
+    private static ProposedLayout BuildLayout(
+        CharacterInventoryState state,
+        CoreResult core,
+        List<PlannedItemPlacement> rawPlacements,
+        PlanningSettings settings,
+        DateTimeOffset nowUtc,
+        bool sortPlacements,
+        Action<OrganizationPassSummary>? onPassProgress)
+    {
+        var warnings = core.Warnings;
+        var passLog = core.PassLog;
+        var containerMeta = core.ContainerMeta;
+        var metadataById = core.MetadataById;
+        var craftingPruningCandidates = core.PruningCandidates;
+        var slotsFreedByConsolidation = core.SlotsFreedByConsolidation;
+
+        // Pass 8: A new proposal sorts and groups placements once. Later recomputes keep
+        // the current order so manual moves, undo/redo and refreshes never re-sort.
+        onPassProgress?.Invoke(new OrganizationPassSummary(8, TotalOrganizationPasses, "In-Container Grouping & Sort", OrganizationPassStatus.Running,
+            sortPlacements ? "Grouping and sorting slots inside each container..." : "Finalizing container summaries..."));
+        rawPlacements = PlanSpaceGuard.EnforceLayoutCapacity(
+            new ProposedLayout
+            {
+                CharacterContentId = state.CharacterContentId,
+                GeneratedAtUtc = nowUtc,
+                Placements = rawPlacements,
+                Warnings = warnings,
+            },
+            state,
+            warnings).Placements.ToList();
         var orderedPlacements = sortPlacements
             ? SortAndGroupPlacements(rawPlacements, metadataById, containerMeta)
             : rawPlacements;
@@ -946,7 +1366,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
                 Capacity = meta.Capacity,
                 EffectiveCapacity = meta.EffectiveCapacity,
                 OriginalOccupiedSlots = entry.Snapshot.Items.Count,
-                PlannedOccupiedSlots = finalPlannedCounts.GetValueOrDefault(meta.ContainerId, plannedSlotsUsed[meta.ContainerId]),
+                PlannedOccupiedSlots = finalPlannedCounts.GetValueOrDefault(meta.ContainerId),
                 IncomingCount = incoming,
                 OutgoingCount = outgoing,
                 Freshness = entry.Freshness,
@@ -967,7 +1387,10 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
             .Distinct(StringComparer.Ordinal)
             .Count(id => containerMeta.TryGetValue(id, out var m) && m.Type == ContainerType.Retainer);
 
-        CompletePass(8, "In-Container Grouping & Sort", $"Completed plan: {physicalMoves} move(s), {consolidationOps} consolidation(s), {touchedRetainerIds} retainer visit(s).");
+        var pass8 = new OrganizationPassSummary(8, TotalOrganizationPasses, "In-Container Grouping & Sort", OrganizationPassStatus.Completed,
+            $"Completed plan: {physicalMoves} move(s), {consolidationOps} consolidation(s), {touchedRetainerIds} retainer visit(s).");
+        passLog.Add(pass8);
+        onPassProgress?.Invoke(pass8);
 
         return new ProposedLayout
         {
@@ -1931,45 +2354,80 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
 
             bool TryEvictNonCraftingFromPrimary(int neededFree)
             {
-                while (Math.Min(primaryMaterialsRetainer.EffectiveCapacity - plannedSlotsUsed[primaryId], primaryMaterialsRetainer.Capacity - plannedSlotsUsed[primaryId]) < neededFree)
+                var currentFree = Math.Min(primaryMaterialsRetainer.EffectiveCapacity - plannedSlotsUsed[primaryId], primaryMaterialsRetainer.Capacity - plannedSlotsUsed[primaryId]);
+                var deficit = neededFree - currentFree;
+                if (deficit <= 0) return true;
+
+                var evictCandidates = new List<(SlotEntry Slot, ItemMetadata? Meta, string GroupKey, bool ProhibitedMarket)>();
+                foreach (var other in allSlots)
                 {
-                    var evictable = allSlots.FirstOrDefault(other =>
-                    {
-                        if (!string.Equals(placements[other.SlotKey].TargetContainerId, primaryId, StringComparison.Ordinal)) return false;
-                        if (IsLockedSlot(other) || PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])) return false;
-                        if (curatedBySlotKey.TryGetValue(other.SlotKey, out var oc) && oc.Targets.Count > 0) return false;
-                        metadataById.TryGetValue(other.Item.ItemId, out var om);
-                        var og = om is null
-                            ? StorageGroup.Miscellaneous
-                            : StorageGroupResolver.Resolve(other.Item.ItemId, om.Name, om.UiCategoryName,
-                                om.IsEquippable, settings.StorageGroups, om.SearchCategoryName,
-                                om.ExchangesForDyeableGear, om.IsNormalRaidNonDyeableExchange);
-                        if (IsCraftingMaterialItem(om, og)) return false;
-                        return true;
-                    });
-
-                    if (evictable is null) return false;
-
-                    metadataById.TryGetValue(evictable.Item.ItemId, out var evictMeta);
-                    var evictGroup = evictMeta is null
+                    if (!string.Equals(placements[other.SlotKey].TargetContainerId, primaryId, StringComparison.Ordinal)) continue;
+                    if (IsLockedSlot(other) || PlayerInventoryPolicy.IsImmediateSalePlacement(placements[other.SlotKey])) continue;
+                    if (curatedBySlotKey.TryGetValue(other.SlotKey, out var oc) && oc.Targets.Count > 0) continue;
+                    metadataById.TryGetValue(other.Item.ItemId, out var om);
+                    var og = om is null
                         ? StorageGroup.Miscellaneous
-                        : StorageGroupResolver.Resolve(evictable.Item.ItemId, evictMeta.Name, evictMeta.UiCategoryName,
-                            evictMeta.IsEquippable, settings.StorageGroups, evictMeta.SearchCategoryName,
-                            evictMeta.ExchangesForDyeableGear, evictMeta.IsNormalRaidNonDyeableExchange);
-                    var evictProhibitedMarket = IsProhibitedFromMarketStaging(evictable.Item, evictMeta, evictGroup);
+                        : StorageGroupResolver.Resolve(other.Item.ItemId, om.Name, om.UiCategoryName,
+                            om.IsEquippable, settings.StorageGroups, om.SearchCategoryName,
+                            om.ExchangesForDyeableGear, om.IsNormalRaidNonDyeableExchange);
+                    if (IsCraftingMaterialItem(om, og)) continue;
+                    var groupKey = GetCategoryCohesionKey(om, og) ?? NormalizeCategory(om?.UiCategoryName);
+                    evictCandidates.Add((other, om, groupKey, IsProhibitedFromMarketStaging(other.Item, om, og)));
+                }
+
+                if (evictCandidates.Count < deficit) return false;
+
+                var groupCounts = evictCandidates
+                    .GroupBy(e => e.GroupKey, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+                var orderedCandidates = evictCandidates
+                    .OrderBy(e => groupCounts[e.GroupKey])
+                    .ThenBy(e => e.GroupKey, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(e => e.Slot.Item.ItemId)
+                    .ThenBy(e => e.Slot.SlotKey, StringComparer.Ordinal)
+                    .ToList();
+
+                // Dry-run destination assignment so we never evict items unless the entire batch can fit.
+                var plannedEvictions = new List<(SlotEntry Slot, ItemMetadata? Meta, ContainerMeta Dest)>(deficit);
+                var simUsed = new Dictionary<string, int>(StringComparer.Ordinal);
+                var simUnique = new Dictionary<string, HashSet<uint>>(StringComparer.Ordinal);
+                foreach (var cand in orderedCandidates)
+                {
+                    if (plannedEvictions.Count >= deficit) break;
                     var evictDest = containerMeta.Values
                         .Where(c => c.Tier != StorageTier.Excluded
                             && c.Type == ContainerType.Retainer
                             && !string.Equals(c.ContainerId, primaryId, StringComparison.Ordinal)
-                            && (!evictProhibitedMarket || !IsMarketStagingRetainer(c, settings))
-                            && HasRegularSpace(c.ContainerId, evictMeta, evictable.Item.ItemId))
-                        .OrderByDescending(c => c.EffectiveCapacity - plannedSlotsUsed[c.ContainerId])
+                            && (!cand.ProhibitedMarket || !IsMarketStagingRetainer(c, settings))
+                            && (plannedSlotsUsed[c.ContainerId] + simUsed.GetValueOrDefault(c.ContainerId)) < Math.Min(c.EffectiveCapacity, c.Capacity)
+                            && !(cand.Meta?.IsUnique == true
+                                && (plannedUniqueItemIds[c.ContainerId].Contains(cand.Slot.Item.ItemId)
+                                    || (simUnique.TryGetValue(c.ContainerId, out var su) && su.Contains(cand.Slot.Item.ItemId)))))
+                        .OrderByDescending(c => c.EffectiveCapacity - (plannedSlotsUsed[c.ContainerId] + simUsed.GetValueOrDefault(c.ContainerId)))
                         .ThenBy(c => c.Priority)
                         .ThenBy(c => c.ContainerId, StringComparer.Ordinal)
                         .FirstOrDefault();
 
-                    if (evictDest is null) return false;
-                    MovePlacement(evictable, evictMeta, evictDest.ContainerId, $"Relocated to {evictDest.DisplayName} to make room for crafting materials.");
+                    if (evictDest is null) continue;
+                    plannedEvictions.Add((cand.Slot, cand.Meta, evictDest));
+                    simUsed[evictDest.ContainerId] = simUsed.GetValueOrDefault(evictDest.ContainerId) + 1;
+                    if (cand.Meta?.IsUnique == true)
+                    {
+                        if (!simUnique.TryGetValue(evictDest.ContainerId, out var su))
+                        {
+                            su = [];
+                            simUnique[evictDest.ContainerId] = su;
+                        }
+                        su.Add(cand.Slot.Item.ItemId);
+                    }
+                }
+
+                if (plannedEvictions.Count < deficit) return false;
+
+                foreach (var (slot, meta, dest) in plannedEvictions)
+                {
+                    MovePlacement(slot, meta, dest.ContainerId, $"Relocated to {dest.DisplayName} to make room for crafting materials.");
                 }
                 return true;
             }
@@ -2671,6 +3129,7 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         // marketable items, or totems/books/coffers.
         foreach (var g in plannedGroups
             .OrderByDescending(x => x.MaxRoleScore)
+            .ThenByDescending(x => x.IsCraftingGroup)
             .ThenBy(x => (x.IsMateria || x.IsMagickedPrism || x.IsChocoboFood) && x.MaxRoleScore == 0)
             .ThenByDescending(x => x.DemandSlots)
             .ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
@@ -3201,7 +3660,9 @@ public sealed class LayoutOptimizationService : ILayoutOptimizationService
         }
 
         // Fallback to any non-excluded container currently holding the largest stack if all preferred tiers are full
-        foreach (var kvp in qtyByContainer.OrderByDescending(k => k.Value))
+        foreach (var kvp in qtyByContainer
+            .OrderByDescending(k => k.Value)
+            .ThenBy(k => k.Key, StringComparer.Ordinal))
         {
             var meta = containers[kvp.Key];
             if (meta.Tier != StorageTier.Excluded && plannedSlotsUsed[meta.ContainerId] + neededSlots <= meta.Capacity)
