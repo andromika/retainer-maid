@@ -57,8 +57,29 @@ jobs:
       - name: Build (Release)
         run: dotnet build RetainerMaid.Plugin/RetainerMaid.Plugin.csproj -c Release
 
-      - name: Prepare testing.zip
-        run: cp RetainerMaid.Plugin/bin/Release/RetainerMaid/latest.zip testing.zip
+      - name: Prepare testing.zip (minimal)
+        run: |
+          python3 - <<'PY'
+          import zipfile, os
+          src = "RetainerMaid.Plugin/bin/Release/RetainerMaid/latest.zip"
+          dst = "testing.zip"
+          keep = {
+              "RetainerMaid.dll",
+              "RetainerMaid.json",
+              "RetainerMaid.deps.json",
+              "RetainerMaid.Core.dll",
+              "RetainerMaid.Automation.dll",
+              "Microsoft.Data.Sqlite.dll",
+              "SQLitePCLRaw.batteries_v2.dll",
+              "SQLitePCLRaw.core.dll",
+              "SQLitePCLRaw.provider.e_sqlite3.dll",
+              "runtimes/win-x64/native/e_sqlite3.dll",
+          }
+          with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  if info.filename in keep:
+                      zout.writestr(info, zin.read(info.filename))
+          PY
 
       - name: Commit version bump
         run: |

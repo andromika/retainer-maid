@@ -95,6 +95,31 @@ jobs:
       - name: Build (Release)
         run: dotnet build RetainerMaid.Plugin/RetainerMaid.Plugin.csproj -c Release
 
+      - name: Prepare minimal latest.zip
+        run: |
+          python3 - <<'PY'
+          import zipfile, os
+          src = "RetainerMaid.Plugin/bin/Release/RetainerMaid/latest.zip"
+          tmp = "RetainerMaid.Plugin/bin/Release/RetainerMaid/latest.min.zip"
+          keep = {
+              "RetainerMaid.dll",
+              "RetainerMaid.json",
+              "RetainerMaid.deps.json",
+              "RetainerMaid.Core.dll",
+              "RetainerMaid.Automation.dll",
+              "Microsoft.Data.Sqlite.dll",
+              "SQLitePCLRaw.batteries_v2.dll",
+              "SQLitePCLRaw.core.dll",
+              "SQLitePCLRaw.provider.e_sqlite3.dll",
+              "runtimes/win-x64/native/e_sqlite3.dll",
+          }
+          with zipfile.ZipFile(src) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  if info.filename in keep:
+                      zout.writestr(info, zin.read(info.filename))
+          os.replace(tmp, src)
+          PY
+
       - name: Read final version
         id: finalver
         run: |
