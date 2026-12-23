@@ -16,12 +16,19 @@ using RetainerMaid.Plugin.UI.Theme;
 namespace RetainerMaid.Plugin.UI.Windows;
 
 /// <summary>
-/// Single source of truth for per-inventory organization: Quick Role Templates,
-/// compartment role customization, refined heuristic categories, preferred/secondary
-/// storage groups &amp; Lumina categories, and planned compartment fill.
+/// Redesigned three-zone Assignments workspace:
+/// Inventory navigation -> Assignment editor -> Live planning summary,
+/// backed by local draft editing and a persistent sticky save bar.
 /// </summary>
 public sealed class AssignmentsWindow
 {
+    private enum AssignmentViewMode
+    {
+        StorageGroups = 0,
+        LuminaCategories = 1,
+        HeuristicRules = 2,
+    }
+
     private readonly ThemeManager _themeManager;
     private readonly MaidAssetProvider _assets;
     private readonly IMetadataService _metadata;
@@ -31,11 +38,18 @@ public sealed class AssignmentsWindow
     private readonly Action _onPersistSettings;
     private readonly Action _onSaveRetainerRoles;
     private readonly Action<RetainerTemplatePreset> _onApplyPreset;
+    private readonly AssignmentsDraftState _draft = new();
+
     private IReadOnlyDictionary<uint, MarketPriceEvaluation> _prices = new Dictionary<uint, MarketPriceEvaluation>();
     private OwnershipAnalysisResult? _ownership;
+
     private string _selectedReceiverKey = "player-inventory";
+    private string _inventorySearch = string.Empty;
     private string _categorySearch = string.Empty;
     private string _statusMessage = string.Empty;
+    private AssignmentViewMode _viewMode = AssignmentViewMode.StorageGroups;
+    private bool _showCompartmentSettings;
+
     private CharacterInventoryState? _cachedInventoryState;
     private Dictionary<string, CategoryMatch>? _cachedCategoryMatches;
     private string? _activeCategoryRuleId;
@@ -79,125 +93,50 @@ public sealed class AssignmentsWindow
         var p = theme.Palette;
         var s = theme.Style;
         var state = _organizer.InventoryState;
+        var hasState = state is not null && state.CharacterContentId != 0;
+
+        _draft.EnsureSynced(_planningSettings);
+
         var receivers = BuildReceivers(state);
         var categories = _heuristics.GetRefinedCategories();
-
-        MaidPanel.DrawSectionHeader("ASSIGNMENTS — ROLES, CATEGORIES & PLANNED FILL", theme);
-        ImGui.TextColored(p.TextSecondary,
-            "Single source of truth for Quick Role Templates, per-inventory roles, preferred/secondary categories, and planned compartment fill.");
-        ImGui.Spacing();
-
-        var hasState = state is not null && state.CharacterContentId != 0;
-        if (!hasState)
-        {
-            ImGui.TextColored(p.TextMuted,
-                "Priority assignments can be edited before a scan. Scan containers to apply Quick Role Templates and view Planned Compartment Fill.");
-        }
-        else
-        {
-            var stackCount = state!.Containers.Sum(c => c.Snapshot.Items.Count);
-            ImGui.TextColored(p.TextMuted, $"Current inventory: {stackCount} stacks · {categories.Count} engine categories");
-        }
-
-        // Quick Role Templates + Maid-Managed toggle
-        ImGui.TextColored(p.TextSecondary, "Quick Role Templates:");
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!hasState))
-        {
-            foreach (var preset in Enum.GetValues<RetainerTemplatePreset>())
-            {
-                if (MaidButton.Small($"{preset}##preset_{preset}", theme))
-                {
-                    _onApplyPreset(preset);
-                    _statusMessage = $"Applied '{preset}' compartment template and recalculated plan.";
-                }
-                ImGui.SameLine();
-            }
-        }
-        ImGui.NewLine();
-
-        var managed = _planningSettings.OrganizationMode == OrganizationMode.MaidManaged;
-        if (ImGui.Checkbox("Let the Maid manage retainer categories automatically (only fills empty roles)", ref managed))
-        {
-            _planningSettings.OrganizationMode = managed ? OrganizationMode.MaidManaged : OrganizationMode.UserDefined;
-            _onPersistSettings();
-        }
-
-        if (!string.IsNullOrWhiteSpace(_statusMessage))
-        {
-            ImGui.SameLine(0, 12f * s.Scale);
-            ImGui.TextColored(MaidColors.StatusSuccess, _statusMessage);
-        }
-
-        ImGui.Spacing();
-        DrawReceiverPicker(receivers, theme);
-        MaidPanel.DrawLaceSeparator(theme);
-
         var selected = receivers.FirstOrDefault(r => string.Equals(r.Key, _selectedReceiverKey, StringComparison.Ordinal))
             ?? receivers[0];
-        var assignment = GetAssignment(selected);
-        ImGui.TextColored(p.TextPrimary, selected.DisplayName);
-        ImGui.SameLine();
-        ImGui.TextColored(p.TextMuted, selected.Snapshot is null ? "Template receiver" : $"{selected.Snapshot.Items.Count}/{selected.Snapshot.Capacity} slots occupied");
+        _selectedReceiverKey = selected.Key;
 
-        // Per-inventory compartment role customization (Label, Exclude, Max Category Share)
-        RetainerRoleConfig? selectedRole = null;
-        if (selected.Snapshot is { } snap)
-        {
-            selectedRole = GetOrCreateRole(snap);
-            if (snap.Type is ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag)
-            {
-                var roleName = selectedRole.RoleName;
-                ImGui.SetNextItemWidth(210f * s.Scale);
-                if (ImGui.InputText("Compartment Role Label", ref roleName, 64))
-                {
-                    selectedRole.RoleName = roleName;
-                }
+        var draftRole = selected.Snapshot is { } snap ? _draft.GetOrCreateDraftRole(snap) : null;
+        var draftHeuristic = _draft.GetOrCreateDraftHeuristic(selected);
+        var categoryMatches = GetHeuristicCategoryMatches(state, receivers);
+        var liveSummary = _draft.BuildLiveSummary(
+            selected,
+            draftRole,
+            draftHeuristic,
+            state,
+            _organizer.Plan,
+            _metadata,
+            _planningSettings);
 
-                ImGui.SameLine();
-                var excluded = selectedRole.ExcludedFromPlanning;
-                if (ImGui.Checkbox("Exclude from Planning", ref excluded))
-                {
-                    selectedRole.ExcludedFromPlanning = excluded;
-                }
-
-                ImGui.SameLine();
-                var maxCat = (float)selectedRole.MaxCategoryShare;
-                ImGui.SetNextItemWidth(130f * s.Scale);
-                if (ImGui.SliderFloat("Max Category Share", ref maxCat, 0.10f, 1.00f, "%.0f%%"))
-                {
-                    selectedRole.MaxCategoryShare = Math.Clamp(maxCat, 0.10, 1.0);
-                }
-            }
-        }
-
+        // 1. Top Header Bar (Stats, Quick Role Templates, Auto-fill toggle)
+        DrawAssignmentsHeader(state, hasState, categories.Count, theme);
         ImGui.Spacing();
 
-        var categoryMatches = GetHeuristicCategoryMatches(state, receivers);
+        // 2. Three-Zone Workspace (InventorySidebar | AssignmentEditor | PlanSummary)
+        var footerHeight = 42f * s.Scale;
+        var footerSpacing = 8f * s.Scale;
+        var avail = ImGui.GetContentRegionAvail();
+        var workspaceHeight = MathF.Max(220f * s.Scale, avail.Y - footerHeight - footerSpacing);
+        var panelGap = 10f * s.Scale;
 
-        using (var body = ImRaii.Child("##AssignmentUnifiedBody", new Vector2(0, -48f * s.Scale), false))
-        {
-            if (body)
-            {
-                if (ImGui.BeginTabBar("##AssignmentsTabBar"))
-                {
-                    if (ImGui.BeginTabItem("Preferred / Secondary Categories & Planned Fill"))
-                    {
-                        DrawRoleCategoriesAndPlannedFill(selected, selectedRole, theme);
-                        ImGui.EndTabItem();
-                    }
+        var sidebarWidth = Math.Clamp(avail.X * 0.19f, 165f * s.Scale, 215f * s.Scale);
+        var summaryWidth = Math.Clamp(avail.X * 0.25f, 215f * s.Scale, 280f * s.Scale);
+        var editorWidth = MathF.Max(280f * s.Scale, avail.X - sidebarWidth - summaryWidth - (panelGap * 2f));
 
-                    if (ImGui.BeginTabItem("Refined Heuristic Categories"))
-                    {
-                        DrawHeuristicCategoriesTable(selected, assignment, categories, categoryMatches, theme);
-                        ImGui.EndTabItem();
-                    }
+        DrawInventorySidebar(receivers, sidebarWidth, workspaceHeight, theme);
+        ImGui.SameLine(0f, panelGap);
+        DrawAssignmentEditor(selected, draftRole, draftHeuristic, categories, categoryMatches, editorWidth, workspaceHeight, theme);
+        ImGui.SameLine(0f, panelGap);
+        DrawPlanSummary(selected, liveSummary, summaryWidth, workspaceHeight, theme);
 
-                    ImGui.EndTabBar();
-                }
-            }
-        }
-
+        // Matching items popup (for Heuristic Rules)
         if (_openCategoryPopupPending && _activeCategoryRuleId is not null)
         {
             _openCategoryPopupPending = false;
@@ -207,9 +146,940 @@ public sealed class AssignmentsWindow
         }
         DrawCategoryPopup(categoryMatches, theme);
 
-        if (MaidButton.Primary(FontAwesomeIcon.Save, "Save Assignments & Recalculate Plan", theme, id: "saveHeuristicAssignments"))
+        // 3. Persistent Sticky Save Bar
+        ImGui.Dummy(new Vector2(0f, MathF.Max(2f, footerSpacing - s.ItemSpacing.Y)));
+        DrawStickySaveBar(receivers, selected, hasState, footerHeight, theme);
+    }
+
+    private void DrawAssignmentsHeader(
+        CharacterInventoryState? state,
+        bool hasState,
+        int engineCategoryCount,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var panel = MaidPanel.BeginSubtlePanel("##AssignmentsHeader", theme, border: true);
+        if (!ImGui.BeginTable("##AssignmentsHeaderLayout", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX))
         {
-            ApplyTemplatePrioritiesToLoadedReceivers(receivers);
+            return;
+        }
+
+        ImGui.TableSetupColumn("Title", ImGuiTableColumnFlags.WidthStretch, 0.27f);
+        ImGui.TableSetupColumn("Templates", ImGuiTableColumnFlags.WidthStretch, 0.55f);
+        ImGui.TableSetupColumn("AutoFill", ImGuiTableColumnFlags.WidthStretch, 0.18f);
+        ImGui.TableNextRow();
+
+        // Left: Title & inventory stats
+        ImGui.TableNextColumn();
+        ImGui.TextColored(p.TextPrimary, "ASSIGNMENTS");
+        if (hasState && state is not null)
+        {
+            var stackCount = state.Containers.Sum(c => c.Snapshot.Items.Count);
+            ImGui.TextColored(p.TextMuted, $"{engineCategoryCount} engine categories · {stackCount:N0} stacks");
+        }
+        else
+        {
+            ImGui.TextColored(p.TextMuted, $"{engineCategoryCount} engine categories · Scan to load stacks");
+        }
+
+        // Center: Quick Role Templates
+        ImGui.TableNextColumn();
+        ImGui.TextColored(p.TextMuted, "Quick role templates");
+        using (ImRaii.Disabled(!hasState))
+        {
+            var presets = Enum.GetValues<RetainerTemplatePreset>();
+            for (var i = 0; i < presets.Length; i++)
+            {
+                var preset = presets[i];
+                if (i > 0)
+                {
+                    ImGui.SameLine(0f, 6f * s.Scale);
+                }
+
+                if (MaidButton.Small($"{preset}##preset_{preset}", theme))
+                {
+                    var before = _draft.CaptureRoleSnapshot(_planningSettings);
+                    _onApplyPreset(preset);
+                    _draft.SyncFromSettings(_planningSettings);
+                    _statusMessage = _draft.SummarizeTemplateDiff(preset.ToString(), before, _planningSettings);
+                }
+
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                {
+                    using var tip = ImRaii.Tooltip();
+                    if (tip.Alive)
+                    {
+                        ImGui.TextUnformatted(hasState
+                            ? $"Apply the '{preset}' compartment template across scanned inventories and recalculate."
+                            : "Scan containers first to apply Quick Role Templates.");
+                    }
+                }
+            }
+        }
+
+        // Right: Auto-fill toggle button
+        ImGui.TableNextColumn();
+        var managed = _planningSettings.OrganizationMode == OrganizationMode.MaidManaged;
+        var autoFillLabel = managed ? "Auto-fill: On" : "Auto-fill: Off";
+        var buttonWidth = MathF.Min(ImGui.GetContentRegionAvail().X, 130f * s.Scale);
+        var cursorOffset = MathF.Max(0f, ImGui.GetContentRegionAvail().X - buttonWidth);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 4f * s.Scale);
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + cursorOffset);
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10f * s.Scale, 6f * s.Scale)))
+        using (ImRaii.PushColor(ImGuiCol.Button, managed ? MaidColors.WithAlpha(p.AccentPrimary, 0.28f) : p.ButtonBg))
+        using (ImRaii.PushColor(ImGuiCol.ButtonHovered, managed ? MaidColors.WithAlpha(p.AccentPrimary, 0.42f) : p.ButtonHovered))
+        using (ImRaii.PushColor(ImGuiCol.Border, managed ? p.AccentPrimary : p.Border))
+        {
+            if (ImGui.Button($"{autoFillLabel}##autoFillToggle", new Vector2(buttonWidth, 28f * s.Scale)))
+            {
+                managed = !managed;
+                _planningSettings.OrganizationMode = managed ? OrganizationMode.MaidManaged : OrganizationMode.UserDefined;
+                _onPersistSettings();
+                _statusMessage = managed
+                    ? "Auto-fill enabled — the Maid will fill empty retainer roles automatically."
+                    : "Auto-fill disabled — using your custom category assignments only.";
+            }
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted("Let the Maid manage retainer categories automatically (only fills empty roles).");
+            }
+        }
+
+        ImGui.EndTable();
+    }
+
+    private void DrawInventorySidebar(
+        IReadOnlyList<ReceiverView> receivers,
+        float width,
+        float height,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, p.PanelBg);
+        using var border = ImRaii.PushColor(ImGuiCol.Border, p.Border);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f * s.Scale, 10f * s.Scale));
+        using var child = ImRaii.Child("##InventorySidebar", new Vector2(width, height), true);
+        if (!child)
+        {
+            return;
+        }
+
+        ImGui.TextColored(p.AccentPrimary, "INVENTORIES");
+        ImGui.Spacing();
+
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputTextWithHint("##inventorySearch", "Search...", ref _inventorySearch, 64);
+        ImGui.Spacing();
+
+        var filter = _inventorySearch.Trim();
+        using var list = ImRaii.Child("##InventorySidebarList", new Vector2(0f, 0f), false);
+        if (!list)
+        {
+            return;
+        }
+
+        var itemHeight = (s.Density == MaidUiDensity.Compact ? 28f : 32f) * s.Scale;
+        var matchedAny = false;
+
+        foreach (var receiver in receivers)
+        {
+            var role = receiver.Snapshot is { } snap ? _draft.GetOrCreateDraftRole(snap) : null;
+            var displayName = receiver.Snapshot is not null && !string.IsNullOrWhiteSpace(receiver.Snapshot.DisplayName)
+                ? receiver.Snapshot.DisplayName
+                : receiver.DisplayName;
+
+            if (!string.IsNullOrEmpty(filter)
+                && !displayName.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                && !(role?.RoleName.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                continue;
+            }
+
+            matchedAny = true;
+            var isSelected = string.Equals(receiver.Key, _selectedReceiverKey, StringComparison.Ordinal);
+            var isModified = _draft.IsReceiverModified(receiver, _planningSettings);
+            var isExcluded = role?.ExcludedFromPlanning == true;
+
+            var rowWidth = MathF.Max(24f, ImGui.GetContentRegionAvail().X);
+            var pos = ImGui.GetCursorScreenPos();
+            var clicked = ImGui.InvisibleButton($"##inv_{receiver.Key}", new Vector2(rowWidth, itemHeight));
+            var hovered = ImGui.IsItemHovered();
+            var drawList = ImGui.GetWindowDrawList();
+            var max = new Vector2(pos.X + rowWidth, pos.Y + itemHeight);
+
+            if (isSelected)
+            {
+                drawList.AddRectFilled(pos, max, MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.22f)), s.FrameRounding);
+                drawList.AddRect(pos, max, MaidColors.ToU32(MaidColors.WithAlpha(p.AccentPrimary, 0.78f)), s.FrameRounding);
+            }
+            else if (hovered)
+            {
+                drawList.AddRectFilled(pos, max, MaidColors.ToU32(p.ButtonHovered), s.FrameRounding);
+            }
+
+            // Right-side compact status tag (occupancy % or Off) + dirty dot
+            var rightEdge = max.X - (8f * s.Scale);
+            var textY = pos.Y + ((itemHeight - ImGui.GetFontSize()) * 0.5f);
+
+            if (isModified)
+            {
+                var dotRadius = 3.2f * s.Scale;
+                drawList.AddCircleFilled(
+                    new Vector2(rightEdge - dotRadius, pos.Y + (itemHeight * 0.5f)),
+                    dotRadius,
+                    MaidColors.ToU32(p.AccentPrimary));
+                rightEdge -= (dotRadius * 2f) + (6f * s.Scale);
+            }
+
+            string? rightTag = null;
+            var rightTagColor = p.TextMuted;
+            if (isExcluded)
+            {
+                rightTag = "Off";
+                rightTagColor = MaidColors.StatusStale;
+            }
+            else if (receiver.Snapshot is { Capacity: > 0 } snapMeta)
+            {
+                var pct = (int)Math.Round(100.0 * snapMeta.Items.Count / snapMeta.Capacity);
+                rightTag = $"{pct}%";
+                rightTagColor = pct >= 90 ? MaidColors.StatusStale : p.TextMuted;
+            }
+
+            if (!string.IsNullOrEmpty(rightTag))
+            {
+                var tagWidth = ImGui.CalcTextSize(rightTag).X;
+                rightEdge -= tagWidth;
+                drawList.AddText(new Vector2(rightEdge, textY), MaidColors.ToU32(rightTagColor), rightTag);
+                rightEdge -= 6f * s.Scale;
+            }
+
+            var labelX = pos.X + (10f * s.Scale);
+            var textColor = isSelected
+                ? p.TextPrimary
+                : isExcluded
+                    ? p.TextMuted
+                    : p.TextSecondary;
+
+            var maxLabelWidth = MathF.Max(20f, rightEdge - labelX);
+            var clippedLabel = TruncateText(displayName, maxLabelWidth);
+            drawList.AddText(new Vector2(labelX, textY), MaidColors.ToU32(textColor), clippedLabel);
+
+            if (clicked)
+            {
+                _selectedReceiverKey = receiver.Key;
+            }
+
+            if (hovered)
+            {
+                using var tip = ImRaii.Tooltip();
+                if (tip.Alive)
+                {
+                    ImGui.TextColored(p.TextPrimary, displayName);
+                    if (role is not null && !string.IsNullOrWhiteSpace(role.RoleName)
+                        && !string.Equals(role.RoleName, displayName, StringComparison.Ordinal))
+                    {
+                        ImGui.TextColored(p.AccentSecondary, $"Role label: {role.RoleName}");
+                    }
+
+                    if (receiver.Snapshot is { } sSnap)
+                    {
+                        var free = Math.Max(0, sSnap.Capacity - sSnap.Items.Count);
+                        ImGui.TextColored(p.TextSecondary, $"{sSnap.Items.Count} / {sSnap.Capacity} slots · {free} free · {sSnap.Access}");
+                    }
+                    else
+                    {
+                        ImGui.TextColored(p.TextMuted, "Template receiver (not scanned yet)");
+                    }
+
+                    if (isExcluded)
+                    {
+                        ImGui.TextColored(MaidColors.StatusStale, "Excluded from planning");
+                    }
+
+                    if (isModified)
+                    {
+                        ImGui.TextColored(p.AccentPrimary, "Has unsaved changes");
+                    }
+                }
+            }
+        }
+
+        if (!matchedAny)
+        {
+            ImGui.TextColored(p.TextMuted, "No inventories match.");
+        }
+    }
+
+    private void DrawAssignmentEditor(
+        ReceiverView selected,
+        RetainerRoleConfig? draftRole,
+        HeuristicCategoryPriorities draftHeuristic,
+        IReadOnlyList<RefinedHeuristicCategory> heuristicCategories,
+        Dictionary<string, CategoryMatch> categoryMatches,
+        float width,
+        float height,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, p.PanelBg);
+        using var border = ImRaii.PushColor(ImGuiCol.Border, p.Border);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * s.Scale, 10f * s.Scale));
+        using var child = ImRaii.Child("##AssignmentEditor", new Vector2(width, height), true);
+        if (!child)
+        {
+            return;
+        }
+
+        var canCustomizeRole = selected.Snapshot is { Type: ContainerType.Retainer or ContainerType.Saddlebag or ContainerType.PremiumSaddlebag }
+            && draftRole is not null;
+
+        // Editor Header Row
+        var displayNameUpper = selected.DisplayName.ToUpperInvariant();
+        ImGui.TextColored(p.TextPrimary, displayNameUpper);
+        ImGui.SameLine(0f, 6f * s.Scale);
+        ImGui.TextColored(p.TextMuted, "/");
+        ImGui.SameLine(0f, 6f * s.Scale);
+        ImGui.TextColored(p.TextSecondary, "ASSIGNMENT EDITOR");
+
+        if (canCustomizeRole)
+        {
+            var settingsLabel = _showCompartmentSettings ? "Hide Settings" : "Settings";
+            var btnWidth = ImGui.CalcTextSize(settingsLabel).X + (36f * s.Scale);
+            var excludedWidth = draftRole!.ExcludedFromPlanning ? (74f * s.Scale) : 0f;
+            var rightEdge = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+            ImGui.SameLine(0f, 8f * s.Scale);
+            var rightX = rightEdge - btnWidth - excludedWidth;
+            if (rightX > ImGui.GetCursorPosX())
+            {
+                ImGui.SetCursorPosX(rightX);
+            }
+
+            if (draftRole.ExcludedFromPlanning)
+            {
+                MaidBadge.Draw("Excluded", MaidColors.StatusStale, theme, "This inventory is excluded from automatic planning.");
+                ImGui.SameLine(0f, 6f * s.Scale);
+            }
+
+            if (MaidButton.Small(FontAwesomeIcon.SlidersH, settingsLabel, theme, active: _showCompartmentSettings, id: "toggleRoleSettings"))
+            {
+                _showCompartmentSettings = !_showCompartmentSettings;
+            }
+        }
+
+        // Subtitle: Capacity & customized role metadata
+        if (selected.Snapshot is { } snap)
+        {
+            var free = Math.Max(0, snap.Capacity - snap.Items.Count);
+            var subtitle = $"{snap.Items.Count} / {snap.Capacity} slots occupied · {free} free";
+            if (canCustomizeRole && draftRole is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(draftRole.RoleName)
+                    && !string.Equals(draftRole.RoleName, selected.DisplayName, StringComparison.Ordinal))
+                {
+                    subtitle += $" · Role: {draftRole.RoleName}";
+                }
+
+                if (Math.Abs(draftRole.MaxCategoryShare - 0.60) >= 0.005)
+                {
+                    subtitle += $" · Max share {draftRole.MaxCategoryShare:P0}";
+                }
+            }
+
+            ImGui.TextColored(p.TextMuted, subtitle);
+        }
+        else
+        {
+            ImGui.TextColored(p.TextMuted, "Template receiver · Scan containers to load live slot capacity");
+        }
+
+        // Contextual Compartment Settings Panel (only shown on demand)
+        if (_showCompartmentSettings && canCustomizeRole && draftRole is not null)
+        {
+            ImGui.Spacing();
+            DrawContextualRoleSettings(draftRole, theme);
+        }
+
+        ImGui.Spacing();
+
+        // Assignment Toolbar: View Mode Switcher + Category Filter
+        DrawAssignmentToolbar(draftRole, draftHeuristic, theme);
+        ImGui.Spacing();
+
+        // Main Category Table (fills remaining height of the AssignmentEditor panel)
+        switch (_viewMode)
+        {
+            case AssignmentViewMode.StorageGroups:
+                DrawStorageGroupsTable(selected, draftRole, theme);
+                break;
+            case AssignmentViewMode.LuminaCategories:
+                DrawLuminaCategoriesTable(selected, draftRole, theme);
+                break;
+            case AssignmentViewMode.HeuristicRules:
+                DrawHeuristicRulesTable(selected, draftHeuristic, heuristicCategories, categoryMatches, theme);
+                break;
+        }
+    }
+
+    private void DrawContextualRoleSettings(RetainerRoleConfig draftRole, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var card = MaidPanel.BeginCard("##ContextualRoleSettings", theme, border: true);
+        ImGui.TextColored(p.AccentSecondary, "Compartment Settings");
+        ImGui.Spacing();
+
+        var roleName = draftRole.RoleName;
+        ImGui.SetNextItemWidth(190f * s.Scale);
+        if (ImGui.InputText("Role Label##roleLabel", ref roleName, 64))
+        {
+            draftRole.RoleName = roleName;
+        }
+
+        ImGui.SameLine(0f, 14f * s.Scale);
+        var maxCat = (float)draftRole.MaxCategoryShare;
+        ImGui.SetNextItemWidth(130f * s.Scale);
+        if (ImGui.SliderFloat("Max Share##maxCatShare", ref maxCat, 0.10f, 1.00f, "%.0f%%"))
+        {
+            draftRole.MaxCategoryShare = Math.Clamp(maxCat, 0.10, 1.0);
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted("Maximum share of this container that a single category may occupy.");
+            }
+        }
+
+        ImGui.SameLine(0f, 14f * s.Scale);
+        var excluded = draftRole.ExcludedFromPlanning;
+        if (ImGui.Checkbox("Exclude from Planning##excludeContainer", ref excluded))
+        {
+            draftRole.ExcludedFromPlanning = excluded;
+        }
+    }
+
+    private void DrawAssignmentToolbar(
+        RetainerRoleConfig? draftRole,
+        HeuristicCategoryPriorities draftHeuristic,
+        MaidTheme theme)
+    {
+        var s = theme.Style;
+
+        var sgCount = (draftRole?.PreferredStorageGroups.Count ?? 0) + (draftRole?.SecondaryStorageGroups.Count ?? 0);
+        var luminaCount = (draftRole?.PreferredUiCategories.Count ?? 0) + (draftRole?.SecondaryCategories.Count ?? 0);
+        var heurCount = draftHeuristic.PreferredRuleIds.Count + draftHeuristic.SecondaryRuleIds.Count;
+
+        var sgLabel = sgCount > 0 ? $"Storage Groups ({sgCount})" : "Storage Groups";
+        var luminaLabel = luminaCount > 0 ? $"Lumina ({luminaCount})" : "Lumina";
+        var heurLabel = heurCount > 0 ? $"Heuristic ({heurCount})" : "Heuristic";
+
+        if (MaidButton.Small($"{sgLabel}##mode_sg", theme, active: _viewMode == AssignmentViewMode.StorageGroups))
+        {
+            _viewMode = AssignmentViewMode.StorageGroups;
+        }
+        ImGui.SameLine(0f, 6f * s.Scale);
+        if (MaidButton.Small($"{luminaLabel}##mode_lumina", theme, active: _viewMode == AssignmentViewMode.LuminaCategories))
+        {
+            _viewMode = AssignmentViewMode.LuminaCategories;
+        }
+        ImGui.SameLine(0f, 6f * s.Scale);
+        if (MaidButton.Small($"{heurLabel}##mode_heur", theme, active: _viewMode == AssignmentViewMode.HeuristicRules))
+        {
+            _viewMode = AssignmentViewMode.HeuristicRules;
+        }
+
+        var remaining = ImGui.GetContentRegionAvail().X;
+        var filterWidth = MathF.Min(195f * s.Scale, MathF.Max(110f * s.Scale, remaining - 10f * s.Scale));
+        if (remaining >= 130f * s.Scale)
+        {
+            ImGui.SameLine(0f, MathF.Max(8f * s.Scale, remaining - filterWidth));
+            ImGui.SetNextItemWidth(filterWidth);
+            ImGui.InputTextWithHint("##categoryFilter", "Filter categories...", ref _categorySearch, 64);
+        }
+        else
+        {
+            ImGui.SetNextItemWidth(-1f);
+            ImGui.InputTextWithHint("##categoryFilter", "Filter categories...", ref _categorySearch, 64);
+        }
+    }
+
+    private void DrawStorageGroupsTable(ReceiverView selected, RetainerRoleConfig? role, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        if (selected.Snapshot is null || role is null)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(p.TextMuted, "Scan containers first to assign Storage Groups for this inventory, or switch to the Heuristic tab to configure pre-scan rules.");
+            return;
+        }
+
+        var filter = _categorySearch.Trim();
+        var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX;
+
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * s.Scale, 6f * s.Scale));
+        if (!ImGui.BeginTable("##StorageGroupsTable", 4, tableFlags))
+        {
+            return;
+        }
+
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("Category", ImGuiTableColumnFlags.WidthStretch, 0.52f);
+        ImGui.TableSetupColumn("Main", ImGuiTableColumnFlags.WidthFixed, 86f * s.Scale);
+        ImGui.TableSetupColumn("Secondary", ImGuiTableColumnFlags.WidthFixed, 92f * s.Scale);
+        ImGui.TableSetupColumn("Stacks", ImGuiTableColumnFlags.WidthStretch, 0.22f);
+        ImGui.TableHeadersRow();
+
+        foreach (var group in Enum.GetValues<StorageGroup>())
+        {
+            if (group == StorageGroup.Miscellaneous)
+            {
+                continue;
+            }
+
+            var name = StorageGroupResolver.DisplayName(group);
+            if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            AlignTextInRow(s.Scale);
+            ImGui.TextColored(p.TextPrimary, name);
+
+            ImGui.TableNextColumn();
+            var isMain = role.PreferredStorageGroups.Contains(group);
+            if (DrawTogglePill($"sg_main_{group}", isMain, p.AccentPrimary, theme, "Set as Main (preferred) category"))
+            {
+                if (!isMain)
+                {
+                    role.PreferredStorageGroups.Add(group);
+                    role.SecondaryStorageGroups.Remove(group);
+                }
+                else
+                {
+                    role.PreferredStorageGroups.Remove(group);
+                }
+            }
+
+            ImGui.TableNextColumn();
+            var isSecondary = role.SecondaryStorageGroups.Contains(group);
+            if (DrawTogglePill($"sg_sec_{group}", isSecondary, p.AccentSecondary, theme, "Set as Secondary (overflow) category"))
+            {
+                if (!isSecondary)
+                {
+                    role.SecondaryStorageGroups.Add(group);
+                    role.PreferredStorageGroups.Remove(group);
+                }
+                else
+                {
+                    role.SecondaryStorageGroups.Remove(group);
+                }
+            }
+
+            ImGui.TableNextColumn();
+            AlignTextInRow(s.Scale);
+            var stackCount = _draft.GetTotalStacksForStorageGroup(group);
+            if (stackCount > 0)
+            {
+                ImGui.TextColored(p.TextSecondary, $"{stackCount:N0}");
+            }
+            else
+            {
+                ImGui.TextColored(p.TextMuted, "—");
+            }
+        }
+
+        ImGui.EndTable();
+    }
+
+    private void DrawLuminaCategoriesTable(ReceiverView selected, RetainerRoleConfig? role, MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        if (selected.Snapshot is null || role is null)
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(p.TextMuted, "Scan containers first to assign Lumina UI categories for this inventory.");
+            return;
+        }
+
+        var filter = _categorySearch.Trim();
+        var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX;
+
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * s.Scale, 5f * s.Scale));
+        if (!ImGui.BeginTable("##LuminaCategoriesTable", 4, tableFlags))
+        {
+            return;
+        }
+
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("Lumina Category", ImGuiTableColumnFlags.WidthStretch, 0.52f);
+        ImGui.TableSetupColumn("Main", ImGuiTableColumnFlags.WidthFixed, 86f * s.Scale);
+        ImGui.TableSetupColumn("Secondary", ImGuiTableColumnFlags.WidthFixed, 92f * s.Scale);
+        ImGui.TableSetupColumn("Stacks", ImGuiTableColumnFlags.WidthStretch, 0.22f);
+        ImGui.TableHeadersRow();
+
+        foreach (var cat in _metadata.GetAllUiCategoryNames())
+        {
+            if (!string.IsNullOrEmpty(filter) && !cat.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            AlignTextInRow(s.Scale);
+            ImGui.TextColored(p.TextPrimary, cat);
+
+            ImGui.TableNextColumn();
+            var isMain = role.PreferredUiCategories.Contains(cat);
+            if (DrawTogglePill($"lum_main_{cat}", isMain, p.AccentPrimary, theme, "Set as Main Lumina category"))
+            {
+                if (!isMain)
+                {
+                    role.PreferredUiCategories.Add(cat);
+                    role.SecondaryCategories.Remove(cat);
+                }
+                else
+                {
+                    role.PreferredUiCategories.Remove(cat);
+                }
+            }
+
+            ImGui.TableNextColumn();
+            var isSecondary = role.SecondaryCategories.Contains(cat);
+            if (DrawTogglePill($"lum_sec_{cat}", isSecondary, p.AccentSecondary, theme, "Set as Secondary Lumina category"))
+            {
+                if (!isSecondary)
+                {
+                    role.SecondaryCategories.Add(cat);
+                    role.PreferredUiCategories.Remove(cat);
+                }
+                else
+                {
+                    role.SecondaryCategories.Remove(cat);
+                }
+            }
+
+            ImGui.TableNextColumn();
+            AlignTextInRow(s.Scale);
+            var stackCount = _draft.GetTotalStacksForUiCategory(cat);
+            if (stackCount > 0)
+            {
+                ImGui.TextColored(p.TextSecondary, $"{stackCount:N0}");
+            }
+            else
+            {
+                ImGui.TextColored(p.TextMuted, "—");
+            }
+        }
+
+        ImGui.EndTable();
+    }
+
+    private void DrawHeuristicRulesTable(
+        ReceiverView selected,
+        HeuristicCategoryPriorities assignment,
+        IReadOnlyList<RefinedHeuristicCategory> categories,
+        Dictionary<string, CategoryMatch> categoryMatches,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var filter = _categorySearch.Trim();
+        var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX;
+
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * s.Scale, 6f * s.Scale));
+        if (!ImGui.BeginTable("##HeuristicCategoriesTable", 4, tableFlags))
+        {
+            return;
+        }
+
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("Heuristic Rule", ImGuiTableColumnFlags.WidthStretch, 0.44f);
+        ImGui.TableSetupColumn("Main", ImGuiTableColumnFlags.WidthFixed, 82f * s.Scale);
+        ImGui.TableSetupColumn("Secondary", ImGuiTableColumnFlags.WidthFixed, 88f * s.Scale);
+        ImGui.TableSetupColumn("Matched / Target", ImGuiTableColumnFlags.WidthStretch, 0.34f);
+        ImGui.TableHeadersRow();
+
+        foreach (var category in categories)
+        {
+            if (!string.IsNullOrEmpty(filter)
+                && !category.SubCategory.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                && !category.MacroCategory.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextColored(p.TextPrimary, category.SubCategory);
+            ImGui.TextColored(p.TextMuted, category.MacroCategory);
+
+            ImGui.TableNextColumn();
+            var isMain = assignment.PreferredRuleIds.Contains(category.RuleId);
+            if (DrawTogglePill($"heur_main_{category.RuleId}", isMain, p.AccentPrimary, theme, "Set as Main heuristic rule"))
+            {
+                if (!isMain)
+                {
+                    assignment.PreferredRuleIds.Add(category.RuleId);
+                    assignment.SecondaryRuleIds.Remove(category.RuleId);
+                }
+                else
+                {
+                    assignment.PreferredRuleIds.Remove(category.RuleId);
+                }
+                _draft.SyncHeuristicToRole(selected, assignment);
+            }
+
+            ImGui.TableNextColumn();
+            var isSecondary = assignment.SecondaryRuleIds.Contains(category.RuleId);
+            if (DrawTogglePill($"heur_sec_{category.RuleId}", isSecondary, p.AccentSecondary, theme, "Set as Secondary heuristic rule"))
+            {
+                if (!isSecondary)
+                {
+                    assignment.SecondaryRuleIds.Add(category.RuleId);
+                    assignment.PreferredRuleIds.Remove(category.RuleId);
+                }
+                else
+                {
+                    assignment.SecondaryRuleIds.Remove(category.RuleId);
+                }
+                _draft.SyncHeuristicToRole(selected, assignment);
+            }
+
+            ImGui.TableNextColumn();
+            ImGui.TextColored(p.TextSecondary, $"{category.TargetStorage} · {category.DefaultAction}");
+            if (category.HardLocked)
+            {
+                ImGui.SameLine(0f, 6f * s.Scale);
+                ImGui.TextColored(p.AccentGold, "Hard lock");
+            }
+
+            if (categoryMatches.TryGetValue(category.RuleId, out var match))
+            {
+                ImGui.TextColored(p.AccentSecondary, $"{match.Items.Count} stack(s) · {match.Quantity:N0} items");
+                ImGui.SameLine(0f, 6f * s.Scale);
+                ImGui.PushID(category.RuleId);
+                if (MaidButton.Icon(FontAwesomeIcon.ThLarge, theme, "showMatchingItems", "Show items matched by this rule"))
+                {
+                    _activeCategoryRuleId = category.RuleId;
+                    _openCategoryPopupPending = true;
+                }
+                ImGui.PopID();
+            }
+            else
+            {
+                ImGui.TextColored(p.TextMuted, "0 matching stacks");
+            }
+        }
+
+        ImGui.EndTable();
+    }
+
+    private void DrawPlanSummary(
+        ReceiverView selected,
+        LivePlanSummary summary,
+        float width,
+        float height,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+
+        using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, p.PanelBg);
+        using var border = ImRaii.PushColor(ImGuiCol.Border, p.Border);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * s.Scale, 10f * s.Scale));
+        using var child = ImRaii.Child("##PlanSummary", new Vector2(width, height), true);
+        if (!child)
+        {
+            return;
+        }
+
+        ImGui.TextColored(p.AccentPrimary, "PLAN SUMMARY");
+        ImGui.Spacing();
+
+        // 1. Capacity Indicator
+        ImGui.TextColored(p.TextSecondary, summary.HasPlan ? "Planned capacity" : "Capacity");
+        if (summary.HasSnapshot)
+        {
+            ImGui.SetWindowFontScale(1.22f);
+            ImGui.TextColored(p.TextPrimary, $"{summary.OccupiedSlots} / {summary.EffectiveCapacity} slots");
+            ImGui.SetWindowFontScale(1.0f);
+
+            ImGui.Spacing();
+            MaidProgressBar.DrawCapacityBar(
+                summary.OccupiedSlots,
+                summary.EffectiveCapacity,
+                theme,
+                customOverlay: " ",
+                originalSlots: summary.HasPlan ? summary.OriginalOccupiedSlots : null);
+
+            var pct = (int)Math.Round(summary.OccupancyFraction * 100f);
+            ImGui.TextColored(p.TextMuted, $"{pct}% occupied · {summary.FreeSlots} free");
+
+            if (summary.HasPlan && (summary.IncomingCount > 0 || summary.OutgoingCount > 0))
+            {
+                ImGui.TextColored(p.AccentSecondary, $"+{summary.IncomingCount} incoming · -{summary.OutgoingCount} outgoing");
+            }
+        }
+        else
+        {
+            ImGui.TextColored(p.TextMuted, "Not scanned yet");
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        // 2. Live Assignment Impact (updates immediately on every toggle)
+        ImGui.TextColored(p.TextSecondary, "Active rules (live)");
+        var mainTotal = summary.MainStorageGroupCount + summary.MainUiCategoryCount + summary.MainHeuristicCount;
+        var secTotal = summary.SecondaryStorageGroupCount + summary.SecondaryUiCategoryCount + summary.SecondaryHeuristicCount;
+
+        DrawKeyValueRow("Main categories", mainTotal.ToString(), mainTotal > 0 ? p.AccentPrimary : p.TextMuted);
+        DrawKeyValueRow("Secondary categories", secTotal.ToString(), secTotal > 0 ? p.AccentSecondary : p.TextMuted);
+
+        if (summary.HasSnapshot && (summary.EstimatedMainMatchingStacks > 0 || summary.EstimatedSecondaryMatchingStacks > 0))
+        {
+            DrawKeyValueRow("Est. main stacks", summary.EstimatedMainMatchingStacks.ToString("N0"), p.TextSecondary);
+            if (summary.EstimatedSecondaryMatchingStacks > 0)
+            {
+                DrawKeyValueRow("Est. secondary stacks", summary.EstimatedSecondaryMatchingStacks.ToString("N0"), p.TextMuted);
+            }
+        }
+
+        // 3. Validation Warnings
+        if (summary.Warnings.Count > 0)
+        {
+            ImGui.Spacing();
+            foreach (var warning in summary.Warnings)
+            {
+                var iconColor = warning.IsCaution ? MaidColors.StatusStale : p.AccentSecondary;
+                var icon = warning.IsCaution ? FontAwesomeIcon.ExclamationTriangle : FontAwesomeIcon.InfoCircle;
+                MaidIcon.Draw(icon, iconColor);
+                ImGui.SameLine(0f, 6f * s.Scale);
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextColored(warning.IsCaution ? MaidColors.StatusStale : p.TextMuted, warning.Message);
+                ImGui.PopTextWrapPos();
+            }
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        // 4. Category Distribution (Top categories)
+        ImGui.TextColored(p.TextSecondary, summary.HasPlan ? "Top categories (planned)" : "Top categories");
+        ImGui.Spacing();
+
+        if (summary.TopCategories.Count == 0)
+        {
+            ImGui.TextColored(p.TextMuted, summary.HasSnapshot
+                ? $"No items in {selected.DisplayName}."
+                : "Scan containers to see category distribution.");
+        }
+        else
+        {
+            foreach (var entry in summary.TopCategories)
+            {
+                DrawKeyValueRow(entry.Name, entry.SlotCount.ToString(), p.TextSecondary);
+            }
+        }
+    }
+
+    private void DrawStickySaveBar(
+        IReadOnlyList<ReceiverView> receivers,
+        ReceiverView selected,
+        bool hasState,
+        float height,
+        MaidTheme theme)
+    {
+        var p = theme.Palette;
+        var s = theme.Style;
+        var modifiedCount = _draft.CountModifiedAssignments(_planningSettings);
+        var isDirty = modifiedCount > 0;
+
+        var barBg = isDirty ? MaidColors.WithAlpha(p.AccentPrimary, 0.14f) : p.PanelBg;
+        var barBorder = isDirty ? MaidColors.WithAlpha(p.AccentPrimary, 0.72f) : p.Border;
+
+        using var bg = ImRaii.PushColor(ImGuiCol.ChildBg, barBg);
+        using var border = ImRaii.PushColor(ImGuiCol.Border, barBorder);
+        using var pad = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f * s.Scale, 7f * s.Scale));
+        using var bar = ImRaii.Child("##StickySaveBar", new Vector2(0f, height), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!bar)
+        {
+            return;
+        }
+
+        var startX = ImGui.GetCursorPosX();
+        var availWidth = ImGui.GetContentRegionAvail().X;
+        var textOffsetY = MathF.Max(0f, ((height - (14f * s.Scale)) - ImGui.GetFontSize()) * 0.5f);
+
+        // Left status text
+        var cursorY = ImGui.GetCursorPosY();
+        ImGui.SetCursorPosY(cursorY + textOffsetY);
+        if (isDirty)
+        {
+            var noun = modifiedCount == 1 ? "assignment" : "assignments";
+            ImGui.TextColored(p.TextPrimary, $"Unsaved changes · {modifiedCount} {noun} modified");
+        }
+        else if (!string.IsNullOrWhiteSpace(_statusMessage))
+        {
+            ImGui.TextColored(MaidColors.StatusSuccess, _statusMessage);
+        }
+        else
+        {
+            ImGui.TextColored(p.TextMuted, "All assignments saved");
+        }
+
+        // Right action buttons
+        var saveLabel = "Save & recalculate";
+        var saveWidth = ImGui.CalcTextSize(saveLabel).X + (44f * s.Scale);
+        var discardWidth = isDirty ? ImGui.CalcTextSize("Discard").X + (24f * s.Scale) : 0f;
+        var totalButtonsWidth = saveWidth + (isDirty ? discardWidth + (8f * s.Scale) : 0f);
+
+        ImGui.SameLine();
+        ImGui.SetCursorPosY(cursorY);
+        var buttonsX = MathF.Max(ImGui.GetCursorPosX() + (8f * s.Scale), startX + availWidth - totalButtonsWidth);
+        ImGui.SetCursorPosX(buttonsX);
+
+        if (isDirty)
+        {
+            if (MaidButton.Neutral("Discard##discardAssignmentChanges", theme, new Vector2(discardWidth, 26f * s.Scale)))
+            {
+                _draft.SyncFromSettings(_planningSettings);
+                _statusMessage = "Discarded unsaved assignment changes.";
+            }
+            ImGui.SameLine(0f, 8f * s.Scale);
+        }
+
+        var saveClicked = isDirty
+            ? MaidButton.Primary(FontAwesomeIcon.Save, saveLabel, theme, new Vector2(saveWidth, 26f * s.Scale), id: "saveHeuristicAssignments")
+            : MaidButton.Secondary(FontAwesomeIcon.Save, saveLabel, theme, new Vector2(saveWidth, 26f * s.Scale), id: "saveHeuristicAssignments");
+
+        if (saveClicked)
+        {
+            _draft.CommitToSettings(_planningSettings, receivers);
             _onPersistSettings();
             if (hasState)
             {
@@ -219,236 +1089,110 @@ public sealed class AssignmentsWindow
         }
     }
 
-    private void DrawHeuristicCategoriesTable(
-        ReceiverView selected,
-        HeuristicCategoryPriorities assignment,
-        IReadOnlyList<RefinedHeuristicCategory> categories,
-        Dictionary<string, CategoryMatch> categoryMatches,
-        MaidTheme theme)
+    private static bool DrawTogglePill(string id, bool active, Vector4 accent, MaidTheme theme, string tooltip)
     {
         var p = theme.Palette;
         var s = theme.Style;
-
-        if (ImGui.BeginTable("##HeuristicCategories", 4,
-                ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY))
+        var pillWidth = 64f * s.Scale;
+        var pillHeight = 24f * s.Scale;
+        var colAvail = ImGui.GetContentRegionAvail().X;
+        if (colAvail > pillWidth)
         {
-            ImGui.TableSetupColumn("Priority", ImGuiTableColumnFlags.WidthFixed, 72f * s.Scale);
-            ImGui.TableSetupColumn("Secondary", ImGuiTableColumnFlags.WidthFixed, 82f * s.Scale);
-            ImGui.TableSetupColumn("Refined heuristic category", ImGuiTableColumnFlags.WidthStretch, 0.58f);
-            ImGui.TableSetupColumn("Engine destination", ImGuiTableColumnFlags.WidthStretch, 0.42f);
-            ImGui.TableHeadersRow();
-
-            foreach (var category in categories)
-            {
-                ImGui.TableNextRow();
-                ImGui.TableNextColumn();
-                var preferred = assignment.PreferredRuleIds.Contains(category.RuleId);
-                if (ImGui.Checkbox($"##preferred_{category.RuleId}", ref preferred))
-                {
-                    if (preferred)
-                    {
-                        assignment.PreferredRuleIds.Add(category.RuleId);
-                        assignment.SecondaryRuleIds.Remove(category.RuleId);
-                    }
-                    else assignment.PreferredRuleIds.Remove(category.RuleId);
-                    SaveAssignmentChange(selected, assignment);
-                }
-
-                ImGui.TableNextColumn();
-                var secondary = assignment.SecondaryRuleIds.Contains(category.RuleId);
-                if (ImGui.Checkbox($"##secondary_{category.RuleId}", ref secondary))
-                {
-                    if (secondary)
-                    {
-                        assignment.SecondaryRuleIds.Add(category.RuleId);
-                        assignment.PreferredRuleIds.Remove(category.RuleId);
-                    }
-                    else assignment.SecondaryRuleIds.Remove(category.RuleId);
-                    SaveAssignmentChange(selected, assignment);
-                }
-
-                ImGui.TableNextColumn();
-                ImGui.TextColored(p.TextPrimary, category.SubCategory);
-                ImGui.TextColored(p.TextMuted, category.MacroCategory);
-                if (categoryMatches.TryGetValue(category.RuleId, out var match))
-                {
-                    ImGui.SameLine();
-                    ImGui.TextColored(p.AccentSecondary, $"· {match.Items.Count} stack(s), {match.Quantity:N0} items");
-                }
-                ImGui.SameLine();
-                ImGui.PushID(category.RuleId);
-                if (MaidButton.Icon(FontAwesomeIcon.ThLarge, theme, "showMatchingItems", "Show items matched by this rule"))
-                {
-                    _activeCategoryRuleId = category.RuleId;
-                    _openCategoryPopupPending = true;
-                }
-                ImGui.PopID();
-
-                ImGui.TableNextColumn();
-                ImGui.TextColored(p.TextSecondary, $"{category.TargetStorage} · {category.DefaultAction}");
-                if (category.HardLocked)
-                {
-                    ImGui.SameLine();
-                    ImGui.TextColored(p.AccentGold, "Hard lock");
-                }
-            }
-
-            ImGui.EndTable();
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ((colAvail - pillWidth) * 0.5f));
         }
+
+        var pos = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton($"##{id}", new Vector2(pillWidth, pillHeight));
+        var hovered = ImGui.IsItemHovered();
+        var drawList = ImGui.GetWindowDrawList();
+        var max = new Vector2(pos.X + pillWidth, pos.Y + pillHeight);
+
+        var fill = active
+            ? MaidColors.WithAlpha(accent, hovered ? 0.38f : 0.26f)
+            : hovered ? p.FrameBgHovered : p.FrameBg;
+        var borderCol = active
+            ? MaidColors.WithAlpha(accent, 0.80f)
+            : p.BorderSubtle;
+
+        drawList.AddRectFilled(pos, max, MaidColors.ToU32(fill), s.FrameRounding);
+        drawList.AddRect(pos, max, MaidColors.ToU32(borderCol), s.FrameRounding);
+
+        if (active)
+        {
+            var iconSize = MaidIcon.CalcSize(FontAwesomeIcon.Check);
+            var iconPos = new Vector2(
+                pos.X + ((pillWidth - iconSize.X) * 0.5f),
+                pos.Y + ((pillHeight - iconSize.Y) * 0.5f));
+            MaidIcon.DrawAt(drawList, iconPos, FontAwesomeIcon.Check, accent);
+        }
+        else
+        {
+            var dashHalf = 5f * s.Scale;
+            var midX = pos.X + (pillWidth * 0.5f);
+            var midY = pos.Y + (pillHeight * 0.5f);
+            drawList.AddLine(
+                new Vector2(midX - dashHalf, midY),
+                new Vector2(midX + dashHalf, midY),
+                MaidColors.ToU32(p.TextMuted),
+                MathF.Max(1.2f, 1.5f * s.Scale));
+        }
+
+        if (hovered && !string.IsNullOrEmpty(tooltip))
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted(tooltip);
+            }
+        }
+
+        return clicked;
     }
 
-    private void DrawRoleCategoriesAndPlannedFill(
-        ReceiverView selected,
-        RetainerRoleConfig? role,
-        MaidTheme theme)
+    private static void AlignTextInRow(float scale)
     {
-        var p = theme.Palette;
-        var s = theme.Style;
+        var rowH = 24f * scale;
+        var textH = ImGui.GetFontSize();
+        var offset = MathF.Max(0f, (rowH - textH) * 0.5f);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + offset);
+    }
 
-        if (selected.Snapshot is null || role is null)
+    private static void DrawKeyValueRow(string label, string value, Vector4 valueColor)
+    {
+        var avail = ImGui.GetContentRegionAvail().X;
+        var valueWidth = ImGui.CalcTextSize(value).X;
+        var maxLabelWidth = MathF.Max(24f, avail - valueWidth - 10f);
+        ImGui.TextUnformatted(TruncateText(label, maxLabelWidth));
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(4f, ImGui.GetContentRegionAvail().X - valueWidth));
+        ImGui.TextColored(valueColor, value);
+    }
+
+    private static string TruncateText(string text, float maxWidth)
+    {
+        if (ImGui.CalcTextSize(text).X <= maxWidth || text.Length <= 3)
         {
-            ImGui.TextColored(p.TextMuted, "Scan containers first to customize storage groups, Lumina categories, and view Planned Compartment Fill for this inventory.");
-            return;
+            return text;
         }
 
-        var snap = selected.Snapshot;
-        if (ImGui.BeginTable("##AssignmentsRoleSplit", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable))
+        const string ellipsis = "…";
+        var ellipsisWidth = ImGui.CalcTextSize(ellipsis).X;
+        var lo = 1;
+        var hi = text.Length;
+        while (lo < hi)
         {
-            ImGui.TableSetupColumn("Preferred / Secondary Categories", ImGuiTableColumnFlags.WidthStretch, 0.55f);
-            ImGui.TableSetupColumn("Planned Compartment Fill", ImGuiTableColumnFlags.WidthStretch, 0.45f);
-            ImGui.TableHeadersRow();
-            ImGui.TableNextRow();
-
-            ImGui.TableNextColumn();
-            ImGui.TextColored(p.TextSecondary, "Storage Groups");
-            foreach (var storageGroup in Enum.GetValues<StorageGroup>())
+            var mid = (lo + hi + 1) / 2;
+            if (ImGui.CalcTextSize(text[..mid]).X + ellipsisWidth <= maxWidth)
             {
-                if (storageGroup == StorageGroup.Miscellaneous)
-                {
-                    continue;
-                }
-
-                var mainGroup = role.PreferredStorageGroups.Contains(storageGroup);
-                if (ImGui.Checkbox($"Main##sg_m_{storageGroup}", ref mainGroup))
-                {
-                    if (mainGroup) { role.PreferredStorageGroups.Add(storageGroup); role.SecondaryStorageGroups.Remove(storageGroup); }
-                    else { role.PreferredStorageGroups.Remove(storageGroup); }
-                }
-                ImGui.SameLine();
-                var secGroup = role.SecondaryStorageGroups.Contains(storageGroup);
-                if (ImGui.Checkbox($"Sec##sg_s_{storageGroup}", ref secGroup))
-                {
-                    if (secGroup) { role.SecondaryStorageGroups.Add(storageGroup); role.PreferredStorageGroups.Remove(storageGroup); }
-                    else { role.SecondaryStorageGroups.Remove(storageGroup); }
-                }
-                ImGui.SameLine();
-                ImGui.TextUnformatted(StorageGroupResolver.DisplayName(storageGroup));
-            }
-
-            ImGui.Spacing();
-            ImGui.SetNextItemWidth(200f * s.Scale);
-            ImGui.InputTextWithHint("##assignRoleCatFilter", "Filter Lumina categories...", ref _categorySearch, 64);
-            using (var catChild = ImRaii.Child("##AssignRoleCatList", new Vector2(0, 220f * s.Scale), true))
-            {
-                if (catChild)
-                {
-                    var flt = _categorySearch.Trim();
-                    foreach (var cat in _metadata.GetAllUiCategoryNames())
-                    {
-                        if (!string.IsNullOrEmpty(flt) && !cat.Contains(flt, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        var isMain = role.PreferredUiCategories.Contains(cat);
-                        if (ImGui.Checkbox($"Main##m_{cat}", ref isMain))
-                        {
-                            if (isMain)
-                            {
-                                role.PreferredUiCategories.Add(cat);
-                                role.SecondaryCategories.Remove(cat);
-                            }
-                            else
-                            {
-                                role.PreferredUiCategories.Remove(cat);
-                            }
-                        }
-                        ImGui.SameLine();
-                        var isSec = role.SecondaryCategories.Contains(cat);
-                        if (ImGui.Checkbox($"Sec##s_{cat}", ref isSec))
-                        {
-                            if (isSec)
-                            {
-                                role.SecondaryCategories.Add(cat);
-                                role.PreferredUiCategories.Remove(cat);
-                            }
-                            else
-                            {
-                                role.SecondaryCategories.Remove(cat);
-                            }
-                        }
-                        ImGui.SameLine();
-                        ImGui.TextUnformatted(cat);
-                    }
-                }
-            }
-
-            ImGui.TableNextColumn();
-            var plan = _organizer.Plan;
-            var summary = plan?.Layout.Containers.FirstOrDefault(c => string.Equals(c.ContainerId, snap.ContainerId, StringComparison.Ordinal));
-            if (summary is not null)
-            {
-                MaidProgressBar.DrawCapacityBar(summary.PlannedOccupiedSlots, summary.EffectiveCapacity, theme, originalSlots: summary.OriginalOccupiedSlots);
-                ImGui.Spacing();
-                var grouped = plan!.Layout.Placements
-                    .Where(pl => string.Equals(pl.TargetContainerId, snap.ContainerId, StringComparison.Ordinal))
-                    .GroupBy(pl => _metadata.GetItemMetadata(pl.OriginalStack.ItemId)?.UiCategoryName ?? "Uncategorized")
-                    .OrderByDescending(g => g.Count())
-                    .Take(12);
-                foreach (var grp in grouped)
-                {
-                    ImGui.TextColored(p.TextSecondary, $"• {grp.Key}: {grp.Count()} slot(s)");
-                }
+                lo = mid;
             }
             else
             {
-                ImGui.TextColored(p.TextMuted, "No planned layout available yet. Scan containers to view planned compartment fill.");
+                hi = mid - 1;
             }
-
-            ImGui.EndTable();
         }
-    }
 
-    private void DrawReceiverPicker(IReadOnlyList<ReceiverView> receivers, MaidTheme theme)
-    {
-        var scale = theme.Style.Scale;
-        using var picker = ImRaii.Child("##AssignmentReceivers", new Vector2(0, 116f * scale), true);
-        if (!picker) return;
-
-        var columns = 4;
-        if (ImGui.BeginTable("##AssignmentReceiverGrid", columns, ImGuiTableFlags.SizingStretchSame))
-        {
-            for (var i = 0; i < receivers.Count; i++)
-            {
-                ImGui.TableNextColumn();
-                var receiver = receivers[i];
-                var label = receiver.Snapshot is not null && !string.IsNullOrWhiteSpace(receiver.Snapshot.DisplayName)
-                    ? receiver.Snapshot.DisplayName
-                    : receiver.DisplayName;
-                if (MaidButton.Small($"{label}##receiver_{receiver.Key}", theme,
-                        active: string.Equals(receiver.Key, _selectedReceiverKey, StringComparison.Ordinal)))
-                {
-                    _selectedReceiverKey = receiver.Key;
-                }
-                if (ImGui.IsItemHovered() && receiver.Snapshot is not null)
-                {
-                    using var tip = ImRaii.Tooltip();
-                    if (tip.Alive)
-                        ImGui.TextUnformatted($"{receiver.Snapshot.Items.Count}/{receiver.Snapshot.Capacity} slots · {receiver.Snapshot.Access}");
-                }
-            }
-            ImGui.EndTable();
-        }
+        return string.Concat(text.AsSpan(0, lo), ellipsis);
     }
 
     private IReadOnlyList<ReceiverView> BuildReceivers(CharacterInventoryState? state)
@@ -456,7 +1200,7 @@ public sealed class AssignmentsWindow
         var receivers = new List<ReceiverView>();
         var snapshots = state?.Containers.Select(c => c.Snapshot).ToList() ?? [];
         AddSingleReceiver("player-inventory", "Player Inventory", ContainerType.PlayerInventory);
-        AddSingleReceiver("saddlebag-free", "Free Saddlebag", ContainerType.Saddlebag);
+        AddSingleReceiver("saddlebag-free", "Chocobo Saddlebag", ContainerType.Saddlebag);
         AddSingleReceiver("saddlebag-premium", "Premium Saddlebag", ContainerType.PremiumSaddlebag);
 
         var retainers = ContainerOrdering.OrderRetainersOldestFirst(snapshots);
@@ -481,88 +1225,21 @@ public sealed class AssignmentsWindow
         }
     }
 
-    private HeuristicCategoryPriorities GetAssignment(ReceiverView receiver)
-    {
-        if (!_planningSettings.HeuristicCategoryPrioritiesByReceiver.TryGetValue(receiver.Key, out var assignment))
-        {
-            if (receiver.Snapshot is not null
-                && _planningSettings.RetainerRoles.TryGetValue(receiver.Snapshot.ContainerId, out var role))
-            {
-                assignment = new HeuristicCategoryPriorities
-                {
-                    PreferredRuleIds = new HashSet<string>(role.PreferredHeuristicCategories, StringComparer.Ordinal),
-                    SecondaryRuleIds = new HashSet<string>(role.SecondaryHeuristicCategories, StringComparer.Ordinal),
-                };
-            }
-            else
-            {
-                assignment = new HeuristicCategoryPriorities();
-            }
-            _planningSettings.HeuristicCategoryPrioritiesByReceiver[receiver.Key] = assignment;
-        }
-        return assignment;
-    }
-
-    private void SaveAssignmentChange(ReceiverView receiver, HeuristicCategoryPriorities assignment)
-    {
-        _planningSettings.HeuristicCategoryPrioritiesByReceiver[receiver.Key] = new HeuristicCategoryPriorities
-        {
-            PreferredRuleIds = new HashSet<string>(assignment.PreferredRuleIds, StringComparer.Ordinal),
-            SecondaryRuleIds = new HashSet<string>(assignment.SecondaryRuleIds, StringComparer.Ordinal),
-        };
-        if (receiver.Snapshot is not null)
-        {
-            var role = GetOrCreateRole(receiver.Snapshot);
-            role.PreferredHeuristicCategories.Clear();
-            role.PreferredHeuristicCategories.UnionWith(assignment.PreferredRuleIds);
-            role.SecondaryHeuristicCategories.Clear();
-            role.SecondaryHeuristicCategories.UnionWith(assignment.SecondaryRuleIds);
-        }
-        _onPersistSettings();
-    }
-
-    private void ApplyTemplatePrioritiesToLoadedReceivers(IReadOnlyList<ReceiverView> receivers)
-    {
-        foreach (var receiver in receivers.Where(r => r.Snapshot is not null))
-        {
-            var assignment = GetAssignment(receiver);
-            var role = GetOrCreateRole(receiver.Snapshot!);
-            role.PreferredHeuristicCategories.Clear();
-            role.PreferredHeuristicCategories.UnionWith(assignment.PreferredRuleIds);
-            role.SecondaryHeuristicCategories.Clear();
-            role.SecondaryHeuristicCategories.UnionWith(assignment.SecondaryRuleIds);
-        }
-    }
-
-    private RetainerRoleConfig GetOrCreateRole(ContainerSnapshot snapshot)
-    {
-        if (_planningSettings.RetainerRoles.TryGetValue(snapshot.ContainerId, out var role))
-            return role;
-
-        role = new RetainerRoleConfig
-        {
-            ContainerId = snapshot.ContainerId,
-            RoleName = snapshot.DisplayName,
-            Tier = snapshot.Type switch
-            {
-                ContainerType.PlayerInventory => StorageTier.Tier0_PlayerInventory,
-                ContainerType.Saddlebag or ContainerType.PremiumSaddlebag => StorageTier.Tier0_5_Saddlebag,
-                _ => snapshot.IsPaidRetainer == true ? StorageTier.Tier2_PaidRetainer : StorageTier.Tier1_FreeRetainer,
-            },
-        };
-        _planningSettings.RetainerRoles[snapshot.ContainerId] = role;
-        return role;
-    }
-
     private Dictionary<string, CategoryMatch> GetHeuristicCategoryMatches(
         CharacterInventoryState? state,
         IReadOnlyList<ReceiverView> receivers)
     {
         if (state is not null && ReferenceEquals(state, _cachedInventoryState) && _cachedCategoryMatches is not null)
+        {
             return _cachedCategoryMatches;
+        }
 
         var result = new Dictionary<string, CategoryMatch>(StringComparer.Ordinal);
-        if (state is null) return result;
+        if (state is null)
+        {
+            return result;
+        }
+
         var retainerSnapshots = receivers.Where(r => r.Snapshot?.Type == ContainerType.Retainer)
             .Select(r => r.Snapshot!)
             .ToList();
@@ -573,33 +1250,39 @@ public sealed class AssignmentsWindow
         var profile = new PlayerStorageProfile(Math.Max(2, retainerSnapshots.Count), hasPremium, 0, 0, occupancy);
 
         foreach (var entry in state.Containers)
-        foreach (var stack in entry.Snapshot.Items)
         {
-            var meta = _metadata.GetItemMetadata(stack.ItemId);
-            if (meta is null) continue;
-            var slotKey = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
-            var ownership = _ownership?.AssessmentsBySlotKey.GetValueOrDefault(slotKey);
-            var inGearset = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
-            UniversalisMetrics? market = null;
-            if (_prices.TryGetValue(stack.ItemId, out var price)
-                && price.Record is not null
-                && price.Reliability is MarketDataReliability.Fresh or MarketDataReliability.Cached)
+            foreach (var stack in entry.Snapshot.Items)
             {
-                market = new UniversalisMetrics(
-                    (uint)Math.Max(0, price.Record.MinPriceNq ?? 0),
-                    (uint)Math.Max(0, price.Record.MinPriceHq ?? 0),
-                    price.Record.EffectiveVelocity);
-            }
+                var meta = _metadata.GetItemMetadata(stack.ItemId);
+                if (meta is null)
+                {
+                    continue;
+                }
 
-            var decision = _heuristics.Evaluate(meta, stack, market, profile, inGearset,
-                ownership?.Flags.HasFlag(OwnershipFlags.AlreadyOwned) == true);
-            if (!result.TryGetValue(decision.MatchedRuleId, out var match))
-            {
-                match = new CategoryMatch();
-                result[decision.MatchedRuleId] = match;
+                var slotKey = OwnershipAssessment.MakeSlotKey(stack.ContainerId, stack.SubContainerKey, stack.SlotIndex);
+                var ownership = _ownership?.AssessmentsBySlotKey.GetValueOrDefault(slotKey);
+                var inGearset = ownership?.Evidences.Any(e => e.Source == OwnershipSource.Gearset && e.Status == OwnershipStatus.Owned) == true;
+                UniversalisMetrics? market = null;
+                if (_prices.TryGetValue(stack.ItemId, out var price)
+                    && price.Record is not null
+                    && price.Reliability is MarketDataReliability.Fresh or MarketDataReliability.Cached)
+                {
+                    market = new UniversalisMetrics(
+                        (uint)Math.Max(0, price.Record.MinPriceNq ?? 0),
+                        (uint)Math.Max(0, price.Record.MinPriceHq ?? 0),
+                        price.Record.EffectiveVelocity);
+                }
+
+                var decision = _heuristics.Evaluate(meta, stack, market, profile, inGearset,
+                    ownership?.Flags.HasFlag(OwnershipFlags.AlreadyOwned) == true);
+                if (!result.TryGetValue(decision.MatchedRuleId, out var match))
+                {
+                    match = new CategoryMatch();
+                    result[decision.MatchedRuleId] = match;
+                }
+                match.Items.Add(new MatchingItem(entry.Snapshot, stack, meta, decision));
+                match.Quantity += stack.Quantity;
             }
-            match.Items.Add(new MatchingItem(entry.Snapshot, stack, meta, decision));
-            match.Quantity += stack.Quantity;
         }
 
         _cachedInventoryState = state;
@@ -609,7 +1292,11 @@ public sealed class AssignmentsWindow
 
     private void DrawCategoryPopup(Dictionary<string, CategoryMatch> matches, MaidTheme theme)
     {
-        if (_activeCategoryRuleId is null) return;
+        if (_activeCategoryRuleId is null)
+        {
+            return;
+        }
+
         var ruleId = _activeCategoryRuleId;
         ImGui.SetNextWindowSize(new Vector2(560f * theme.Style.Scale, 430f * theme.Style.Scale), ImGuiCond.Appearing);
         ImGui.PushID(ruleId);
@@ -641,18 +1328,28 @@ public sealed class AssignmentsWindow
                     for (var i = 0; i < items.Count; i++)
                     {
                         var item = items[i];
-                        if (i % cols > 0) ImGui.SameLine();
+                        if (i % cols > 0)
+                        {
+                            ImGui.SameLine();
+                        }
+
                         var pos = ImGui.GetCursorScreenPos();
                         ImGui.InvisibleButton($"##matched_{item.Stack.ContainerId}_{item.Stack.SubContainerKey}_{item.Stack.SlotIndex}", new Vector2(cellSize, cellSize));
                         var draw = ImGui.GetWindowDrawList();
                         draw.AddRectFilled(pos, pos + new Vector2(cellSize), MaidColors.ToU32(theme.Palette.CellBg), theme.Style.CellRounding);
                         if (_assets.TryGetItemIcon(item.Metadata.IconId, item.Stack.IsHq, out var icon) && icon is not null)
+                        {
                             draw.AddImage(icon.Handle, pos + new Vector2(4), pos + new Vector2(cellSize - 4));
+                        }
+
                         draw.AddText(pos + new Vector2(4, cellSize - 16), MaidColors.ToU32(theme.Palette.TextPrimary), item.Stack.Quantity.ToString());
                         if (ImGui.IsItemHovered())
                         {
                             using var tip = ImRaii.Tooltip();
-                            if (tip.Alive) ImGui.TextUnformatted($"{item.Metadata.Name}\n{item.Container.DisplayName} · {item.Result.RecommendedAction}");
+                            if (tip.Alive)
+                            {
+                                ImGui.TextUnformatted($"{item.Metadata.Name}\n{item.Container.DisplayName} · {item.Result.RecommendedAction}");
+                            }
                         }
                     }
                 }
@@ -671,7 +1368,9 @@ public sealed class AssignmentsWindow
         public int Quantity { get; set; }
     }
 
-    private sealed record MatchingItem(ContainerSnapshot Container, ItemStack Stack, RetainerMaid.Core.Metadata.ItemMetadata Metadata, AssignmentResult Result);
-
-    private sealed record ReceiverView(string Key, string DisplayName, ContainerSnapshot? Snapshot);
+    private sealed record MatchingItem(
+        ContainerSnapshot Container,
+        ItemStack Stack,
+        RetainerMaid.Core.Metadata.ItemMetadata Metadata,
+        AssignmentResult Result);
 }
