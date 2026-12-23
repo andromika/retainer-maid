@@ -918,32 +918,69 @@ public sealed class AssignmentsWindow
         ImGui.TextColored(p.AccentPrimary, "PLAN SUMMARY");
         ImGui.Spacing();
 
-        // 1. Capacity Indicator
-        ImGui.TextColored(p.TextSecondary, summary.HasPlan ? "Planned capacity" : "Capacity");
+        // 1. Capacity Indicator (Planned + Current)
         if (summary.HasSnapshot)
         {
-            ImGui.SetWindowFontScale(1.22f);
-            ImGui.TextColored(p.TextPrimary, $"{summary.OccupiedSlots} / {summary.EffectiveCapacity} slots");
-            ImGui.SetWindowFontScale(1.0f);
-
-            ImGui.Spacing();
-            MaidProgressBar.DrawCapacityBar(
-                summary.OccupiedSlots,
-                summary.EffectiveCapacity,
-                theme,
-                customOverlay: " ",
-                originalSlots: summary.HasPlan ? summary.OriginalOccupiedSlots : null);
-
-            var pct = (int)Math.Round(summary.OccupancyFraction * 100f);
-            ImGui.TextColored(p.TextMuted, $"{pct}% occupied · {summary.FreeSlots} free");
-
-            if (summary.HasPlan && (summary.IncomingCount > 0 || summary.OutgoingCount > 0))
+            if (summary.HasPlan)
             {
-                ImGui.TextColored(p.AccentSecondary, $"+{summary.IncomingCount} incoming · -{summary.OutgoingCount} outgoing");
+                ImGui.TextColored(p.TextSecondary, "Planned");
+                ImGui.SetWindowFontScale(1.22f);
+                ImGui.TextColored(p.TextPrimary, $"{summary.PlannedOccupiedSlots} / {summary.EffectiveCapacity} slots");
+                ImGui.SetWindowFontScale(1.0f);
+
+                MaidProgressBar.DrawCapacityBar(
+                    summary.PlannedOccupiedSlots,
+                    summary.EffectiveCapacity,
+                    theme,
+                    customOverlay: " ");
+
+                var plannedPct = (int)Math.Round(summary.PlannedOccupancyFraction * 100f);
+                var deltaText = summary.PlannedDelta == 0
+                    ? "no change"
+                    : summary.PlannedDelta > 0
+                        ? $"+{summary.PlannedDelta} net"
+                        : $"{summary.PlannedDelta} net";
+                ImGui.TextColored(p.TextMuted, $"{plannedPct}% occupied · {summary.PlannedFreeSlots} free ({deltaText})");
+
+                if (summary.IncomingCount > 0 || summary.OutgoingCount > 0)
+                {
+                    ImGui.TextColored(p.AccentSecondary, $"+{summary.IncomingCount} incoming · -{summary.OutgoingCount} outgoing");
+                }
+
+                ImGui.Spacing();
+                ImGui.TextColored(p.TextSecondary, "Current");
+                ImGui.TextColored(p.TextPrimary, $"{summary.CurrentOccupiedSlots} / {summary.CurrentCapacity} slots");
+                MaidProgressBar.DrawCapacityBar(
+                    summary.CurrentOccupiedSlots,
+                    summary.CurrentCapacity,
+                    theme,
+                    customOverlay: " ");
+                var currentPct = (int)Math.Round(summary.CurrentOccupancyFraction * 100f);
+                ImGui.TextColored(p.TextMuted, $"{currentPct}% occupied · {summary.CurrentFreeSlots} free");
+            }
+            else
+            {
+                ImGui.TextColored(p.TextSecondary, "Current");
+                ImGui.SetWindowFontScale(1.22f);
+                ImGui.TextColored(p.TextPrimary, $"{summary.CurrentOccupiedSlots} / {summary.CurrentCapacity} slots");
+                ImGui.SetWindowFontScale(1.0f);
+
+                MaidProgressBar.DrawCapacityBar(
+                    summary.CurrentOccupiedSlots,
+                    summary.CurrentCapacity,
+                    theme,
+                    customOverlay: " ");
+
+                var currentPct = (int)Math.Round(summary.CurrentOccupancyFraction * 100f);
+                ImGui.TextColored(p.TextMuted, $"{currentPct}% occupied · {summary.CurrentFreeSlots} free");
+
+                ImGui.Spacing();
+                ImGui.TextColored(p.TextMuted, "Planned: not calculated yet");
             }
         }
         else
         {
+            ImGui.TextColored(p.TextSecondary, "Capacity");
             ImGui.TextColored(p.TextMuted, "Not scanned yet");
         }
 
@@ -988,8 +1025,8 @@ public sealed class AssignmentsWindow
         ImGui.Separator();
         ImGui.Spacing();
 
-        // 4. Category Distribution (Top categories)
-        ImGui.TextColored(p.TextSecondary, summary.HasPlan ? "Top categories (planned)" : "Top categories");
+        // 4. Category Distribution (Current vs Planned)
+        ImGui.TextColored(p.TextSecondary, summary.HasPlan ? "Top categories" : "Top categories (current)");
         ImGui.Spacing();
 
         if (summary.TopCategories.Count == 0)
@@ -998,11 +1035,42 @@ public sealed class AssignmentsWindow
                 ? $"No items in {selected.DisplayName}."
                 : "Scan containers to see category distribution.");
         }
+        else if (summary.HasPlan)
+        {
+            if (ImGui.BeginTable("##PlanSummaryCategories", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX))
+            {
+                ImGui.TableSetupColumn("Category", ImGuiTableColumnFlags.WidthStretch, 0.58f);
+                ImGui.TableSetupColumn("Cur", ImGuiTableColumnFlags.WidthFixed, 34f * s.Scale);
+                ImGui.TableSetupColumn("Plan", ImGuiTableColumnFlags.WidthFixed, 38f * s.Scale);
+                ImGui.TableHeadersRow();
+
+                foreach (var entry in summary.TopCategories)
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn();
+                    var colW = MathF.Max(24f, ImGui.GetContentRegionAvail().X);
+                    ImGui.TextColored(p.TextPrimary, TruncateText(entry.Name, colW));
+
+                    ImGui.TableNextColumn();
+                    DrawRightAlignedText(entry.CurrentCount.ToString(), p.TextMuted);
+
+                    ImGui.TableNextColumn();
+                    var planColor = entry.PlannedCount > entry.CurrentCount
+                        ? p.AccentPrimary
+                        : entry.PlannedCount < entry.CurrentCount
+                            ? MaidColors.StatusFresh
+                            : p.TextSecondary;
+                    DrawRightAlignedText(entry.PlannedCount.ToString(), planColor);
+                }
+
+                ImGui.EndTable();
+            }
+        }
         else
         {
             foreach (var entry in summary.TopCategories)
             {
-                DrawKeyValueRow(entry.Name, entry.SlotCount.ToString(), p.TextSecondary);
+                DrawKeyValueRow(entry.Name, entry.CurrentCount.ToString(), p.TextSecondary);
             }
         }
     }
@@ -1155,6 +1223,17 @@ public sealed class AssignmentsWindow
         var textH = ImGui.GetFontSize();
         var offset = MathF.Max(0f, (rowH - textH) * 0.5f);
         ImGui.SetCursorPosY(ImGui.GetCursorPosY() + offset);
+    }
+
+    private static void DrawRightAlignedText(string text, Vector4 color)
+    {
+        var textWidth = ImGui.CalcTextSize(text).X;
+        var avail = ImGui.GetContentRegionAvail().X;
+        if (avail > textWidth)
+        {
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (avail - textWidth));
+        }
+        ImGui.TextColored(color, text);
     }
 
     private static void DrawKeyValueRow(string label, string value, Vector4 valueColor)

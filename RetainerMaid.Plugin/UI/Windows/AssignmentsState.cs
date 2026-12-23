@@ -7,7 +7,7 @@ namespace RetainerMaid.Plugin.UI.Windows;
 
 internal sealed record ReceiverView(string Key, string DisplayName, ContainerSnapshot? Snapshot);
 
-internal sealed record CategoryCountEntry(string Name, int SlotCount);
+internal sealed record CategoryCountEntry(string Name, int CurrentCount, int PlannedCount);
 
 internal sealed record SummaryWarning(string Message, bool IsCaution);
 
@@ -15,14 +15,20 @@ internal sealed class LivePlanSummary
 {
     public bool HasSnapshot { get; init; }
     public bool HasPlan { get; init; }
-    public int OccupiedSlots { get; init; }
-    public int OriginalOccupiedSlots { get; init; }
-    public int Capacity { get; init; }
+
+    public int CurrentOccupiedSlots { get; init; }
+    public int CurrentCapacity { get; init; }
+    public int CurrentFreeSlots => Math.Max(0, CurrentCapacity - CurrentOccupiedSlots);
+    public float CurrentOccupancyFraction => CurrentCapacity > 0 ? Math.Clamp((float)CurrentOccupiedSlots / CurrentCapacity, 0f, 1f) : 0f;
+
+    public int PlannedOccupiedSlots { get; init; }
     public int EffectiveCapacity { get; init; }
+    public int PlannedFreeSlots => Math.Max(0, EffectiveCapacity - PlannedOccupiedSlots);
+    public float PlannedOccupancyFraction => EffectiveCapacity > 0 ? Math.Clamp((float)PlannedOccupiedSlots / EffectiveCapacity, 0f, 1f) : 0f;
+    public int PlannedDelta => PlannedOccupiedSlots - CurrentOccupiedSlots;
+
     public int IncomingCount { get; init; }
     public int OutgoingCount { get; init; }
-    public int FreeSlots => Math.Max(0, EffectiveCapacity - OccupiedSlots);
-    public float OccupancyFraction => EffectiveCapacity > 0 ? Math.Clamp((float)OccupiedSlots / EffectiveCapacity, 0f, 1f) : 0f;
 
     public int MainStorageGroupCount { get; init; }
     public int SecondaryStorageGroupCount { get; init; }
@@ -329,33 +335,47 @@ internal sealed class AssignmentsDraftState
             ? plan?.Layout.Containers.FirstOrDefault(c => string.Equals(c.ContainerId, snap.ContainerId, StringComparison.Ordinal))
             : null;
 
-        var occupied = containerPlan?.PlannedOccupiedSlots ?? snap?.Items.Count ?? 0;
-        var originalOccupied = containerPlan?.OriginalOccupiedSlots ?? snap?.Items.Count ?? 0;
-        var capacity = containerPlan?.Capacity ?? snap?.Capacity ?? 0;
-        var effectiveCap = containerPlan?.EffectiveCapacity ?? capacity;
+        var currentOccupied = snap?.Items.Count ?? 0;
+        var currentCapacity = snap?.Capacity ?? 0;
+        var hasPlan = plan is not null && containerPlan is not null;
+        var plannedOccupied = containerPlan?.PlannedOccupiedSlots ?? currentOccupied;
+        var effectiveCap = containerPlan?.EffectiveCapacity ?? currentCapacity;
 
         var topCategories = new List<CategoryCountEntry>();
         if (snap is not null)
         {
-            if (plan is not null && containerPlan is not null)
+            var currentCounts = snap.Items
+                .GroupBy(item => metadata.GetItemMetadata(item.ItemId)?.UiCategoryName ?? "Uncategorized", StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+            var plannedCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (hasPlan)
             {
-                topCategories.AddRange(
-                    plan.Layout.Placements
-                        .Where(pl => string.Equals(pl.TargetContainerId, snap.ContainerId, StringComparison.Ordinal))
-                        .GroupBy(pl => metadata.GetItemMetadata(pl.OriginalStack.ItemId)?.UiCategoryName ?? "Uncategorized")
-                        .OrderByDescending(g => g.Count())
-                        .Take(8)
-                        .Select(g => new CategoryCountEntry(g.Key, g.Count())));
+                foreach (var pl in plan!.Layout.Placements)
+                {
+                    if (!string.Equals(pl.TargetContainerId, snap.ContainerId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var catName = metadata.GetItemMetadata(pl.OriginalStack.ItemId)?.UiCategoryName ?? "Uncategorized";
+                    plannedCounts[catName] = plannedCounts.GetValueOrDefault(catName) + 1;
+                }
             }
-            else
-            {
-                topCategories.AddRange(
-                    snap.Items
-                        .GroupBy(item => metadata.GetItemMetadata(item.ItemId)?.UiCategoryName ?? "Uncategorized")
-                        .OrderByDescending(g => g.Count())
-                        .Take(8)
-                        .Select(g => new CategoryCountEntry(g.Key, g.Count())));
-            }
+
+            var allNames = new HashSet<string>(currentCounts.Keys, StringComparer.OrdinalIgnoreCase);
+            allNames.UnionWith(plannedCounts.Keys);
+
+            topCategories.AddRange(
+                allNames
+                    .Select(name => new CategoryCountEntry(
+                        name,
+                        currentCounts.GetValueOrDefault(name),
+                        hasPlan ? plannedCounts.GetValueOrDefault(name) : currentCounts.GetValueOrDefault(name)))
+                    .OrderByDescending(e => hasPlan ? Math.Max(e.PlannedCount, e.CurrentCount) : e.CurrentCount)
+                    .ThenByDescending(e => e.PlannedCount)
+                    .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+                    .Take(8));
         }
 
         var estMain = 0;
@@ -390,9 +410,9 @@ internal sealed class AssignmentsDraftState
         {
             warnings.Add(new SummaryWarning("Excluded from planning — the Maid will not move items here.", true));
         }
-        else if (effectiveCap > 0 && (float)occupied / effectiveCap >= 0.90f)
+        else if (effectiveCap > 0 && (float)plannedOccupied / effectiveCap >= 0.90f)
         {
-            warnings.Add(new SummaryWarning($"Near capacity ({occupied}/{effectiveCap} slots). Consider widening secondary rules or freeing slots.", true));
+            warnings.Add(new SummaryWarning($"Near capacity ({plannedOccupied}/{effectiveCap} slots). Consider widening secondary rules or freeing slots.", true));
         }
 
         var totalAssigned = (draftRole?.PreferredStorageGroups.Count ?? 0)
@@ -415,10 +435,10 @@ internal sealed class AssignmentsDraftState
         return new LivePlanSummary
         {
             HasSnapshot = snap is not null,
-            HasPlan = containerPlan is not null,
-            OccupiedSlots = occupied,
-            OriginalOccupiedSlots = originalOccupied,
-            Capacity = capacity,
+            HasPlan = hasPlan,
+            CurrentOccupiedSlots = currentOccupied,
+            CurrentCapacity = currentCapacity,
+            PlannedOccupiedSlots = plannedOccupied,
             EffectiveCapacity = effectiveCap,
             IncomingCount = containerPlan?.IncomingCount ?? 0,
             OutgoingCount = containerPlan?.OutgoingCount ?? 0,
