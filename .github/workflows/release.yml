@@ -1,0 +1,117 @@
+name: Generate release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (with tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Read current version
+        id: ver
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import re, pathlib
+          s = pathlib.Path("RetainerMaid.Plugin/RetainerMaid.Plugin.csproj").read_text()
+          m = re.search(r"<Version>([^<]+)</Version>", s)
+          print(m.group(1).strip())
+          PY
+          )
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Current version: $VERSION"
+
+      - name: Bump minor if tag already exists
+        id: bump
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            echo "Tag v$VERSION exists; bumping minor version."
+            python3 - <<'PY'
+          import re, pathlib
+
+          def minor_bump(v):
+              parts = v.split(".")
+              parts[1] = str(int(parts[1]) + 1)
+              for i in range(2, len(parts)):
+                  parts[i] = "0"
+              return ".".join(parts)
+
+          # csproj
+          p = pathlib.Path("RetainerMaid.Plugin/RetainerMaid.Plugin.csproj")
+          s = p.read_text()
+          s = re.sub(r"(<Version>)([^<]+)(</Version>)",
+                     lambda m: m.group(1) + minor_bump(m.group(2)) + m.group(3),
+                     s)
+          p.write_text(s)
+
+          # JSON manifests
+          for f in ["RetainerMaid.Plugin/RetainerMaid.json", "repo.json"]:
+              p = pathlib.Path(f)
+              s = p.read_text()
+              s = re.sub(r'("AssemblyVersion"\s*:\s*")([^"]+)(")',
+                         lambda m: m.group(1) + minor_bump(m.group(2)) + m.group(3),
+                         s)
+              p.write_text(s)
+          PY
+            git add RetainerMaid.Plugin/RetainerMaid.Plugin.csproj RetainerMaid.Plugin/RetainerMaid.json repo.json
+            git commit -m "chore: bump minor version [skip ci]"
+            git push
+            VERSION=$(python3 - <<'PY'
+          import re, pathlib
+          s = pathlib.Path("RetainerMaid.Plugin/RetainerMaid.Plugin.csproj").read_text()
+          m = re.search(r"<Version>([^<]+)</Version>", s)
+          print(m.group(1).strip())
+          PY
+            )
+            echo "version=$VERSION" >> $GITHUB_OUTPUT
+          else
+            echo "version=$VERSION" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build (Release)
+        run: dotnet build RetainerMaid.Plugin/RetainerMaid.Plugin.csproj -c Release
+
+      - name: Read final version
+        id: finalver
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import re, pathlib
+          s = pathlib.Path("RetainerMaid.Plugin/RetainerMaid.Plugin.csproj").read_text()
+          m = re.search(r"<Version>([^<]+)</Version>", s)
+          print(m.group(1).strip())
+          PY
+          )
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Create and push tag
+        run: |
+          VERSION="${{ steps.finalver.outputs.version }}"
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.finalver.outputs.version }}"
+          gh release create "v$VERSION" RetainerMaid.Plugin/bin/Release/RetainerMaid/latest.zip \
+            --title "Release $VERSION" \
+            --notes "Release $VERSION"
