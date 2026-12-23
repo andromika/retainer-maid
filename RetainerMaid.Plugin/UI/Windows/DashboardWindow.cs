@@ -402,12 +402,14 @@ public sealed class DashboardWindow
         MaidPanel.DrawSectionHeader("TODAY'S ORGANIZATION REPORT", theme);
         MaidPanel.DrawLaceSeparator(theme);
 
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + MaidPanel.GetContentWidth(theme));
         ImGui.TextColored(p.TextPrimary, $"• {m.MisplacedMoves} item stack(s) could be relocated to optimal compartments");
         ImGui.TextColored(p.TextPrimary, $"• {m.Consolidations} split stack(s) could be consolidated (frees {m.SlotsFreed} slots)");
         ImGui.TextColored(
             m.RetainersNeedingAttention > 0 ? MaidColors.StatusReview : p.TextSecondary,
             $"• {m.RetainersNeedingAttention} retainer(s) require a Summoning Bell visit or status review");
         ImGui.TextColored(p.TextSecondary, $"• {_advisories.Count} manual recommendation(s) in the Maid's Book  •  {m.NpcSaleCandidates} NPC sale candidate(s)");
+        ImGui.PopTextWrapPos();
 
         ImGui.Spacing();
         if (MaidButton.Primary("Open Organizer", theme))
@@ -442,14 +444,15 @@ public sealed class DashboardWindow
 
         foreach (var (cat, items) in m.TopCategories)
         {
+            var rowStartX = ImGui.GetCursorPosX();
             ImGui.TextColored(p.TextPrimary, cat);
             var right = $"{items} items";
             var rw = ImGui.CalcTextSize(right).X;
             ImGui.SameLine();
-            var avail = ImGui.GetContentRegionAvail().X;
-            if (avail > rw + 8f)
+            var rightEdge = rowStartX + MaidPanel.GetContentWidth(theme);
+            if (rightEdge - rw > ImGui.GetCursorPosX() + 8f)
             {
-                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + avail - rw);
+                ImGui.SetCursorPosX(rightEdge - rw);
             }
             ImGui.TextColored(p.AccentSecondary, right);
         }

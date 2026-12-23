@@ -1271,22 +1271,32 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var loadedOverrides = plan.Overrides;
-        var loadedOrder = plan.Order;
-        var updatedPlan = _desiredLayout.SynchronizeState(
-            _latestState,
-            _metadataService,
-            _latestDispositions,
-            _latestOverrides,
-            _planningSettings,
-            DateTimeOffset.UtcNow,
-            _latestUsageProfiles,
-            loadedOverrides,
-            loadedOrder,
-            _latestOwnership);
-        _latestPlan = updatedPlan;
-        PublishPlanToAllViews();
-        _organizerState.SetFeedback($"Loaded plan '{name}'.", isError: false);
+        try
+        {
+            var loadedOverrides = plan.Overrides;
+            var loadedOrder = plan.Order;
+            var updatedPlan = _desiredLayout.SynchronizeState(
+                _latestState,
+                _metadataService,
+                _latestDispositions,
+                _latestOverrides,
+                _planningSettings,
+                DateTimeOffset.UtcNow,
+                _latestUsageProfiles,
+                loadedOverrides,
+                loadedOrder,
+                _latestOwnership);
+            _latestPlan = updatedPlan;
+            _organizerState.ViewMode = OrganizerViewMode.Planned;
+            _organizerState.MarkDirty();
+            PublishPlanToAllViews();
+            _organizerState.SetFeedback($"Loaded plan '{name}'.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            _pluginLog.Error(ex, "Failed to load organizer plan.");
+            _organizerState.SetFeedback("Failed to load plan.", isError: true);
+        }
     }
 
     private void ExportOrganizerPlan(string name)
@@ -1300,10 +1310,18 @@ public sealed class Plugin : IDalamudPlugin
 
         try
         {
-            var dir = Path.Combine(_pluginInterface.ConfigDirectory.FullName, "plans");
-            Directory.CreateDirectory(dir);
-            var safe = string.Concat(name.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
-            var path = Path.Combine(dir, $"{safe}.json");
+            using var dialog = new System.Windows.Forms.SaveFileDialog
+            {
+                Title = "Export Organizer Plan",
+                Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
+                FileName = $"{name}.json",
+                InitialDirectory = _pluginInterface.ConfigDirectory.FullName,
+            };
+            if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
+            {
+                return;
+            }
+            var path = dialog.FileName;
             File.WriteAllText(path, JsonSerializer.Serialize(plan, SettingsJsonOptions));
             _organizerState.SetFeedback($"Exported plan to {path}", isError: false);
         }
