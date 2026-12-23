@@ -445,11 +445,11 @@ public sealed class DashboardWindow
         foreach (var (cat, items) in m.TopCategories)
         {
             var rowStartX = ImGui.GetCursorPosX();
+            var rightEdge = rowStartX + MaidPanel.GetContentWidth(theme);
             ImGui.TextColored(p.TextPrimary, cat);
-            var right = $"{items} items";
+            var right = $"{items:N0} items";
             var rw = ImGui.CalcTextSize(right).X;
             ImGui.SameLine();
-            var rightEdge = rowStartX + MaidPanel.GetContentWidth(theme);
             if (rightEdge - rw > ImGui.GetCursorPosX() + 8f)
             {
                 ImGui.SetCursorPosX(rightEdge - rw);
