@@ -624,7 +624,7 @@ public sealed class SettingsWindow
         var s = theme.Style;
 
         MaidPanel.DrawSectionHeader("RULES — CLASSIFICATION ENGINE & THRESHOLDS", theme);
-        ImGui.TextColored(p.TextSecondary, "Enable/disable rules, adjust priorities and gil/velocity thresholds, and define custom category rules. P0 and P10 cannot be disabled.");
+        ImGui.TextColored(p.TextSecondary, "Enable/disable rules, adjust priorities and gil/velocity thresholds, and define custom category rules. Protected Safety and Unknown Review rules cannot be disabled.");
         ImGui.Spacing();
 
         // Built-in rule priority & enable table
@@ -634,7 +634,7 @@ public sealed class SettingsWindow
             if (tbl)
             {
                 ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, 68f * s.Scale);
-                ImGui.TableSetupColumn("Rule ID", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Rule", ImGuiTableColumnFlags.WidthStretch);
                 ImGui.TableSetupColumn("Priority (Lower = Earlier)", ImGuiTableColumnFlags.WidthFixed, 175f * s.Scale);
                 ImGui.TableSetupColumn("Safety Lock", ImGuiTableColumnFlags.WidthFixed, 120f * s.Scale);
                 ImGui.TableHeadersRow();
@@ -653,7 +653,7 @@ public sealed class SettingsWindow
                     }
 
                     ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(rule.Id);
+                    ImGui.TextUnformatted(RuleDisplayNames.Format(rule.Id));
 
                     ImGui.TableNextColumn();
                     var prio = _ruleSettings.RulePriorityOverrides.GetValueOrDefault(rule.Id, rule.DefaultPriority);
@@ -682,28 +682,28 @@ public sealed class SettingsWindow
         ImGui.Spacing();
         var minMkt = _ruleSettings.MinMarketPriceGil;
         ImGui.SetNextItemWidth(150f * s.Scale);
-        if (ImGui.InputInt("P5 Min Market Price (Gil)", ref minMkt))
+        if (ImGui.InputInt("Min Market Price (Gil)", ref minMkt))
         {
             _ruleSettings.MinMarketPriceGil = Math.Max(0, minMkt);
         }
         ImGui.SameLine(0, 16f * s.Scale);
         var minVel = (float)_ruleSettings.MinSaleVelocityPerDay;
         ImGui.SetNextItemWidth(150f * s.Scale);
-        if (ImGui.InputFloat("P5 Min Sale Velocity / Day", ref minVel, 0.5f, 5f, "%.1f"))
+        if (ImGui.InputFloat("Min Sale Velocity / Day", ref minVel, 0.5f, 5f, "%.1f"))
         {
             _ruleSettings.MinSaleVelocityPerDay = Math.Max(0.0, minVel);
         }
 
         var maxTrash = _ruleSettings.MaxNpcTrashMarketPriceGil;
         ImGui.SetNextItemWidth(150f * s.Scale);
-        if (ImGui.InputInt("P7 Max NPC Trash Market Price (Gil)", ref maxTrash))
+        if (ImGui.InputInt("Max NPC Vendor Market Price (Gil)", ref maxTrash))
         {
             _ruleSettings.MaxNpcTrashMarketPriceGil = Math.Max(0, maxTrash);
         }
         ImGui.SameLine(0, 16f * s.Scale);
         var minComm = (int)_ruleSettings.MinCommodityVendorValue;
         ImGui.SetNextItemWidth(150f * s.Scale);
-        if (ImGui.InputInt("P6 Min Commodity Vendor Gil", ref minComm))
+        if (ImGui.InputInt("Min Commodity Vendor Gil", ref minComm))
         {
             _ruleSettings.MinCommodityVendorValue = (uint)Math.Max(0, minComm);
         }
@@ -739,7 +739,7 @@ public sealed class SettingsWindow
         for (var i = 0; i < _ruleSettings.CustomRules.Count; i++)
         {
             var cr = _ruleSettings.CustomRules[i];
-            ImGui.TextColored(p.AccentSecondary, $"  • [{cr.Id} | P{cr.Priority}] {cr.Name} ({string.Join(", ", cr.MatchUiCategoryNames)}) to {string.Join(", ", cr.EmitTags)}");
+            ImGui.TextColored(p.AccentSecondary, $"  • {cr.Name} (Priority {cr.Priority} · {string.Join(", ", cr.MatchUiCategoryNames)}) to {string.Join(", ", cr.EmitTags)}");
             ImGui.SameLine();
             if (MaidButton.Small($"Remove##rmcr_{i}", theme))
             {
@@ -806,7 +806,7 @@ public sealed class SettingsWindow
         var s = theme.Style;
 
         MaidPanel.DrawSectionHeader("SAFETY — PROTECTED ITEMS, EXECUTION & DOUBLE CONFIRMATION", theme);
-        ImGui.TextColored(p.TextSecondary, "Safety invariants (P0 protection, live pre/post slot verification, and two-stage SELL confirmation) are always enforced.");
+        ImGui.TextColored(p.TextSecondary, "Safety invariants (item protection, live pre/post slot verification, and two-stage SELL confirmation) are always enforced.");
         ImGui.Spacing();
 
         if (_isAutomationCompiledIn)
@@ -828,13 +828,13 @@ public sealed class SettingsWindow
         }
 
         var allowHqTrash = _ruleSettings.AllowHqNpcTrash;
-        if (ImGui.Checkbox("Allow HQ items to enter P7 NPC Trash candidate rules", ref allowHqTrash))
+        if (ImGui.Checkbox("Allow HQ items to enter NPC Vendor candidate rules", ref allowHqTrash))
         {
             _ruleSettings.AllowHqNpcTrash = allowHqTrash;
         }
 
         var allowIngTrash = _ruleSettings.AllowCraftingIngredientNpcTrash;
-        if (ImGui.Checkbox("Allow crafting ingredients to enter P7 NPC Trash candidate rules", ref allowIngTrash))
+        if (ImGui.Checkbox("Allow crafting ingredients to enter NPC Vendor candidate rules", ref allowIngTrash))
         {
             _ruleSettings.AllowCraftingIngredientNpcTrash = allowIngTrash;
         }
@@ -903,7 +903,7 @@ public sealed class SettingsWindow
 
         var fileExists = File.Exists(_sqliteDbPath);
         var sizeKb = fileExists ? new FileInfo(_sqliteDbPath).Length / 1024.0 : 0.0;
-        ImGui.TextColored(p.TextSecondary, $"SQLite Database: {_sqliteDbPath} ({(fileExists ? $"{sizeKb:N1} KB, WAL v8" : "Pending initialization")})");
+        ImGui.TextColored(p.TextSecondary, $"SQLite Database: {_sqliteDbPath} ({(fileExists ? $"{sizeKb:N1} KB" : "Pending initialization")})");
 
         var retFreshHours = (int)_freshnessSettings.RetainerMaxAge.TotalHours;
         ImGui.SetNextItemWidth(130f * s.Scale);

@@ -597,7 +597,7 @@ public sealed class SellingWindow
         MaidIcon.DrawInline(
             FontAwesomeIcon.Gem,
             MaidColors.SellingMarketCandidate,
-            "MARKET BOARD STAGING — Tradable items meeting P5 liquidity & price thresholds. Staged to your Market Retainer compartment for manual listing (never sold to NPC vendors).");
+            "MARKET BOARD STAGING — Tradable items meeting market liquidity & price thresholds. Staged to your Market Retainer compartment for manual listing (never sold to NPC vendors).");
 
         if (_inventoryState is null)
         {
@@ -636,7 +636,7 @@ public sealed class SellingWindow
                 _assets,
                 MaidMascotExpression.Thinking,
                 "No Market Board staging candidates identified yet.",
-                "Refresh Universalis prices on the Dashboard or adjust P5 price/velocity thresholds in Settings.");
+                "Refresh Universalis prices on the Dashboard or adjust market price/velocity thresholds in Settings.");
             return;
         }
 
