@@ -3,7 +3,10 @@
 
 Retainer Maid tidies up your inventory, takes out the trash, and scolds you nicely when you hold on to one more "just in case" item.
 
-The plugin will read your bags, your retainers, your saddlebags (reg and premium), armoury chest, armoire, and your glamour dresser. And lay them out so you can either manually reorganize things around or just one-click things into order.
+The plugin will read your bags, your retainers, your saddlebags (reg and premium), armoury chest, armoire, and your glamour dresser. And lay them out so you can either manually reorganize things around or just one-click things into order. 
+
+<img width="1287" height="678" alt="image" src="https://github.com/user-attachments/assets/a91ae677-75d5-49dd-8fd7-74c1a0b3a29c" />
+<sub><em>You also get a small Kafra at the sidebar, you can hide her if so you wish.</em></sub>
 
 
 
@@ -17,14 +20,34 @@ The plugin will read your bags, your retainers, your saddlebags (reg and premium
   
 - **Advisor** - quick advice panel. Tries to point items that belong in the
   Armoire, Glamour Dresser, for sale, etc.
+<img width="500"   alt="image" src="https://github.com/user-attachments/assets/9f4324ec-1b40-4ae5-817f-b33f200636fe" />
+
 
 - **Execution** - preparation and step-by-step to reflect the changes in your actual inventory
   - **Dry run**: just a simulation to maybe catch unforseen space deadlocks.
   - **Guided**: sequential steps to follow. It highlights your inventories for easier search.
   - **Auto**: let the plugin move items for you. It is off by default. If using the automation fork, can be enabled in settings. Unavailable on the clean version.
+<img width="522" height="456" alt="image" src="https://github.com/user-attachments/assets/1da5b243-5b27-4d6f-9679-18da7717ca86" />
+
+
 - **Selling**: marks stuff for sale.
   - **NPC Sale** - shows mostly junk that can be sold for pennies.
   - **Deal Appraisal** - find deals that are somewhat good. Market deals show     net profit and amount of sales (reported by Universalis). NPC deals show vendor value. Staples, useful items, protected items, and rare collection items are left alone.
+<img width="1143" height="694" alt="image" src="https://github.com/user-attachments/assets/813c4315-d06d-450e-adb5-99a520228564" />
+
+---
+
+## Themes
+The light and dark themes use **[Rosé Pine](https://rosepinetheme.com/)** color scheme. 
+<p>
+  
+
+<img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/af35f05b-71ce-4a0e-86b2-3e5908e8e40d" />
+<img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/36694d70-e4de-46e1-ab82-3850876aaba1" />
+
+
+
+</p>
 
 
 ## Before you begin
@@ -37,12 +60,15 @@ Retainer Maid handles many items at once. Keep these points in mind:
 - The maid is not a genie. Check the plan before you run it.
 
 
+<img width="400"   alt="image" src="https://github.com/user-attachments/assets/a88b5b81-53e9-486f-8d8b-6a995180c0ea" />
+
+
 ## Installation
 
 ### From the custom repository
 
 ```
-  https://raw.githubusercontent.com/andromika/retainer-maid/main/repo.json
+  https://raw.githubusercontent.com/andromika/dalamud-plugins/refs/heads/main/plugins-public.json
 ```
 
  - Type `/rmaid` in-game and say hello.
