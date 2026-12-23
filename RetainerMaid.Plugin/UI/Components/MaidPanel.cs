@@ -100,7 +100,10 @@ public static class MaidPanel
             drawList.AddImage(
                 ribbon!.Handle,
                 new Vector2(centerX - ribbonHalfW, midY - ribbonHalfH),
-                new Vector2(centerX + ribbonHalfW, midY + ribbonHalfH));
+                new Vector2(centerX + ribbonHalfW, midY + ribbonHalfH),
+                Vector2.Zero,
+                Vector2.One,
+                MaidColors.ToU32(p.AccentPrimary));
         }
         else
         {
