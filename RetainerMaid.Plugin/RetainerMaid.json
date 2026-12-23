@@ -2,7 +2,7 @@
   "Author": "Retainer Maid Contributors",
   "Name": "Retainer Maid",
   "InternalName": "RetainerMaid",
-  "AssemblyVersion": "0.9.2.11",
+  "AssemblyVersion": "0.9.2.12",
   "Description": "No more Retainerocalypse",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
