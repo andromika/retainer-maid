@@ -1,5 +1,6 @@
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Logging;
 using RetainerMaid.Core.Metadata;
@@ -7,7 +8,7 @@ using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
 
-namespace RetainerMaid.Core.Execution;
+namespace RetainerMaid.Automation;
 
 public enum AutomatedExecutionState
 {

@@ -1,4 +1,5 @@
-﻿using RetainerMaid.Core.Classification;
+﻿using RetainerMaid.Automation;
+using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
