@@ -22,6 +22,9 @@ public sealed class CuratedArrangementRulesTests
         Assert.Equal("expired-invitations", Match(Meta("Expired Ceremony Invitation")));
         Assert.Equal("invitations", Match(Meta("Ceremony Invitation")));
         Assert.Equal("expired-invitations", CuratedArrangementRules.Match(Meta("Ceremony Invitation"), settings, 600, 620, false, true));
+        var localizedInvitation = new ItemMetadata { ItemId = CuratedArrangementRules.CeremonyInvitationItemId, Name = "エターナルバンドの招待状" };
+        Assert.Equal("invitations", Match(localizedInvitation));
+        Assert.Equal("expired-invitations", CuratedArrangementRules.Match(localizedInvitation, settings, 600, 620, false, true));
         Assert.Equal("gc-ticket", Match(Meta("Grand Company Teleport Ticket", "Miscellany")));
         Assert.Equal("gc-ticket", Match(Meta("Grand Company Aetheryte Ticket", "Miscellany")));
         Assert.Equal("gc-ticket", Match(Meta("Twin Adder Aetheryte Ticket", "Miscellany")));
