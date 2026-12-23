@@ -110,7 +110,7 @@ public sealed class SellingWindow
         var theme = _themeManager.Current;
         var s = theme.Style;
 
-        // Top Appraisal Sub-Navigation + Emergency Stop
+        // Top Appraisal Sub-Navigation + Stop
         var npcCount = _session?.Items.Count ?? 0;
         var mbCount = _dispositions.Values.Count(d => d.Action == ItemDisposition.PrepareForMarketBoard);
 
@@ -148,7 +148,7 @@ public sealed class SellingWindow
 
         if (_automation.IsEnabled)
         {
-            var stopLabel = "EMERGENCY STOP";
+            var stopLabel = "STOP";
             var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
             var avail = ImGui.GetContentRegionAvail().X;
             if (avail > stopW + 10f)

@@ -854,7 +854,7 @@ public sealed class SettingsWindow
         MaidIcon.DrawInline(
             FontAwesomeIcon.ShieldAlt,
             MaidColors.StatusProtected,
-            "Mandatory Invariants: Double confirmation (Review + typed SELL) and Emergency Stop halting are permanently enabled.");
+            "Mandatory Invariants: Double confirmation (Review + typed SELL) and Stop halting are permanently enabled.");
 
         if (MaidButton.Secondary("Save Safety Preferences & Recalculate", theme))
         {

@@ -222,7 +222,7 @@ public sealed class AutomatedExecutionStateMachineTests : IDisposable
         driver.CommitPendingMove();
         machine.Tick(now.AddMilliseconds(50));
 
-        // Trigger emergency stop before op_0002
+        // Trigger stop before op_0002
         machine.EmergencyStop(now.AddMilliseconds(60));
         driver.ActiveRetainerId = 2;
         machine.Tick(now.AddSeconds(2));

@@ -212,7 +212,7 @@ public sealed class ExecutionWindow
         var p = theme.Palette;
         var s = theme.Style;
 
-        // Top Mode Bar + Always-Visible Emergency Stop
+        // Top Mode Bar + Always-Visible Stop
         DrawTopModeHeader(theme);
         MaidPanel.DrawLaceSeparator(theme);
 
@@ -305,8 +305,8 @@ public sealed class ExecutionWindow
             }
         }
 
-        // Prominent Abort / Emergency Stop always visible in header
-        var stopLabel = _isPlanLocked ? "ABORT & UNLOCK PLAN" : "EMERGENCY STOP";
+        // Prominent Abort / Stop always visible in header
+        var stopLabel = _isPlanLocked ? "ABORT & UNLOCK PLAN" : "STOP";
         var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
         var avail = ImGui.GetContentRegionAvail().X;
         if (avail > stopW + 10f)

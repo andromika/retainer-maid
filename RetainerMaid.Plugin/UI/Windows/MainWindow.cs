@@ -227,11 +227,11 @@ public sealed class MainWindow : Window
 
         ImGui.TextColored(p.TextPrimary, "Retainer Maid");
 
-        // Global Emergency Stop pill right in top header whenever automated movement or NPC sale is running!
+        // Global Stop pill right in top header whenever automated movement or NPC sale is running!
         if (_executionView.IsAutomatedRunning || _sellingView.IsNpcSaleRunning)
         {
             ImGui.SameLine(0, 14f * s.Scale);
-            if (MaidButton.Danger(FontAwesomeIcon.ExclamationTriangle, "EMERGENCY STOP ACTIVE TASK", theme, id: "emergencyStop"))
+            if (MaidButton.Danger(FontAwesomeIcon.ExclamationTriangle, "STOP ACTIVE TASK", theme, id: "emergencyStop"))
             {
                 _onGlobalEmergencyStop();
             }

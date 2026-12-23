@@ -159,7 +159,7 @@ public sealed class NpcSaleExecutionStateMachine
         {
             _inFlightItem = null;
             State = NpcSaleExecutionState.EmergencyStopped;
-            StatusMessage = $"EMERGENCY STOP triggered at {nowUtc:HH:mm:ss} UTC. Pending NPC sales cancelled.";
+            StatusMessage = $"STOP triggered at {nowUtc:HH:mm:ss} UTC. Pending NPC sales cancelled.";
         }
     }
 

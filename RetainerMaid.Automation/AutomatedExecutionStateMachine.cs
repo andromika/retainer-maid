@@ -258,7 +258,7 @@ public sealed class AutomatedExecutionStateMachine
         if (State != AutomatedExecutionState.Completed)
         {
             State = AutomatedExecutionState.EmergencyStopped;
-            StatusMessage = "EMERGENCY STOP triggered. Pending operations cancelled.";
+            StatusMessage = "STOP triggered. Pending operations cancelled.";
         }
     }
 
