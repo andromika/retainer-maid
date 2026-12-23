@@ -68,14 +68,6 @@ public static class MaidContainerHeader
             ImGui.SameLine(0, 5f * s.Scale);
         }
 
-        if (canSort && container.IsEditable)
-        {
-            if (MaidButton.Small("Sort##sort", theme))
-                onSortContainer(container.ContainerId);
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Sort this planned container by game sort category and subcategory");
-            ImGui.SameLine(0, 6f * s.Scale);
-        }
-
         ImGui.TextColored(titleColor, container.DisplayName);
         var titleClicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
 
@@ -152,8 +144,13 @@ public static class MaidContainerHeader
             ? $"{container.DisplayedOccupiedSlots}/{container.Capacity} ({freeSlots} free)"
             : $"{container.DisplayedOccupiedSlots} items";
         var popLabel = isInsidePopOutWindow || isPoppedOut ? "Dock" : "Pop Out";
+        var showSort = canSort && container.IsEditable;
 
         var rightWidth = ImGui.CalcTextSize(slotSummary).X + ImGui.CalcTextSize(popLabel).X + (36f * s.Scale);
+        if (showSort)
+        {
+            rightWidth += ImGui.CalcTextSize("Sort").X + (16f * s.Scale) + (8f * s.Scale);
+        }
         var avail = MaidPanel.GetContentWidth(theme);
         if (avail > rightWidth + 10f)
         {
@@ -166,6 +163,13 @@ public static class MaidContainerHeader
 
         ImGui.TextColored(p.TextSecondary, slotSummary);
         ImGui.SameLine(0, 8f * s.Scale);
+        if (showSort)
+        {
+            if (MaidButton.Small("Sort##sort", theme))
+                onSortContainer(container.ContainerId);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Sort this planned container by game sort category and subcategory");
+            ImGui.SameLine(0, 8f * s.Scale);
+        }
         if (MaidButton.Small($"{popLabel}##pop", theme, active: isPoppedOut && !isInsidePopOutWindow))
         {
             togglePopOut = true;
