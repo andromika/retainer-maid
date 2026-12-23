@@ -22,6 +22,8 @@ public sealed class MaidAssetProvider : IDisposable
     private readonly Dictionary<MaidMascotExpression, IDalamudTextureWrap?> _generatedMascotCache = new();
     private ISharedImmediateTexture? _fileFullbody;
     private bool _fileFullbodyChecked;
+    private ISharedImmediateTexture? _fileRibbon;
+    private bool _fileRibbonChecked;
     private bool _disposed;
 
     public MaidAssetProvider(ITextureProvider? textureProvider = null, string? assetsRootPath = null)
@@ -160,6 +162,38 @@ public sealed class MaidAssetProvider : IDisposable
             }
 
             return _fileFullbody is not null && _fileFullbody.TryGetWrap(out wrap, out _) && wrap is not null;
+        }
+        catch
+        {
+            wrap = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to load the optional ribbon decoration SVG from UI/Assets/Decorations/ribbon.svg.
+    /// Returns false cleanly when the file or texture provider is unavailable.
+    /// </summary>
+    public bool TryGetRibbonDecoration(out IDalamudTextureWrap? wrap)
+    {
+        wrap = null;
+        if (_disposed || _textureProvider is null || string.IsNullOrWhiteSpace(_assetsRootPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!_fileRibbonChecked)
+            {
+                _fileRibbonChecked = true;
+                var candidatePath = Path.Combine(_assetsRootPath, "Decorations", "ribbon.svg");
+                _fileRibbon = File.Exists(candidatePath)
+                    ? _textureProvider.GetFromFile(candidatePath)
+                    : null;
+            }
+
+            return _fileRibbon is not null && _fileRibbon.TryGetWrap(out wrap, out _) && wrap is not null;
         }
         catch
         {
