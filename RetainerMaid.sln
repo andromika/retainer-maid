@@ -3,17 +3,15 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72D-47B6-A68D-7590B98EB39B}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Core", "RetainerMaid.Core\RetainerMaid.Core.csproj", "{D429AC68-F505-4E51-8932-CC7A5490C70F}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Core", "src\RetainerMaid.Core\RetainerMaid.Core.csproj", "{D429AC68-F505-4E51-8932-CC7A5490C70F}"
-EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Plugin", "src\RetainerMaid.Plugin\RetainerMaid.Plugin.csproj", "{EA4D8BAF-35F3-4222-A6A0-D97987524192}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Plugin", "RetainerMaid.Plugin\RetainerMaid.Plugin.csproj", "{EA4D8BAF-35F3-4222-A6A0-D97987524192}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Core.Tests", "tests\RetainerMaid.Core.Tests\RetainerMaid.Core.Tests.csproj", "{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Automation", "src\RetainerMaid.Automation\RetainerMaid.Automation.csproj", "{07922097-3CC9-4711-BF33-C6727825F297}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Automation", "RetainerMaid.Automation\RetainerMaid.Automation.csproj", "{07922097-3CC9-4711-BF33-C6727825F297}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -78,9 +76,6 @@ Global
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
-		{D429AC68-F505-4E51-8932-CC7A5490C70F} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
-		{EA4D8BAF-35F3-4222-A6A0-D97987524192} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
-		{07922097-3CC9-4711-BF33-C6727825F297} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal
