@@ -85,17 +85,19 @@ public sealed class InventoryHeuristicEngine
         ArgumentNullException.ThrowIfNull(stack);
         var name = metadata.Name;
         var category = metadata.UiCategoryName;
+        var isEquippable = metadata.IsEquippable;
+        var effectiveEquipLevel = isEquippable ? metadata.EquipLevel : (byte)0;
         var heuristicMetadata = new ItemMetadata(
             name,
             category,
             metadata.Rarity,
-            metadata.EquipLevel,
+            effectiveEquipLevel,
             metadata.ItemLevel,
             stack.IsHq,
             !RetainerMaid.Core.Inventory.ItemTradeability.CanSellOnMarket(stack, metadata),
             metadata.IsUnique,
             metadata.DesynthLevel > 0,
-            metadata.EquipLevel == 1,
+            isEquippable && metadata.EquipLevel == 1,
             metadata.IsArmoireEligible,
             isInPlayerGearset,
             isAlreadyOwned,
@@ -114,7 +116,8 @@ public sealed class InventoryHeuristicEngine
             ContainsAny(name, "Manual", "Ticket", "Tincture", "Ethersand"),
             string.Equals(category, "Demimateria", StringComparison.OrdinalIgnoreCase)
                 && name.Contains("Clear", StringComparison.OrdinalIgnoreCase),
-            ParseMateriaTier(name, category));
+            ParseMateriaTier(name, category),
+            isEquippable);
         return Evaluate(heuristicMetadata, market, profile);
     }
 
@@ -210,18 +213,31 @@ public sealed class InventoryHeuristicEngine
         };
     }
 
-    private static string DescribeItemClass(ItemMetadata item, AppraisalThresholds thresholds)
+    private string DescribeItemClass(ItemMetadata item, AppraisalThresholds thresholds)
     {
-        // EquipLevel 1 is cosmetic glamour; only equip-level 2+ counts as gear.
+        var isEquippable = ResolveIsEquippable(item);
+        if (!isEquippable || item.LevelEquip == 0)
+            return "Material / Other";
+
+        // EquipLevel 1 on equippable items is cosmetic glamour; only equip-level 2+ counts as gear.
         if (item.LevelEquip == 1)
             return "True Glamour (Lv 1)";
-        if (item.LevelEquip <= 1)
-            return "Material / Other";
 
         if (item.LevelItem >= thresholds.EndgameRaidGearMinItemLevel) return "Endgame Raid Gear";
         if (item.LevelItem >= thresholds.EndgameGearMinItemLevel) return "Endgame Gear";
         if (item.LevelItem >= thresholds.CurrentGearMinItemLevel) return "Current Gear";
         return "Gear";
+    }
+
+    private bool ResolveIsEquippable(ItemMetadata item)
+    {
+        if (item.IsEquippable.HasValue)
+            return item.IsEquippable.Value;
+
+        if (_uiCategoryToMacro.TryGetValue(item.UiCategoryName, out var macro))
+            return macro.Id is "CombatGearWeapons" or "DoHDoLToolsGear";
+
+        return false;
     }
 
     /// <summary>
@@ -395,10 +411,11 @@ public sealed class InventoryHeuristicEngine
         _ => 2
     };
 
-    private static bool Matches(ItemMetadata item, RuleConditions c)
+    private bool Matches(ItemMetadata item, RuleConditions c)
     {
         if (c.UiCategories is { Count: > 0 } && !c.UiCategories.Contains(item.UiCategoryName, StringComparer.OrdinalIgnoreCase))
             return false;
+        if (c.IsEquippable.HasValue && ResolveIsEquippable(item) != c.IsEquippable.Value) return false;
         if (c.IsUntradable.HasValue && item.IsUntradable != c.IsUntradable.Value) return false;
         if (c.IsUnique.HasValue && item.IsUnique != c.IsUnique.Value) return false;
         if (c.IsInArmoireCabinet.HasValue && item.IsInArmoireCabinet != c.IsInArmoireCabinet.Value) return false;
@@ -509,7 +526,8 @@ public sealed record ItemMetadata(
     bool IsRelicOrQuestMat,
     bool IsBuffOrManualOrTicket,
     bool IsClearDemimateria,
-    int? MateriaTier);
+    int? MateriaTier,
+    bool? IsEquippable = null);
 
 public sealed record UniversalisMetrics(
     uint MinPriceNq,
@@ -611,6 +629,7 @@ public sealed class SplitRuleConfig
 public sealed class RuleConditions
 {
     public List<string>? UiCategories { get; set; }
+    public bool? IsEquippable { get; set; }
     public bool? IsUntradable { get; set; }
     public bool? IsUnique { get; set; }
     public bool? IsInArmoireCabinet { get; set; }

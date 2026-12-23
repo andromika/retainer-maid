@@ -230,7 +230,7 @@
       "priority": 40,
       "macroCategory": "GlamourOutfitsArmoire",
       "subCategory": "Glamour (Lv1 Cosmetic)",
-      "conditions": { "levelEquipEquals": 1, "hasZeroCombatStats": true, "isInPlayerGearset": false },
+      "conditions": { "isEquippable": true, "levelEquipEquals": 1, "hasZeroCombatStats": true, "isInPlayerGearset": false },
       "baseRarity": 3,
       "baseValue": 4,
       "hardLock": false,
