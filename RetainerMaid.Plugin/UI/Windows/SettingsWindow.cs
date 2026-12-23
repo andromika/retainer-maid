@@ -327,6 +327,15 @@ public sealed class SettingsWindow
             _onPersistSettings();
         }
 
+        var anonymizeRetainers = settings.AnonymizeRetainerNames;
+        if (ImGui.Checkbox("Anonymize Retainer Names (show Retainer 1, Retainer 2, Retainer 3, ...)", ref anonymizeRetainers))
+        {
+            settings.AnonymizeRetainerNames = anonymizeRetainers;
+            _onPersistSettings();
+            _onScanRequested();
+        }
+        ImGui.TextColored(p.TextMuted, "Hides real retainer names in all plugin windows.");
+
         if (settings.ShowMascot)
         {
             ImGui.Spacing();

@@ -90,6 +90,9 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
 
     public bool IsCharacterLoaded => _clientState.IsLoggedIn && _playerState.IsLoaded && _playerState.ContentId != 0;
 
+    /// <summary>When true, retainers are named "Retainer 1", "Retainer 2", ... instead of their real names.</summary>
+    public bool AnonymizeRetainerNames { get; set; }
+
     /// <summary>Returns the currently open retainer's ID if its inventory pages are live-loaded.</summary>
     public ulong? GetLiveLoadedRetainerId()
     {
@@ -535,7 +538,7 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
         Items = items,
     };
 
-    private static void DiscoverRetainers(InventoryManager* invManager, List<ContainerDescriptor> result)
+    private void DiscoverRetainers(InventoryManager* invManager, List<ContainerDescriptor> result)
     {
         var retainerManager = RetainerManager.Instance();
         if (retainerManager == null || !retainerManager->IsReady)
@@ -563,7 +566,7 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
             var retainerOrder = registrationIndex++;
             var retainerId = retainer.RetainerId;
             var isPaidRetainer = retainerOrder >= 2;
-            var name = string.IsNullOrWhiteSpace(retainer.NameString)
+            var name = AnonymizeRetainerNames || string.IsNullOrWhiteSpace(retainer.NameString)
                 ? $"Retainer {retainerOrder + 1}"
                 : retainer.NameString;
 
