@@ -1402,6 +1402,138 @@ public sealed class DesiredLayoutService
     }
 
     /// <summary>
+    /// Immutable input snapshot for computing a fresh proposal layout off the framework thread
+    /// without mutating <see cref="DesiredLayoutService"/> state.
+    /// </summary>
+    public sealed class ProposalRecalculationRequest
+    {
+        internal ProposalRecalculationRequest(
+            CharacterInventoryState state,
+            IMetadataService metadataService,
+            IReadOnlyDictionary<string, DispositionDecision> dispositions,
+            IReadOnlyDictionary<uint, UserItemOverride> itemOverrides,
+            PlanningSettings planningSettings,
+            IReadOnlyDictionary<uint, ItemUsageProfile>? usageProfiles,
+            IReadOnlySet<string> gearsetLockedKeys,
+            IReadOnlyDictionary<string, StackLayoutOverride> preservedOverrides,
+            DateTimeOffset requestedAtUtc)
+        {
+            State = state;
+            MetadataService = metadataService;
+            Dispositions = dispositions;
+            ItemOverrides = itemOverrides;
+            PlanningSettings = planningSettings;
+            UsageProfiles = usageProfiles;
+            GearsetLockedKeys = gearsetLockedKeys;
+            PreservedOverrides = preservedOverrides;
+            RequestedAtUtc = requestedAtUtc;
+        }
+
+        internal CharacterInventoryState State { get; }
+        internal IMetadataService MetadataService { get; }
+        internal IReadOnlyDictionary<string, DispositionDecision> Dispositions { get; }
+        internal IReadOnlyDictionary<uint, UserItemOverride> ItemOverrides { get; }
+        internal PlanningSettings PlanningSettings { get; }
+        internal IReadOnlyDictionary<uint, ItemUsageProfile>? UsageProfiles { get; }
+        internal IReadOnlySet<string> GearsetLockedKeys { get; }
+        internal IReadOnlyDictionary<string, StackLayoutOverride> PreservedOverrides { get; }
+        internal DateTimeOffset RequestedAtUtc { get; }
+    }
+
+    /// <summary>
+    /// Captures an immutable snapshot of inputs on the framework thread so the layout optimizer
+    /// can run on a background thread without touching <see cref="DesiredLayoutService"/> state.
+    /// </summary>
+    public ProposalRecalculationRequest? PrepareProposalRecalculation(DateTimeOffset nowUtc)
+    {
+        if (_state is null || _metadataService is null)
+        {
+            return null;
+        }
+
+        var preserved = new Dictionary<string, StackLayoutOverride>(StringComparer.Ordinal);
+        foreach (var (key, ov) in _activeOverrides)
+        {
+            if ((ov.IsProtectedOverride == true || ov.HasAnyMark) && !ov.IsAmbiguous)
+            {
+                preserved[key] = ov with
+                {
+                    TargetContainerId = null,
+                    PreferredTargetLinearSlot = null,
+                    UpdatedAtUtc = nowUtc,
+                };
+            }
+        }
+
+        return new ProposalRecalculationRequest(
+            _state,
+            _metadataService,
+            new Dictionary<string, DispositionDecision>(_dispositions, StringComparer.Ordinal),
+            new Dictionary<uint, UserItemOverride>(_itemOverrides),
+            _planningSettings,
+            _usageProfiles is null ? null : new Dictionary<uint, ItemUsageProfile>(_usageProfiles),
+            new HashSet<string>(_gearsetLockedKeys, StringComparer.Ordinal),
+            preserved,
+            nowUtc);
+    }
+
+    /// <summary>
+    /// Pure off-thread layout computation using a captured <see cref="ProposalRecalculationRequest"/>.
+    /// Does not read or mutate any mutable fields on <see cref="DesiredLayoutService"/>.
+    /// </summary>
+    public ProposedLayout ComputeProposalLayout(
+        ProposalRecalculationRequest request,
+        Action<OrganizationPassSummary>? onPassProgress = null)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return _layoutOptimizer.GenerateLayout(
+            request.State,
+            request.MetadataService,
+            request.Dispositions,
+            request.ItemOverrides,
+            request.PlanningSettings,
+            request.RequestedAtUtc,
+            request.UsageProfiles,
+            request.PreservedOverrides,
+            sortPlacements: true,
+            request.GearsetLockedKeys,
+            onPassProgress);
+    }
+
+    /// <summary>
+    /// Commits a background-computed proposal back on the framework thread.
+    /// If inventory state changed while the background calculation was running, recalculates
+    /// synchronously against the latest state so no stale layout is applied.
+    /// </summary>
+    public DesiredLayoutEditResult CommitRecalculatedProposal(
+        ProposalRecalculationRequest request,
+        ProposedLayout computedLayout,
+        DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(computedLayout);
+
+        if (_state is null || _metadataService is null)
+        {
+            return DesiredLayoutEditResult.Rejected(DesiredLayoutRejectionCode.SourceNotFound, "No active inventory snapshot loaded.");
+        }
+
+        if (!ReferenceEquals(_state, request.State))
+        {
+            return RecalculateProposal(nowUtc);
+        }
+
+        CaptureCurrentVisualOrderForUndo();
+        RecordUndoSnapshot();
+        ClearManualOverrides(clearProtectionLocks: false, nowUtc);
+        PersistOverrides(nowUtc);
+        PersistManualOrder(nowUtc);
+        _intelligentOrganizationEnabled = true;
+        var plan = FinalizePlan(computedLayout, sortPlacements: true);
+        return DesiredLayoutEditResult.Ok("Recalculated layout proposal.", plan);
+    }
+
+    /// <summary>
     /// Explicit Recalculate: builds a fresh proposal from current rules and sorts it once,
     /// preserving only explicit user protection.
     /// </summary>
@@ -1939,6 +2071,16 @@ public sealed class DesiredLayoutService
             sortPlacements,
             _gearsetLockedKeys,
             onPassProgress) : BuildManualLayout(nowUtc);
+
+        return FinalizePlan(layout, sortPlacements);
+    }
+
+    private ReorganizationPlan FinalizePlan(ProposedLayout layout, bool sortPlacements)
+    {
+        if (_state is null || _metadataService is null)
+        {
+            throw new InvalidOperationException("Cannot finalize plan before SynchronizeState is called.");
+        }
 
         if (!sortPlacements && _manualOrder.Count > 0)
         {
