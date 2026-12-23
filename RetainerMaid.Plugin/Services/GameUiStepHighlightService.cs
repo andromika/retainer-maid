@@ -1,9 +1,11 @@
+using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Graphics;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Excel.Sheets;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
@@ -188,17 +190,48 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
     private readonly IGameGui _gameGui;
     private readonly IMetadataService _metadataService;
     private readonly IPluginLog _log;
+    private readonly string? _entrustOrWithdrawText;
     private readonly HashSet<string> _modifiedGridAddons = new(StringComparer.Ordinal);
     private readonly Dictionary<(string AddonName, int RowIndex, uint NodeId), SavedTextStyle> _savedTextStyles = new();
     private bool _needsRestore;
 
     public StepHighlightRequest? ActiveHighlight { get; private set; }
 
-    public GameUiStepHighlightService(IGameGui gameGui, IMetadataService metadataService, IPluginLog log)
+    public GameUiStepHighlightService(IGameGui gameGui, IDataManager dataManager, IMetadataService metadataService, IPluginLog log)
     {
         _gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
+        ArgumentNullException.ThrowIfNull(dataManager);
         _metadataService = metadataService ?? throw new ArgumentNullException(nameof(metadataService));
         _log = log ?? throw new ArgumentNullException(nameof(log));
+        _entrustOrWithdrawText = ResolveLocalizedAddonText(dataManager, "Entrust or withdraw items");
+    }
+
+    private static string? ResolveLocalizedAddonText(IDataManager dataManager, string englishFragment)
+    {
+        var enSheet = dataManager.GetExcelSheet<Addon>(ClientLanguage.English);
+        var localSheet = dataManager.GetExcelSheet<Addon>();
+        if (enSheet is null || localSheet is null)
+        {
+            return null;
+        }
+
+        foreach (var row in enSheet)
+        {
+            var enText = row.Text.ExtractText();
+            if (!string.IsNullOrEmpty(enText) && enText.Contains(englishFragment, StringComparison.OrdinalIgnoreCase))
+            {
+                if (localSheet.TryGetRow(row.RowId, out var localRow))
+                {
+                    var localText = localRow.Text.ExtractText().Trim();
+                    if (!string.IsNullOrEmpty(localText))
+                    {
+                        return localText;
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     public bool IsHighlighted(string key)
@@ -402,12 +435,12 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
 
         var count = Math.Min(list->ListLength, list->AllocatedItemRendererListLength);
         var matchedAnyByText = false;
-        if (isTargetRetainerActive)
+        if (isTargetRetainerActive && !string.IsNullOrEmpty(_entrustOrWithdrawText))
         {
             for (var i = 0; i < count; i++)
             {
                 var r = list->ItemRendererList[i].AtkComponentListItemRenderer;
-                if (r != null && RendererContainsText(r, "Entrust or withdraw items"))
+                if (r != null && RendererContainsText(r, _entrustOrWithdrawText))
                 {
                     matchedAnyByText = true;
                     break;
@@ -421,8 +454,8 @@ public sealed unsafe class GameUiStepHighlightService : IGameUiStepHighlightServ
             if (renderer == null) continue;
 
             var rowIndex = renderer->ListItemIndex;
-            var matches = isTargetRetainerActive && (matchedAnyByText
-                ? RendererContainsText(renderer, "Entrust or withdraw items")
+            var matches = isTargetRetainerActive && (matchedAnyByText && !string.IsNullOrEmpty(_entrustOrWithdrawText)
+                ? RendererContainsText(renderer, _entrustOrWithdrawText)
                 : rowIndex == 0);
 
             ApplyListRowHighlight("SelectString", renderer, rowIndex, matches);

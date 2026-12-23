@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.MarketData;
@@ -264,10 +265,10 @@ public static class MaidTooltip
 
                 if (disposition.Classification.Evaluations.Count > 0)
                 {
-                    ImGui.TextColored(p.TextMuted, "Rule Trace:");
+                    ImGui.TextColored(p.TextMuted, "Classification Reasons:");
                     foreach (var rule in disposition.Classification.Evaluations.Take(4))
                     {
-                        ImGui.TextColored(p.TextMuted, $"  [{rule.RuleId}] {rule.Explanation}");
+                        ImGui.TextColored(p.TextMuted, $"  • {RuleDisplayNames.Format(rule.RuleId)}: {rule.Explanation}");
                     }
                 }
             }

@@ -240,11 +240,11 @@ public sealed unsafe class DalamudInventoryAdapter : IInventoryDiscoveryService
 
         DiscoverRetainers(invManager, result);
 
-        // Explicitly surface unsupported M1 storage systems so unknowns stay transparent.
-        result.Add(CreateUnsupportedDescriptor("unsupported:glamour_dresser", "Glamour Dresser (Pending M2)", ContainerType.GlamourDresser, 800));
-        result.Add(CreateUnsupportedDescriptor("unsupported:armoire", "Armoire (Pending M2)", ContainerType.Armoire, 0));
-        result.Add(CreateUnsupportedDescriptor("unsupported:fc_chest", "Free Company Chest (Awareness Pending)", ContainerType.FreeCompanyChest, 0, ContainerCapabilities.SharedOwnership | ContainerCapabilities.PermissionRestricted));
-        result.Add(CreateUnsupportedDescriptor("unsupported:housing", "Housing Storage (Awareness Pending)", ContainerType.HousingStorage, 0));
+        // Explicitly surface unsupported storage systems so unknowns stay transparent.
+        result.Add(CreateUnsupportedDescriptor("unsupported:glamour_dresser", "Glamour Dresser (Not Supported Yet)", ContainerType.GlamourDresser, 800));
+        result.Add(CreateUnsupportedDescriptor("unsupported:armoire", "Armoire (Not Supported Yet)", ContainerType.Armoire, 0));
+        result.Add(CreateUnsupportedDescriptor("unsupported:fc_chest", "Free Company Chest (Not Supported Yet)", ContainerType.FreeCompanyChest, 0, ContainerCapabilities.SharedOwnership | ContainerCapabilities.PermissionRestricted));
+        result.Add(CreateUnsupportedDescriptor("unsupported:housing", "Housing Storage (Not Supported Yet)", ContainerType.HousingStorage, 0));
 
         return result;
     }

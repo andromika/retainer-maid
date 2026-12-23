@@ -586,7 +586,7 @@ public static class InventoryItemCell
             callbacks.OnSearchItem(cell.Stack.ItemId, cell.Stack.IsHq);
         }
 
-        if (string.Equals(cell.Metadata?.Name, "Ceremony Invitation", StringComparison.OrdinalIgnoreCase))
+        if (cell.Metadata is not null && CuratedArrangementRules.IsCeremonyInvitation(cell.Metadata))
         {
             var expired = organizerState.IsInvitationConfirmedExpired(cell.OriginSlotKey);
             if (ImGui.MenuItem(expired ? "Remove expired confirmation" : "Confirm invitation has expired"))

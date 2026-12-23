@@ -1,8 +1,11 @@
+using Dalamud.Game;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Excel;
+using Lumina.Excel.Sheets;
 using RetainerMaid.Automation;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Logging;
@@ -38,6 +41,7 @@ public sealed unsafe class DalamudVendorAdapter : INpcVendorDriver
     private readonly ICondition _condition;
     private readonly IPlayerState _playerState;
     private readonly IGameGui _gameGui;
+    private readonly ExcelSheet<Addon>? _addonSheetEn;
     private readonly DalamudInventoryAdapter _inventoryAdapter;
     private readonly ILogSink _log;
 
@@ -45,12 +49,15 @@ public sealed unsafe class DalamudVendorAdapter : INpcVendorDriver
         ICondition condition,
         IPlayerState playerState,
         IGameGui gameGui,
+        IDataManager dataManager,
         DalamudInventoryAdapter inventoryAdapter,
         ILogSink? log = null)
     {
         _condition = condition ?? throw new ArgumentNullException(nameof(condition));
         _playerState = playerState ?? throw new ArgumentNullException(nameof(playerState));
         _gameGui = gameGui ?? throw new ArgumentNullException(nameof(gameGui));
+        ArgumentNullException.ThrowIfNull(dataManager);
+        _addonSheetEn = dataManager.GetExcelSheet<Addon>(ClientLanguage.English);
         _inventoryAdapter = inventoryAdapter ?? throw new ArgumentNullException(nameof(inventoryAdapter));
         _log = log ?? NullLogSink.Instance;
     }
@@ -174,10 +181,18 @@ public sealed unsafe class DalamudVendorAdapter : INpcVendorDriver
             return false;
         }
 
+        if (_addonSheetEn is null)
+        {
+            errorMessage = "Cannot verify vendor 'Sell' context action (English Addon sheet unavailable).";
+            _log.Warning($"[Vendor] {errorMessage}");
+            return false;
+        }
+
         ctxAgent->OpenForItemSlot(invType, command.SourceSlotIndex, 0, shopAddon->Id);
 
         var count = ctxAgent->ContextItemCount;
         var infos = ctxAgent->ContextCallbackInfos;
+        var disabledMask = ctxAgent->ContextItemDisabledMask;
         if (infos == null || count <= 0)
         {
             CloseContextMenuIfVisible();
@@ -187,15 +202,34 @@ public sealed unsafe class DalamudVendorAdapter : INpcVendorDriver
 
         for (var i = 0; i < count; i++)
         {
-            var info = infos[i];
-            if (info.IsCustomItemContextMenu && info.Handler != null)
+            if (i < 32 && (disabledMask & (1u << i)) != 0)
             {
-                _log.Info($"[Vendor] Invoking custom vendor sell callback for {invType}:{command.SourceSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity}, label={info.LabelId}).");
-                info.Handler->HandleCallback((uint)command.SourceSlotIndex, invType, (InventoryContextFlag)0, info.CallbackParam);
-                CloseContextMenuIfVisible();
-                errorMessage = null;
-                return true;
+                continue;
             }
+
+            var info = infos[i];
+            if (!info.IsCustomItemContextMenu || info.Handler == null)
+            {
+                continue;
+            }
+
+            if (!_addonSheetEn.TryGetRow(info.LabelId, out var labelRow))
+            {
+                continue;
+            }
+
+            var labelText = labelRow.Text.ExtractText().Trim();
+            if (!string.Equals(labelText, "Sell", StringComparison.OrdinalIgnoreCase))
+            {
+                _log.Debug($"[Vendor] Skipping non-Sell custom context action '{labelText}' (label={info.LabelId}) for {invType}:{command.SourceSlotIndex}.");
+                continue;
+            }
+
+            _log.Info($"[Vendor] Invoking verified vendor '{labelText}' callback for {invType}:{command.SourceSlotIndex} (#{command.ExpectedItemId} x{command.ExpectedQuantity}, label={info.LabelId}).");
+            info.Handler->HandleCallback((uint)command.SourceSlotIndex, invType, (InventoryContextFlag)0, info.CallbackParam);
+            CloseContextMenuIfVisible();
+            errorMessage = null;
+            return true;
         }
 
         CloseContextMenuIfVisible();

@@ -132,7 +132,9 @@ public sealed class Plugin : IDalamudPlugin
     private bool _guidedHighlightEnabled = true;
     private bool _guidedInventoryDirty;
     private DateTimeOffset _lastGuidedTickUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastGuidedScanUtc = DateTimeOffset.MinValue;
     private static readonly TimeSpan GuidedPollInterval = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan GuidedScanMinInterval = TimeSpan.FromMilliseconds(250);
     private NpcSaleSession? _npcSaleSession;
     private int _priceFetchRunning;
     private static readonly TimeSpan AutoPriceCheckInterval = TimeSpan.FromSeconds(30);
@@ -238,7 +240,7 @@ public sealed class Plugin : IDalamudPlugin
             _gridCallbacks,
             HandleOrganizerKeepRemainingInPlace,
             HandleDockOriginalInventories);
-        _stepHighlightService = new GameUiStepHighlightService(gameGui, _metadataService, _pluginLog);
+        _stepHighlightService = new GameUiStepHighlightService(gameGui, dataManager, _metadataService, _pluginLog);
         _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
         _automation = AutomationFactory.Create(
@@ -764,6 +766,8 @@ public sealed class Plugin : IDalamudPlugin
         _activeGuidedRun = null;
         _guidedSession = null;
         _guidedInventoryDirty = false;
+        _lastGuidedTickUtc = DateTimeOffset.MinValue;
+        _lastGuidedScanUtc = DateTimeOffset.MinValue;
         _stepHighlightService.Clear();
         _npcSaleSession = null;
         _executionView.SetGuidedFeedback(string.Empty, isError: false);
@@ -1251,8 +1255,8 @@ public sealed class Plugin : IDalamudPlugin
         if (_latestState is null) return;
         var stack = _latestState.Containers.SelectMany(c => c.Snapshot.Items)
             .FirstOrDefault(s => OwnershipAssessment.MakeSlotKey(s.ContainerId, s.SubContainerKey, s.SlotIndex) == slotKey);
-        if (stack is null || !string.Equals(_metadataService.GetItemMetadata(stack.ItemId)?.Name,
-                "Ceremony Invitation", StringComparison.OrdinalIgnoreCase)) return;
+        var meta = stack is null ? null : _metadataService.GetItemMetadata(stack.ItemId);
+        if (stack is null || meta is null || !CuratedArrangementRules.IsCeremonyInvitation(meta)) return;
         var key = CuratedArrangementSettings.InvitationKey(_latestState.CharacterContentId, slotKey);
         if (expired) _planningSettings.Curated.ConfirmedExpiredInvitations.Add(key);
         else _planningSettings.Curated.ConfirmedExpiredInvitations.Remove(key);
@@ -1332,12 +1336,19 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        var request = _desiredLayout.PrepareProposalRecalculation(DateTimeOffset.UtcNow);
+        if (request is null)
+        {
+            _organizerState.SetFeedback("No active inventory snapshot loaded.", isError: true);
+            return;
+        }
+
         _organizerState.BeginIntelligentOrganization();
         _ = Task.Run(async () =>
         {
             try
             {
-                var res = _desiredLayout.RecalculateProposal(DateTimeOffset.UtcNow, pass =>
+                var computedLayout = _desiredLayout.ComputeProposalLayout(request, pass =>
                 {
                     _organizerState.ReportOrganizationPass(pass);
                     if (pass.Status == OrganizationPassStatus.Completed)
@@ -1348,6 +1359,7 @@ public sealed class Plugin : IDalamudPlugin
 
                 await _framework.RunOnFrameworkThread(() =>
                 {
+                    var res = _desiredLayout.CommitRecalculatedProposal(request, computedLayout, DateTimeOffset.UtcNow);
                     _organizerState.CompleteIntelligentOrganization(res.UpdatedPlan?.Layout.Passes);
                     _organizerState.SetFeedback(res.Message, isError: !res.Accepted);
                     if (res.Accepted && res.UpdatedPlan is not null)
@@ -1776,7 +1788,9 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var needsPoll = _guidedInventoryDirty || _automation.AwaitingGuidedVerificationOpId is not null || (now - _lastGuidedTickUtc) >= GuidedPollInterval;
+        var pollDue = (now - _lastGuidedTickUtc) >= GuidedPollInterval;
+        var scanDue = (now - _lastGuidedScanUtc) >= GuidedScanMinInterval;
+        var needsPoll = (_guidedInventoryDirty && scanDue) || pollDue;
         if (!needsPoll)
         {
             return;
@@ -1785,13 +1799,14 @@ public sealed class Plugin : IDalamudPlugin
         _lastGuidedTickUtc = now;
         var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
         var wasWaitingForInventory = _guidedSession.Phase == GuidedSessionPhase.WaitingForInventory;
-        var shouldRescan = _guidedInventoryDirty
-            || _automation.AwaitingGuidedVerificationOpId is not null
-            || (wasWaitingForInventory && IsGuidedTargetInventoryOpen(_guidedSession, uiState));
+        var wantsRescan = _guidedInventoryDirty
+            || (_automation.AwaitingGuidedVerificationOpId is not null && pollDue)
+            || (wasWaitingForInventory && IsGuidedTargetInventoryOpen(_guidedSession, uiState) && pollDue);
 
-        if (shouldRescan && _discoveryAdapter.IsCharacterLoaded)
+        if (wantsRescan && scanDue && _discoveryAdapter.IsCharacterLoaded)
         {
             _guidedInventoryDirty = false;
+            _lastGuidedScanUtc = now;
             try
             {
                 execState = _snapshotService.ScanAndPersist(now);

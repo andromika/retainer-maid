@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
@@ -16,6 +17,9 @@ public sealed class LuminaMetadataService : IMetadataService
 {
     private readonly ExcelSheet<Item>? _itemSheet;
     private readonly ExcelSheet<Lumina.Excel.Sheets.Experimental.Item>? _experimentalItemSheet;
+    private readonly ExcelSheet<ItemUICategory>? _uiCategorySheetEn;
+    private readonly ExcelSheet<ItemSearchCategory>? _searchCategorySheetEn;
+    private readonly ExcelSheet<ClassJobCategory>? _classJobCategorySheetEn;
     private readonly ConcurrentDictionary<uint, ItemMetadata?> _cache = new();
 
     private readonly Lazy<LookupTables> _tables;
@@ -25,6 +29,10 @@ public sealed class LuminaMetadataService : IMetadataService
         ArgumentNullException.ThrowIfNull(dataManager);
         _itemSheet = dataManager.GetExcelSheet<Item>();
         _experimentalItemSheet = dataManager.GetExcelSheet<Lumina.Excel.Sheets.Experimental.Item>();
+        // Load canonical English category sheets so rule matching and category filters work on non-English clients.
+        _uiCategorySheetEn = dataManager.GetExcelSheet<ItemUICategory>(ClientLanguage.English) ?? dataManager.GetExcelSheet<ItemUICategory>();
+        _searchCategorySheetEn = dataManager.GetExcelSheet<ItemSearchCategory>(ClientLanguage.English) ?? dataManager.GetExcelSheet<ItemSearchCategory>();
+        _classJobCategorySheetEn = dataManager.GetExcelSheet<ClassJobCategory>(ClientLanguage.English) ?? dataManager.GetExcelSheet<ClassJobCategory>();
         _tables = new Lazy<LookupTables>(() => BuildLookupTables(dataManager));
     }
 
@@ -75,18 +83,19 @@ public sealed class LuminaMetadataService : IMetadataService
         }
 
         var uiCategoryId = row.ItemUICategory.RowId;
-        var uiCategoryName = row.ItemUICategory.IsValid
-            ? row.ItemUICategory.Value.Name.ExtractText()
-            : string.Empty;
+        var uiCategoryName = _uiCategorySheetEn is not null && _uiCategorySheetEn.TryGetRow(uiCategoryId, out var uiCatEn)
+            ? uiCatEn.Name.ExtractText()
+            : (row.ItemUICategory.IsValid ? row.ItemUICategory.Value.Name.ExtractText() : string.Empty);
 
         var searchCategoryId = row.ItemSearchCategory.RowId;
-        var searchCategoryName = row.ItemSearchCategory.IsValid
-            ? row.ItemSearchCategory.Value.Name.ExtractText()
-            : string.Empty;
+        var searchCategoryName = _searchCategorySheetEn is not null && _searchCategorySheetEn.TryGetRow(searchCategoryId, out var searchCatEn)
+            ? searchCatEn.Name.ExtractText()
+            : (row.ItemSearchCategory.IsValid ? row.ItemSearchCategory.Value.Name.ExtractText() : string.Empty);
 
-        var classJobCategoryName = row.ClassJobCategory.IsValid
-            ? row.ClassJobCategory.Value.Name.ExtractText()
-            : string.Empty;
+        var classJobCategoryId = row.ClassJobCategory.RowId;
+        var classJobCategoryName = _classJobCategorySheetEn is not null && _classJobCategorySheetEn.TryGetRow(classJobCategoryId, out var cjcEn)
+            ? cjcEn.Name.ExtractText()
+            : (row.ClassJobCategory.IsValid ? row.ClassJobCategory.Value.Name.ExtractText() : string.Empty);
 
         uint itemActionType = 0;
         ushort itemActionData0 = 0;
@@ -189,7 +198,8 @@ public sealed class LuminaMetadataService : IMetadataService
         }
 
         var uiCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var uiCatSheet = dataManager.GetExcelSheet<ItemUICategory>();
+        var uiCatSheet = dataManager.GetExcelSheet<ItemUICategory>(ClientLanguage.English)
+            ?? dataManager.GetExcelSheet<ItemUICategory>();
         if (uiCatSheet is not null)
         {
             foreach (var row in uiCatSheet)
@@ -204,7 +214,8 @@ public sealed class LuminaMetadataService : IMetadataService
 
         var unrestrictedVendorItems = BuildUnrestrictedVendorItems(dataManager);
         var nonTimedGatherableLevels = BuildNonTimedGatherableLevels(dataManager, itemSheet);
-        var (normalRaidNonDyeable, dyeableGearExchanges) = BuildRaidExchangeLookups(dataManager, itemSheet);
+        var itemSheetEn = dataManager.GetExcelSheet<Item>(ClientLanguage.English) ?? itemSheet;
+        var (normalRaidNonDyeable, dyeableGearExchanges) = BuildRaidExchangeLookups(dataManager, itemSheetEn);
         var materiaStats = BuildMateriaStatLookup(dataManager);
 
         var orderedCategories = uiCategories.OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList();
@@ -485,6 +496,8 @@ public sealed class LuminaMetadataService : IMetadataService
     {
         var statByItem = new Dictionary<uint, string>();
         var materiaSheet = dataManager.GetExcelSheet<Materia>();
+        var baseParamSheetEn = dataManager.GetExcelSheet<BaseParam>(ClientLanguage.English)
+            ?? dataManager.GetExcelSheet<BaseParam>();
         if (materiaSheet is null)
         {
             return statByItem;
@@ -497,7 +510,9 @@ public sealed class LuminaMetadataService : IMetadataService
                 continue;
             }
 
-            var statName = row.BaseParam.Value.Name.ExtractText();
+            var statName = baseParamSheetEn is not null && baseParamSheetEn.TryGetRow(row.BaseParam.RowId, out var bpEn)
+                ? bpEn.Name.ExtractText()
+                : row.BaseParam.Value.Name.ExtractText();
             if (string.IsNullOrWhiteSpace(statName))
             {
                 continue;
