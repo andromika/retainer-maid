@@ -440,10 +440,10 @@ public sealed class DashboardWindow
             return;
         }
 
-        foreach (var (cat, slots) in m.TopCategories)
+        foreach (var (cat, items) in m.TopCategories)
         {
             ImGui.TextColored(p.TextPrimary, cat);
-            var right = $"{slots} slots";
+            var right = $"{items} items";
             var rw = ImGui.CalcTextSize(right).X;
             var avail = ImGui.GetContentRegionAvail().X;
             if (avail > rw + 8f)
@@ -519,7 +519,7 @@ public sealed class DashboardWindow
             {
                 var meta = _metadataService.GetItemMetadata(item.ItemId);
                 var cat = !string.IsNullOrWhiteSpace(meta?.UiCategoryName) ? meta.UiCategoryName : "Uncategorized";
-                categoryCounts[cat] = categoryCounts.GetValueOrDefault(cat) + 1;
+                categoryCounts[cat] = categoryCounts.GetValueOrDefault(cat) + item.Quantity;
 
                 if (meta is not null)
                 {
@@ -618,6 +618,6 @@ public sealed class DashboardWindow
         public int UnknownContainers { get; init; }
         public int UnavailableWithItems { get; init; }
         public int RetainersNeedingAttention { get; init; }
-        public IReadOnlyList<(string Category, int Slots)> TopCategories { get; init; } = [];
+        public IReadOnlyList<(string Category, int Items)> TopCategories { get; init; } = [];
     }
 }

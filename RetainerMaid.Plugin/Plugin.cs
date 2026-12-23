@@ -183,6 +183,7 @@ public sealed class Plugin : IDalamudPlugin
 
         var assetsRoot = Path.Combine(_pluginInterface.AssemblyLocation.DirectoryName ?? string.Empty, "UI", "Assets");
         _assetProvider = new MaidAssetProvider(textureProvider, assetsRoot);
+        RetainerMaid.Plugin.UI.Components.MaidPanel.DecorationAssets = _assetProvider;
 
         _metadataService = new LuminaMetadataService(dataManager);
         var identityService = new InventoryIdentityService();
