@@ -56,6 +56,7 @@ public sealed class MaidThemeSettings
     public bool SidebarCollapsed { get; set; }
     public bool ShowReadOnlyContainersInOrganizer { get; set; } = true;
     public bool ShowAdvancedTooltip { get; set; }
+    public bool AnonymizeRetainerNames { get; set; }
 }
 
 /// <summary>

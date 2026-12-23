@@ -15,6 +15,8 @@ public sealed class MaidAssetProvider : IDisposable
 {
     private readonly ITextureProvider? _textureProvider;
     private readonly string? _assetsRootPath;
+    private const string MascotResourcePrefix = "RetainerMaid.Mascot.";
+
     private readonly ConcurrentDictionary<(uint IconId, bool IsHq), ISharedImmediateTexture> _itemIconCache = new();
     private readonly Dictionary<MaidMascotExpression, ISharedImmediateTexture?> _fileMascotCache = new();
     private readonly Dictionary<MaidMascotExpression, IDalamudTextureWrap?> _generatedMascotCache = new();
@@ -73,12 +75,23 @@ public sealed class MaidAssetProvider : IDisposable
 
         try
         {
-            // 1. Check optional file-backed mascot asset in UI/Assets/Mascot/
+            var fileName = $"maid_{expression.ToString().ToLowerInvariant()}.png";
+
+            // 1. Load the mascot PNG embedded in the plugin assembly. This works for dev
+            //    plugins, repo installs, and zip/wrapped plugin loads.
+            var embedded = _textureProvider.GetFromManifestResource(
+                typeof(MaidAssetProvider).Assembly,
+                MascotResourcePrefix + fileName);
+            if (embedded.TryGetWrap(out wrap, out _) && wrap is not null)
+            {
+                return true;
+            }
+
+            // 2. Fall back to a loose file in UI/Assets/Mascot/ when present.
             if (!string.IsNullOrWhiteSpace(_assetsRootPath))
             {
                 if (!_fileMascotCache.TryGetValue(expression, out var fileShared))
                 {
-                    var fileName = $"maid_{expression.ToString().ToLowerInvariant()}.png";
                     var candidatePath = Path.Combine(_assetsRootPath, "Mascot", fileName);
                     fileShared = File.Exists(candidatePath)
                         ? _textureProvider.GetFromFile(candidatePath)
@@ -92,7 +105,7 @@ public sealed class MaidAssetProvider : IDisposable
                 }
             }
 
-            // 2. Fallback to lightweight procedural pixel-art Gothic Maid portrait (cached once per expression)
+            // 3. Fallback to lightweight procedural pixel-art Gothic Maid portrait (cached once per expression)
             if (!_generatedMascotCache.TryGetValue(expression, out var generated))
             {
                 var rgba = SynthesizeMascotRgba32(expression, out var width, out var height);
@@ -127,6 +140,16 @@ public sealed class MaidAssetProvider : IDisposable
 
         try
         {
+            // 1. Load the full-body PNG embedded in the plugin assembly.
+            var embedded = _textureProvider.GetFromManifestResource(
+                typeof(MaidAssetProvider).Assembly,
+                MascotResourcePrefix + "maid_fullbody.png");
+            if (embedded.TryGetWrap(out wrap, out _) && wrap is not null)
+            {
+                return true;
+            }
+
+            // 2. Fall back to the loose file in UI/Assets/Mascot/ when present.
             if (!_fileFullbodyChecked)
             {
                 _fileFullbodyChecked = true;
