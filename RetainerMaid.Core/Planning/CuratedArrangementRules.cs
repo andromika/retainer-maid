@@ -137,9 +137,9 @@ public sealed class CuratedArrangementRules
         bool Has(params string[] words) => words.Any(w => n.Contains(w, StringComparison.OrdinalIgnoreCase));
         bool IsName(params string[] names) => names.Any(name => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
         bool Category(string value) => string.Equals(m.UiCategoryName, value, StringComparison.OrdinalIgnoreCase);
+        var invitation = IsCeremonyInvitation(m);
         var expired = Has("Expired Ceremony Invitation", "Expired Invitation to Ceremony")
-            || confirmedExpired && Has("Ceremony Invitation", "Invitation to Ceremony");
-        var invitation = Has("Ceremony Invitation", "Invitation to Ceremony");
+            || (confirmedExpired && invitation);
         var dye = Category("Dye")
             || string.Equals(m.SearchCategoryName, "Dyes", StringComparison.OrdinalIgnoreCase)
             || n.EndsWith(" Dye", StringComparison.OrdinalIgnoreCase);
