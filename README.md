@@ -68,7 +68,7 @@ Retainer Maid handles many items at once. Keep these points in mind:
 ### From the custom repository
 
 ```
-  https://raw.githubusercontent.com/andromika/retainer-maid/main/repo.json
+  https://raw.githubusercontent.com/andromika/dalamud-plugins/refs/heads/main/plugins-public.json
 ```
 
  - Type `/rmaid` in-game and say hello.
