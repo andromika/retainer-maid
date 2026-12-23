@@ -55,7 +55,7 @@ public sealed class ExecutionWindow
     private readonly Action _onReconcileAutomated;
     private readonly ExecutionPlanStepsWindow _executionPlanSteps;
 
-    private ExecutionWorkOrderMode _selectedMode = ExecutionWorkOrderMode.DryRun;
+    private ExecutionWorkOrderMode _selectedMode = ExecutionWorkOrderMode.Guided;
     private bool _showExecutionStepsPane;
     private bool _isPlanLocked;
     private CharacterInventoryState? _state;
@@ -285,15 +285,15 @@ public sealed class ExecutionWindow
     {
         var s = theme.Style;
 
-        if (DrawModeButton("DRY RUN", _selectedMode == ExecutionWorkOrderMode.DryRun, theme))
-        {
-            _selectedMode = ExecutionWorkOrderMode.DryRun;
-        }
-        ImGui.SameLine(0, 6f * s.Scale);
-
         if (DrawModeButton("GUIDED MODE", _selectedMode == ExecutionWorkOrderMode.Guided, theme))
         {
             _selectedMode = ExecutionWorkOrderMode.Guided;
+        }
+        ImGui.SameLine(0, 6f * s.Scale);
+
+        if (DrawModeButton("DRY RUN", _selectedMode == ExecutionWorkOrderMode.DryRun, theme))
+        {
+            _selectedMode = ExecutionWorkOrderMode.DryRun;
         }
 
         if (_automation.IsEnabled)
@@ -549,6 +549,10 @@ public sealed class ExecutionWindow
 
     private void DrawGuidedView(MaidTheme theme)
     {
+        if (theme is null || theme.Palette is null || theme.Style is null)
+        {
+            return;
+        }
         var p = theme.Palette;
         var s = theme.Style;
         ImGui.TextColored(
@@ -583,13 +587,14 @@ public sealed class ExecutionWindow
             return;
         }
 
+        var guidedSession = _guidedSession;
         ImGui.SameLine();
         if (MaidButton.Neutral(FontAwesomeIcon.Sync, "Refresh Scan", theme, id: "guidedRefreshScan"))
         {
             _onRefreshLiveScan();
         }
 
-        if (!_guidedSession.IsFinished)
+        if (!guidedSession.IsFinished)
         {
             ImGui.SameLine();
             if (MaidButton.Secondary(
@@ -610,10 +615,10 @@ public sealed class ExecutionWindow
 
         ImGui.Spacing();
         MaidProgressBar.DrawOperationProgress(
-            _guidedSession.CompletedOperationCount,
-            _guidedSession.TotalOperationCount,
+            guidedSession.CompletedOperationCount,
+            guidedSession.TotalOperationCount,
             theme,
-            $"Steps {_guidedSession.CompletedStepCount}/{_guidedSession.Steps.Count}   ·   Items {_guidedSession.CompletedOperationCount}/{_guidedSession.TotalOperationCount}");
+            $"Steps {guidedSession.CompletedStepCount}/{guidedSession.Steps.Count}   ·   Items {guidedSession.CompletedOperationCount}/{guidedSession.TotalOperationCount}");
 
         ImGui.Spacing();
 
@@ -624,7 +629,7 @@ public sealed class ExecutionWindow
             .FirstOrDefault(c => c.Type == ContainerType.PlayerInventory)
             ?.ContainerId ?? "player:inventory";
 
-        DrawActiveGuidedStepCard(_guidedSession, containerNames, playerId, theme);
+        DrawActiveGuidedStepCard(guidedSession, containerNames, playerId, theme);
 
         if (!string.IsNullOrWhiteSpace(_guidedFeedback))
         {
@@ -632,7 +637,7 @@ public sealed class ExecutionWindow
         }
 
         ImGui.Spacing();
-        ImGui.TextColored(p.TextPrimary, $"Execution Plan Steps ({_guidedSession.CompletedStepCount}/{_guidedSession.Steps.Count} done)");
+        ImGui.TextColored(p.TextPrimary, $"Execution Plan Steps ({guidedSession.CompletedStepCount}/{guidedSession.Steps.Count} done)");
         ImGui.Spacing();
 
         using var listScroll = ImRaii.Child("##GuidedStepsListScroll", new Vector2(0, -1), false);
@@ -641,7 +646,7 @@ public sealed class ExecutionWindow
             return;
         }
 
-        foreach (var stepState in _guidedSession.Steps)
+        foreach (var stepState in guidedSession.Steps)
         {
             DrawGuidedStepRow(stepState, containerNames, playerId, theme);
             ImGui.Dummy(new Vector2(0, 4f * s.Scale));
