@@ -269,7 +269,7 @@ public sealed class AssignmentsWindow
 
                 ImGui.TableNextColumn();
                 ImGui.TextColored(p.TextPrimary, category.SubCategory);
-                ImGui.TextColored(p.TextMuted, $"{category.MacroCategory} · {category.RuleId}");
+                ImGui.TextColored(p.TextMuted, category.MacroCategory);
                 if (categoryMatches.TryGetValue(category.RuleId, out var match))
                 {
                     ImGui.SameLine();
