@@ -17,7 +17,8 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
     private readonly string _connectionString;
     private readonly Lock _gate = new();
     private SqliteConnection? _connection;
-    private bool _disposed;
+    private int _disposed;
+    private int _disposeState;
 
     public SqliteSnapshotRepository(string databasePath)
     {
@@ -266,20 +267,22 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
 
     private static void TryAddColumn(SqliteConnection conn, SqliteTransaction tx, string table, string column, string definition)
     {
-        using var check = conn.CreateCommand();
-        check.Transaction = tx;
-        check.CommandText = $"PRAGMA table_info({table});";
-        using var reader = check.ExecuteReader();
         var exists = false;
-        while (reader.Read())
+        using (var check = conn.CreateCommand())
         {
-            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+            check.Transaction = tx;
+            check.CommandText = $"PRAGMA table_info({table});";
+            using var reader = check.ExecuteReader();
+            while (reader.Read())
             {
-                exists = true;
-                break;
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                {
+                    exists = true;
+                    break;
+                }
             }
         }
-        reader.Close();
+
         if (!exists)
         {
             ExecuteNonQuery(conn, $"ALTER TABLE {table} ADD COLUMN {column} {definition};", tx);
@@ -831,16 +834,42 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
 
     public void Dispose()
     {
+        // Let only one thread run teardown. Other callers return at once.
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
+        SqliteConnection? connection;
         lock (_gate)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _connection?.Dispose();
+            Volatile.Write(ref _disposed, 1);
+            connection = _connection;
             _connection = null;
+        }
+
+        if (connection is null)
+        {
+            return;
+        }
+
+        // Closing SQLite can raise native exceptions. Never let them escape Dispose().
+        try
+        {
+            connection.Close();
+        }
+        catch
+        {
+            // Ignore: the connection is no longer used.
+        }
+
+        try
+        {
+            connection.Dispose();
+        }
+        catch
+        {
+            // Ignore: the connection is no longer used.
         }
     }
 
@@ -851,14 +880,32 @@ public sealed class SqliteSnapshotRepository : ISnapshotRepository, IMarketPrice
             return _connection;
         }
 
-        _connection = new SqliteConnection(_connectionString);
-        _connection.Open();
-        return _connection;
+        var connection = new SqliteConnection(_connectionString);
+        try
+        {
+            connection.Open();
+        }
+        catch
+        {
+            try
+            {
+                connection.Dispose();
+            }
+            catch
+            {
+                // Ignore teardown errors for a connection that never opened.
+            }
+
+            throw;
+        }
+
+        _connection = connection;
+        return connection;
     }
 
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
     }
 
     private static int GetCurrentSchemaVersion(SqliteConnection conn)
