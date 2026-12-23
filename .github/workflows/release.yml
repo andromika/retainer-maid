@@ -81,6 +81,12 @@ jobs:
             echo "version=$VERSION" >> $GITHUB_OUTPUT
           fi
 
+      - name: Download Dalamud
+        run: |
+          mkdir -p /home/runner/.xlcore/dalamud/Hooks/dev
+          curl -sSL https://goatcorp.github.io/dalamud-distrib/latest.zip -o /tmp/dalamud.zip
+          unzip -q /tmp/dalamud.zip -d /home/runner/.xlcore/dalamud/Hooks/dev
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
