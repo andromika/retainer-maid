@@ -3,14 +3,20 @@
   "Name": "Retainer Maid",
   "InternalName": "RetainerMaid",
   "AssemblyVersion": "0.9.0.0",
-  "Description": "FFXIV inventory intelligence, business rules, layout optimizer, interactive planner, dry-run simulator, guided mode, and verified automated movement execution (Dalamud API 15).",
+  "Description": "No more Retainerocalypse",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
+  "RepoUrl": "https://github.com/andromika/retainer-maid",
+  "IconUrl": "https://i.imgur.com/qLCLJs2.png",
   "Tags": [
     "inventory",
     "retainer",
     "organizer",
     "utility"
+  ],
+  "CategoryTags": [
+    "utility",
+    "inventory"
   ],
   "Punchline": "Inventory intelligence and interactive reorganization planner."
 }

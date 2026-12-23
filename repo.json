@@ -1,0 +1,36 @@
+[
+  {
+    "Author": "Retainer Maid Contributors",
+    "Name": "Retainer Maid",
+    "Description": "No more Retainerocalypse",
+    "InternalName": "RetainerMaid",
+    "AssemblyVersion": "0.9.0.0",
+    "TestingAssemblyVersion": null,
+    "RepoUrl": "https://github.com/andromika/retainer-maid",
+    "ApplicableVersion": "any",
+    "DalamudApiLevel": 15,
+    "Punchline": "Inventory intelligence and interactive reorganization planner.",
+    "Tags": [
+      "inventory",
+      "retainer",
+      "organizer",
+      "utility"
+    ],
+    "CategoryTags": [
+      "utility",
+      "inventory"
+    ],
+    "IconUrl": "https://i.imgur.com/qLCLJs2.png",
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "DownloadLinkInstall": "https://github.com/andromika/retainer-maid/releases/latest/download/RetainerMaid.zip",
+    "DownloadLinkTesting": "https://github.com/andromika/retainer-maid/releases/latest/download/RetainerMaid.zip",
+    "DownloadLinkUpdate": "https://github.com/andromika/retainer-maid/releases/latest/download/RetainerMaid.zip",
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "AcceptsFeedback": true,
+    "LastUpdate": "1798052576"
+  }
+]
