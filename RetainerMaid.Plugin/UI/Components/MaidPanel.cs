@@ -1,6 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Theme;
@@ -16,6 +17,9 @@ public static class MaidPanel
 {
     [ThreadStatic]
     private static float _activeCardRightInset;
+
+    /// <summary>Optional asset provider used for decorative divider images (e.g. ribbon.svg).</summary>
+    public static MaidAssetProvider? DecorationAssets { get; set; }
 
     /// <summary>Available width after applying the right inset of the active card.</summary>
     public static float GetContentWidth(MaidTheme theme)
@@ -39,7 +43,7 @@ public static class MaidPanel
         var p = theme.Palette;
         if (theme.ShowDecorations)
         {
-            MaidIcon.Draw(FontAwesomeIcon.Heart, MaidColors.WithAlpha(p.AccentPrimary, 0.78f));
+            MaidIcon.Draw(FontAwesomeIcon.Moon, MaidColors.WithAlpha(p.AccentPrimary, 0.78f));
             ImGui.SameLine(0, 6f * theme.Style.Scale);
         }
         ImGui.TextColored(goldHighlight ? p.AccentGold : p.TextPrimary, title);
@@ -79,21 +83,44 @@ public static class MaidPanel
         }
 
         var centerX = pos.X + (width * 0.5f);
-        var flourishHalfWidth = MathF.Min(width * 0.18f, 30f * s);
+
+        // Try to use ribbon.svg as the divider decoration when available.
+        IDalamudTextureWrap? ribbon = null;
+        var hasRibbon = DecorationAssets is not null
+            && DecorationAssets.TryGetRibbonDecoration(out ribbon)
+            && ribbon is not null;
+
+        float flourishHalfWidth;
+        if (hasRibbon)
+        {
+            // Super small ribbon ornament centered on the divider.
+            var ribbonHalfW = 6f * s;
+            var ribbonHalfH = 4f * s;
+            flourishHalfWidth = ribbonHalfW + (4f * s);
+            drawList.AddImage(
+                ribbon!.Handle,
+                new Vector2(centerX - ribbonHalfW, midY - ribbonHalfH),
+                new Vector2(centerX + ribbonHalfW, midY + ribbonHalfH));
+        }
+        else
+        {
+            flourishHalfWidth = MathF.Min(width * 0.18f, 30f * s);
+            var dotCol = MaidColors.ToU32(p.AccentPrimary);
+            var dotRadius = 1.35f * s;
+            // Centered, symmetrical dotwork: a small quatrefoil with dotted tails.
+            drawList.AddCircleFilled(new Vector2(centerX, midY), 2f * s, dotCol, 12);
+            foreach (var side in new[] { -1f, 1f })
+            {
+                drawList.AddCircleFilled(new Vector2(centerX + side * 5f * s, midY), dotRadius, dotCol, 8);
+                drawList.AddCircleFilled(new Vector2(centerX + side * 10f * s, midY - 2f * s), dotRadius, dotCol, 8);
+                drawList.AddCircleFilled(new Vector2(centerX + side * 15f * s, midY), dotRadius, dotCol, 8);
+                drawList.AddCircleFilled(new Vector2(centerX + side * 20f * s, midY + 2f * s), dotRadius, dotCol, 8);
+            }
+        }
+
+        flourishHalfWidth = MathF.Min(flourishHalfWidth, width * 0.45f);
         drawList.AddLine(new Vector2(pos.X, midY), new Vector2(centerX - flourishHalfWidth, midY), lineCol, 1f);
         drawList.AddLine(new Vector2(centerX + flourishHalfWidth, midY), new Vector2(pos.X + width, midY), lineCol, 1f);
-
-        var dotCol = MaidColors.ToU32(p.AccentPrimary);
-        var dotRadius = 1.35f * s;
-        // Centered, symmetrical dotwork: a small quatrefoil with dotted tails.
-        drawList.AddCircleFilled(new Vector2(centerX, midY), 2f * s, dotCol, 12);
-        foreach (var side in new[] { -1f, 1f })
-        {
-            drawList.AddCircleFilled(new Vector2(centerX + side * 5f * s, midY), dotRadius, dotCol, 8);
-            drawList.AddCircleFilled(new Vector2(centerX + side * 10f * s, midY - 2f * s), dotRadius, dotCol, 8);
-            drawList.AddCircleFilled(new Vector2(centerX + side * 15f * s, midY), dotRadius, dotCol, 8);
-            drawList.AddCircleFilled(new Vector2(centerX + side * 20f * s, midY + 2f * s), dotRadius, dotCol, 8);
-        }
     }
 
     /// <summary>

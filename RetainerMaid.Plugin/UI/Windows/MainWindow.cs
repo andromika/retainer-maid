@@ -221,7 +221,7 @@ public sealed class MainWindow : Window
 
         if (theme.ShowDecorations)
         {
-            MaidIcon.Draw(FontAwesomeIcon.Heart, p.AccentPrimary);
+            MaidIcon.Draw(FontAwesomeIcon.Moon, p.AccentPrimary);
             ImGui.SameLine(0, 6f * s.Scale);
         }
 
@@ -231,7 +231,7 @@ public sealed class MainWindow : Window
         if (_executionView.IsAutomatedRunning || _sellingView.IsNpcSaleRunning)
         {
             ImGui.SameLine(0, 14f * s.Scale);
-            if (MaidButton.Danger(FontAwesomeIcon.ExclamationTriangle, "STOP ACTIVE TASK", theme, id: "emergencyStop"))
+            if (MaidButton.Danger(FontAwesomeIcon.Stop, "STOP", theme, id: "emergencyStop"))
             {
                 _onGlobalEmergencyStop();
             }

@@ -37,6 +37,9 @@
     <None Include="UI\Assets\Mascot\*.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="UI\Assets\Decorations\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <EmbeddedResource Include="UI\Assets\Mascot\*.png" LogicalName="RetainerMaid.Mascot.%(Filename)%(Extension)" />
   </ItemGroup>
 

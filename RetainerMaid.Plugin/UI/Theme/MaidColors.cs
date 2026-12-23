@@ -119,7 +119,7 @@ public static class MaidColors
         CellEmptyBg = FromHex(0xE5DDD8, 0.78f),
         CellHoverBg = FromHex(0xF2DCE6),
         CellUnavailableBg = FromHex(0xDDD6D2, 0.65f),
-        TextPrimary = FromHex(0x231F28),                  // Deep espresso-charcoal for high legibility
+        TextPrimary = FromHex(0x2E1F3D),                  // Dark purple for high legibility
         TextSecondary = FromHex(0x5B5268),
         TextMuted = FromHex(0x847B90),
         TextOnAccent = FromHex(0x231B22),

@@ -714,7 +714,13 @@ public sealed class SellingWindow
 
         if (_auditHistory.Count == 0)
         {
-            ImGui.TextColored(p.TextMuted, "No NPC vendor sale audit entries recorded for this character.");
+            MaidPanel.DrawMascotCallout(
+                "##AuditEmpty",
+                theme,
+                _assets,
+                MaidMascotExpression.Thinking,
+                "No NPC vendor sale audit entries recorded.",
+                "Completed or failed NPC vendor sale batches will appear here for this character.");
             return;
         }
 
