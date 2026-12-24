@@ -45,7 +45,7 @@ public sealed class MaidThemeSettings
     public bool ShowMascot { get; set; } = true;
     public bool ShowSidebarMascot { get; set; } = true;
 
-    private float _sidebarMascotOpacity = 0.85f;
+    private float _sidebarMascotOpacity = 0.10f;
     public float SidebarMascotOpacity
     {
         get => _sidebarMascotOpacity;
