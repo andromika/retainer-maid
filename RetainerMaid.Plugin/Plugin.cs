@@ -22,6 +22,7 @@ using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
+using RetainerMaid.Core.Addons;
 using RetainerMaid.Core.Validation;
 using RetainerMaid.Plugin.Services;
 using RetainerMaid.Plugin.UI.Assets;
@@ -75,6 +76,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
     private readonly DealAppraisalService _dealAppraisalService = new();
     private readonly IManualSlotMoveService _manualMoveService;
+    private readonly PluginAddonLoader _addonLoader = new();
     private readonly IGameItemActionService _itemActionService;
     private readonly InventoryHeuristicEngine _inventoryHeuristics;
     private readonly AdvisoryService _advisoryService = new();
@@ -383,6 +385,14 @@ public sealed class Plugin : IDalamudPlugin
         _clientState.Logout += OnLogout;
         _framework.Update += OnFrameworkUpdate;
 
+        var pluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
+        _addonLoader.LoadFromDirectory(pluginDir, new PluginAddonContext
+        {
+            PluginDirectory = pluginDir,
+            LogInfo = msg => _pluginLog.Information(msg),
+            LogError = msg => _pluginLog.Error(msg),
+        });
+
         if (_discoveryAdapter.IsCharacterLoaded)
         {
             TriggerScanOnFrameworkThread();
@@ -401,6 +411,7 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         _disposeCts.Cancel();
+        _addonLoader.Dispose();
 
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
@@ -614,6 +625,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         var now = DateTimeOffset.UtcNow;
 
+        _addonLoader.Tick(now);
         TickGuidedExecution(now);
 
         // Keep inventories continuously fresh: immediately trigger a live scan whenever the user
