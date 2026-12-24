@@ -10,10 +10,3 @@ doc/
 *.db-shm
 *.db-wal
 packages.lock.json
-
-# Automation (local-only; committed only on automata branch)
-RetainerMaid.Automation/
-RetainerMaid.Plugin/Automation/
-RetainerMaid.Core/Configuration/AutomationFeatureSettings.cs
-tests/RetainerMaid.Core.Tests/AutomatedExecutionStateMachineTests.cs
-.github/workflows/release-automation.yml

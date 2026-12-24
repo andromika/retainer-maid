@@ -1,0 +1,21 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <AssemblyName>RetainerMaid.Automation.Addon</AssemblyName>
+    <RootNamespace>RetainerMaid.Automation.Addon</RootNamespace>
+    <Version>1.0.0.0</Version>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RetainerMaid.Core\RetainerMaid.Core.csproj">
+      <Private>false</Private>
+    </ProjectReference>
+    <ProjectReference Include="..\RetainerMaid.Plugin\RetainerMaid.Plugin.csproj">
+      <Private>false</Private>
+    </ProjectReference>
+    <ProjectReference Include="..\RetainerMaid.Automation\RetainerMaid.Automation.csproj" />
+  </ItemGroup>
+</Project>

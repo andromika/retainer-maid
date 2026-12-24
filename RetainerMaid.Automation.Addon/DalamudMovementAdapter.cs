@@ -18,7 +18,7 @@ using RetainerMaid.Plugin.Services;
 using FFXIVGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using AddonSheet = Lumina.Excel.Sheets.Addon;
 
-namespace RetainerMaid.Plugin.Automation;
+namespace RetainerMaid.Automation.Addon;
 
 /// <summary>
 /// Isolated unsafe adapter bridging ILiveMovementDriver to FFXIVClientStructs InventoryManager,
