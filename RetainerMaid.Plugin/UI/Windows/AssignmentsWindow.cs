@@ -54,6 +54,8 @@ public sealed partial class AssignmentsWindow
     private Dictionary<string, CategoryMatch>? _cachedCategoryMatches;
     private string? _activeCategoryRuleId;
     private bool _openCategoryPopupPending;
+    private string _newTemplateName = string.Empty;
+    private bool _openTemplatesPopupPending;
 
     public AssignmentsWindow(
         ThemeManager themeManager,
@@ -155,6 +157,7 @@ public sealed partial class AssignmentsWindow
 
         // 3. Persistent Sticky Save Bar
         DrawStickySaveBar(receivers, selected, hasState, footerHeight, theme);
+        DrawTemplatesPopup(theme);
     }
 
     private void DrawAssignmentsHeader(
@@ -222,6 +225,20 @@ public sealed partial class AssignmentsWindow
                             : "Scan containers first to apply Quick Role Templates.");
                     }
                 }
+            }
+        }
+
+        ImGui.SameLine(0f, 10f * s.Scale);
+        if (MaidButton.Small("Save / Load Templates##assignmentTemplatesBtn", theme))
+        {
+            _openTemplatesPopupPending = true;
+        }
+        if (ImGui.IsItemHovered())
+        {
+            using var tip = ImRaii.Tooltip();
+            if (tip.Alive)
+            {
+                ImGui.TextUnformatted("Save current assignments as a reusable template or load a saved template.");
             }
         }
 

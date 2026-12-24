@@ -840,6 +840,173 @@ public sealed partial class AssignmentsWindow
         }
     }
 
+    private void DrawTemplatesPopup(MaidTheme theme)
+    {
+        if (_openTemplatesPopupPending)
+        {
+            ImGui.OpenPopup("Assignment Templates##AssignmentTemplatesPopup");
+            _openTemplatesPopupPending = false;
+        }
+
+        var p = theme.Palette;
+        var s = theme.Style;
+        var open = true;
+        ImGui.SetNextWindowSize(new Vector2(460f * s.Scale, 0f), ImGuiCond.Appearing);
+        if (!ImGui.BeginPopupModal("Assignment Templates##AssignmentTemplatesPopup", ref open, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            return;
+        }
+
+        ImGui.TextColored(p.TextPrimary, "Save Current Assignments");
+        ImGui.SetNextItemWidth(300f * s.Scale);
+        ImGui.InputTextWithHint("##newTemplateName", "Template name (e.g. Crafting Setup)...", ref _newTemplateName, 64);
+        ImGui.SameLine(0f, 8f * s.Scale);
+        var trimmedName = _newTemplateName.Trim();
+        using (ImRaii.Disabled(string.IsNullOrEmpty(trimmedName)))
+        {
+            if (MaidButton.Primary("Save##saveTemplate", theme))
+            {
+                SaveCurrentTemplate(trimmedName);
+                _newTemplateName = string.Empty;
+            }
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        ImGui.TextColored(p.TextPrimary, $"Saved Templates ({_planningSettings.SavedAssignmentTemplates.Count})");
+        if (_planningSettings.SavedAssignmentTemplates.Count == 0)
+        {
+            ImGui.TextColored(p.TextMuted, "No saved templates yet.");
+        }
+        else
+        {
+            SavedAssignmentTemplate? toLoad = null;
+            SavedAssignmentTemplate? toDelete = null;
+
+            foreach (var tpl in _planningSettings.SavedAssignmentTemplates)
+            {
+                ImGui.PushID(tpl.Name);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(p.TextPrimary, tpl.Name);
+                ImGui.SameLine();
+                ImGui.TextColored(p.TextMuted, $"({tpl.SavedAtUtc:yyyy-MM-dd})");
+                ImGui.SameLine();
+                if (MaidButton.Small("Load", theme))
+                {
+                    toLoad = tpl;
+                }
+                ImGui.SameLine(0f, 6f * s.Scale);
+                if (MaidButton.Small("Delete", theme))
+                {
+                    toDelete = tpl;
+                }
+                ImGui.PopID();
+            }
+
+            if (toLoad is not null)
+            {
+                LoadSavedTemplate(toLoad);
+                ImGui.CloseCurrentPopup();
+            }
+            else if (toDelete is not null)
+            {
+                _planningSettings.SavedAssignmentTemplates.Remove(toDelete);
+                _onPersistSettings();
+                _statusMessage = $"Deleted template '{toDelete.Name}'.";
+            }
+        }
+
+        ImGui.Spacing();
+        if (MaidButton.Neutral("Close##closeTemplatesPopup", theme))
+        {
+            ImGui.CloseCurrentPopup();
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private void SaveCurrentTemplate(string name)
+    {
+        var template = new SavedAssignmentTemplate
+        {
+            Name = name,
+            SavedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        foreach (var (id, role) in _planningSettings.RetainerRoles)
+        {
+            template.RetainerRoles[id] = CloneRoleConfig(role);
+        }
+
+        foreach (var (key, prio) in _planningSettings.HeuristicCategoryPrioritiesByReceiver)
+        {
+            template.HeuristicCategoryPrioritiesByReceiver[key] = new HeuristicCategoryPriorities
+            {
+                PreferredRuleIds = new HashSet<string>(prio.PreferredRuleIds, StringComparer.Ordinal),
+                SecondaryRuleIds = new HashSet<string>(prio.SecondaryRuleIds, StringComparer.Ordinal),
+            };
+        }
+
+        var existingIdx = _planningSettings.SavedAssignmentTemplates
+            .FindIndex(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (existingIdx >= 0)
+        {
+            _planningSettings.SavedAssignmentTemplates[existingIdx] = template;
+        }
+        else
+        {
+            _planningSettings.SavedAssignmentTemplates.Add(template);
+        }
+
+        _onPersistSettings();
+        _statusMessage = $"Saved template '{name}'.";
+    }
+
+    private void LoadSavedTemplate(SavedAssignmentTemplate template)
+    {
+        _planningSettings.RetainerRoles.Clear();
+        foreach (var (id, role) in template.RetainerRoles)
+        {
+            _planningSettings.RetainerRoles[id] = CloneRoleConfig(role);
+        }
+
+        _planningSettings.HeuristicCategoryPrioritiesByReceiver.Clear();
+        foreach (var (key, prio) in template.HeuristicCategoryPrioritiesByReceiver)
+        {
+            _planningSettings.HeuristicCategoryPrioritiesByReceiver[key] = new HeuristicCategoryPriorities
+            {
+                PreferredRuleIds = new HashSet<string>(prio.PreferredRuleIds, StringComparer.Ordinal),
+                SecondaryRuleIds = new HashSet<string>(prio.SecondaryRuleIds, StringComparer.Ordinal),
+            };
+        }
+
+        _draft.SyncFromSettings(_planningSettings);
+        _onSaveRetainerRoles();
+        _onPersistSettings();
+        _statusMessage = $"Loaded template '{template.Name}'.";
+    }
+
+    private static RetainerRoleConfig CloneRoleConfig(RetainerRoleConfig role) => new()
+    {
+        ContainerId = role.ContainerId,
+        RoleName = role.RoleName,
+        Tier = role.Tier,
+        Priority = role.Priority,
+        ExcludedFromPlanning = role.ExcludedFromPlanning,
+        MaxUtilization = role.MaxUtilization,
+        MaxCategoryShare = role.MaxCategoryShare,
+        MinSecondaryShare = role.MinSecondaryShare,
+        PreferredHeuristicCategories = new HashSet<string>(role.PreferredHeuristicCategories, StringComparer.Ordinal),
+        SecondaryHeuristicCategories = new HashSet<string>(role.SecondaryHeuristicCategories, StringComparer.Ordinal),
+        PreferredDispositions = [.. role.PreferredDispositions],
+        PreferredUiCategories = new HashSet<string>(role.PreferredUiCategories, StringComparer.OrdinalIgnoreCase),
+        SecondaryCategories = new HashSet<string>(role.SecondaryCategories, StringComparer.OrdinalIgnoreCase),
+        PreferredStorageGroups = [.. role.PreferredStorageGroups],
+        SecondaryStorageGroups = [.. role.SecondaryStorageGroups],
+    };
+
     private sealed class CategoryMatch
     {
         public List<MatchingItem> Items { get; } = [];
