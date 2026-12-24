@@ -45,15 +45,7 @@ jobs:
           elif [ -n "${{ github.event.inputs.version }}" ]; then
             VERSION="${{ github.event.inputs.version }}"
           else
-            VERSION=$(python3 - <<'PY'
-            import json
-            with open("repo.json") as f:
-                data = json.load(f)
-            for entry in data:
-                if entry.get("Name") == "Retainer Maid":
-                    print(entry["AssemblyVersion"])
-            PY
-            )
+            VERSION=$(python3 -c 'import json; data = json.load(open("repo.json")); print(next(e["AssemblyVersion"] for e in data if e.get("Name") == "Retainer Maid"))')
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Version: $VERSION"
