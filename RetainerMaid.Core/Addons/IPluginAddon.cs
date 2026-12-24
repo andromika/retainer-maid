@@ -47,3 +47,11 @@ public interface IExecutionModeAddon : IPluginAddon
     void DrawExecutionMode();
     void StopExecution();
 }
+
+/// <summary>
+/// Optional extension that contributes controls to the Settings window.
+/// </summary>
+public interface ISettingsAddon : IPluginAddon
+{
+    void DrawSafetySettings();
+}

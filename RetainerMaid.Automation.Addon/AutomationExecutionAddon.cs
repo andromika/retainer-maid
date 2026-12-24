@@ -19,7 +19,7 @@ namespace RetainerMaid.Automation.Addon;
 /// <summary>
 /// Local-only execution mode addon providing Automated Mode on the Execution screen.
 /// </summary>
-public sealed class AutomationExecutionAddon : IExecutionModeAddon
+public sealed class AutomationExecutionAddon : IExecutionModeAddon, ISettingsAddon
 {
     private PluginAddonContext? _context;
     private AutomatedExecutionStateMachine? _stateMachine;
@@ -35,6 +35,7 @@ public sealed class AutomationExecutionAddon : IExecutionModeAddon
     private CalculatedExecutionPlan? _freshPlan;
     private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
 
+    private bool _automationEnabled;
     private bool _highlightEnabled = true;
     private bool _wasActive;
     private ReconciliationReport? _reconciliation;
@@ -171,7 +172,8 @@ public sealed class AutomationExecutionAddon : IExecutionModeAddon
             "AUTOMATED MODE — Executes the Execution Plan Steps one verified operation at a time with unique-item guards and non-halting deferral/recovery.");
 
         var execPlan = _freshPlan?.Plan;
-        var canStart = !IsExecutionActive
+        var canStart = _automationEnabled
+            && !IsExecutionActive
             && _freshPlan is not null
             && execPlan is { IsComplete: true }
             && execPlan.Validation.IsValid
@@ -285,6 +287,28 @@ public sealed class AutomationExecutionAddon : IExecutionModeAddon
             }
             ImGui.TreePop();
         }
+    }
+
+    public void DrawSafetySettings()
+    {
+        if (_themeManager is null)
+        {
+            return;
+        }
+
+        var p = _themeManager.Current.Palette;
+        var enabled = _automationEnabled;
+        if (ImGui.Checkbox("Enable Automated Actions (Automated Movement)", ref enabled))
+        {
+            _automationEnabled = enabled;
+            if (!enabled && IsExecutionActive)
+            {
+                StopExecution();
+            }
+        }
+        ImGui.TextColored(
+            p.TextMuted,
+            "Master switch for automated movement in Execution Mode. Disabling halts any active automated run immediately.");
     }
 
     public void Dispose()

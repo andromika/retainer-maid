@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Addons;
 using RetainerMaid.Core.Classification;
 using RetainerMaid.Core.Configuration;
 using RetainerMaid.Core.Disposition;
@@ -77,6 +78,7 @@ public sealed class SettingsWindow
     private string _jsonBuffer = string.Empty;
     private string _statusMessage = string.Empty;
     private bool _statusIsError;
+    private IReadOnlyList<ISettingsAddon> _settingsAddons = [];
 
     public SettingsWindow(
         ThemeManager themeManager,
@@ -125,6 +127,11 @@ public sealed class SettingsWindow
     public void OpenOrganizationDrawer()
     {
         _activeDrawer = SettingsDrawer.Organization;
+    }
+
+    public void SetSettingsAddons(IReadOnlyList<ISettingsAddon> addons)
+    {
+        _settingsAddons = addons ?? [];
     }
 
     public void UpdateContext(
@@ -799,6 +806,12 @@ public sealed class SettingsWindow
         MaidPanel.DrawSectionHeader("SAFETY — PROTECTED ITEMS, EXECUTION & DOUBLE CONFIRMATION", theme);
         ImGui.TextColored(p.TextSecondary, "Safety invariants (item protection, live pre/post slot verification, and two-stage SELL confirmation) are always enforced.");
         ImGui.Spacing();
+
+        foreach (var addon in _settingsAddons)
+        {
+            addon.DrawSafetySettings();
+            ImGui.Spacing();
+        }
 
         var allowHqTrash = _ruleSettings.AllowHqNpcTrash;
         if (ImGui.Checkbox("Allow HQ items to enter NPC Vendor candidate rules", ref allowHqTrash))
