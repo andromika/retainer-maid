@@ -200,7 +200,6 @@ public sealed class ExecutionWindow
         }
 
         var theme = _themeManager.Current;
-        var p = theme.Palette;
         var s = theme.Style;
 
         // Top Mode Bar + Always-Visible Stop
@@ -251,9 +250,6 @@ public sealed class ExecutionWindow
         {
             DrawSelectedModeView(theme);
         }
-
-        _ = p;
-        _ = s;
     }
 
     private void DrawSelectedModeView(MaidTheme theme)

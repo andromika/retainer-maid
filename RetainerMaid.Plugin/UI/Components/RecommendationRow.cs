@@ -12,10 +12,8 @@ public static class RecommendationRow
     public static void Draw(
         RecommendationCardModel model,
         MaidTheme theme,
-        MaidAssetProvider assets,
         Action? onAction)
     {
-        _ = assets;
         var p = theme.Palette;
 
         ImGui.TableNextRow();

@@ -1493,7 +1493,6 @@ public sealed class OrganizerState
             finalCells.Add(cells[i] ?? CreateEmpty(i));
         }
 
-        _ = blocks;
         return finalCells;
     }
 

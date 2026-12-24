@@ -1113,8 +1113,6 @@ public sealed class Plugin : IDalamudPlugin
 
         _advisorView.UpdateContext(
             _latestState,
-            _latestPlan,
-            _latestDispositions,
             _latestAdvisories);
 
         if (!_isPlanLockedForExecution)

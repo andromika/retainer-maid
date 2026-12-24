@@ -60,12 +60,8 @@ public sealed class AdvisorWindow
 
     public void UpdateContext(
         CharacterInventoryState? state,
-        ReorganizationPlan? plan,
-        IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyList<AdvisoryRecommendation> advisories)
     {
-        _ = plan;
-        _ = dispositions;
         _state = state;
         _advisories = advisories;
     }

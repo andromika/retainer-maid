@@ -341,8 +341,6 @@ public sealed class MainWindow : Window
                 }
             }
         }
-
-        _ = _organizerState;
     }
 
     private void DrawActiveSectionContent()

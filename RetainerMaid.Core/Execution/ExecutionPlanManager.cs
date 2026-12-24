@@ -43,11 +43,8 @@ public sealed class ExecutionPlanManager
     private bool _wasInvalidated;
     private string? _invalidationReason;
 
-    public ExecutionPlanManager(
-        IMoveGraphService? moveGraphService = null,
-        IPlanValidationService? planValidator = null)
+    public ExecutionPlanManager(IPlanValidationService? planValidator = null)
     {
-        _ = moveGraphService; // Legacy MoveGraphService is no longer used; replaced by ExecutionPlanner.
         _planValidator = planValidator ?? new PlanValidationService();
     }
 
