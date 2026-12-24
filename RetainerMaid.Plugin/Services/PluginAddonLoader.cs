@@ -38,7 +38,13 @@ public sealed class PluginAddonLoader : IDisposable
             }
 
             var candidate = Path.Combine(directory, $"{name.Name}.dll");
-            return File.Exists(candidate) ? alc.LoadFromAssemblyPath(candidate) : null;
+            if (!File.Exists(candidate))
+            {
+                return null;
+            }
+
+            using var depStream = new MemoryStream(File.ReadAllBytes(candidate));
+            return alc.LoadFromStream(depStream);
         }
 
         if (loadContext is not null)
@@ -52,9 +58,13 @@ public sealed class PluginAddonLoader : IDisposable
             {
                 try
                 {
-                    var assembly = loadContext is not null
-                        ? loadContext.LoadFromAssemblyPath(dllPath)
-                        : Assembly.LoadFrom(dllPath);
+                    Assembly assembly;
+                    using (var stream = new MemoryStream(File.ReadAllBytes(dllPath)))
+                    {
+                        assembly = loadContext is not null
+                            ? loadContext.LoadFromStream(stream)
+                            : Assembly.Load(stream.ToArray());
+                    }
 
                     foreach (var type in assembly.GetTypes())
                     {
