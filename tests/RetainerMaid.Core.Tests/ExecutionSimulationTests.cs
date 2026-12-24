@@ -123,7 +123,7 @@ public sealed class ExecutionSimulationTests : IDisposable
 
         Assert.Equal(ExecutionRunStatus.Cancelled, result.RunRecord.Status);
         Assert.All(result.RunRecord.Entries, e => Assert.Equal(OperationJournalStatus.Pending, e.Status));
-        Assert.Empty(SimulationInvariantChecker.CheckInvariants(state, result.FinalState, dispositions));
+        Assert.Empty(SimulationInvariantChecker.CheckInvariants(state, result.FinalState));
     }
 
     [Fact]
@@ -195,7 +195,7 @@ public sealed class ExecutionSimulationTests : IDisposable
         Assert.False(session.IsFinished);
         Assert.Equal(ExecutionRunStatus.InProgress, session.Run.Status);
         Assert.All(session.Run.Entries, e => Assert.Equal(OperationJournalStatus.Pending, e.Status));
-        Assert.Empty(SimulationInvariantChecker.CheckInvariants(state, session.CurrentSimulatedState, dispositions));
+        Assert.Empty(SimulationInvariantChecker.CheckInvariants(state, session.CurrentSimulatedState));
     }
 
     private (CharacterInventoryState State, IMetadataService Metadata, Dictionary<string, DispositionDecision> Dispositions, ReorganizationPlan Plan)

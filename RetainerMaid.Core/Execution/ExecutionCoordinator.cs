@@ -406,7 +406,7 @@ public sealed class ExecutionCoordinator
             }
 
             var postState = backend.CaptureCurrentState(nowUtc);
-            var stepViolations = SimulationInvariantChecker.CheckInvariants(initialState, postState, dispositions, userProtectedSlotKeys);
+            var stepViolations = SimulationInvariantChecker.CheckInvariants(initialState, postState, userProtectedSlotKeys);
             if (stepViolations.Count > 0)
             {
                 allViolations.AddRange(stepViolations);
