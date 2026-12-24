@@ -667,6 +667,28 @@ public sealed class ExecutionWindow
             StatusIndicator.DrawBadge(MaidSemanticStatus.Successful, theme, "COMPLETED");
             ImGui.SameLine(0, 8f * s.Scale);
             ImGui.TextColored(MaidColors.StatusSuccess, session.StatusMessage);
+
+            var atomicPlan = _calculatedPlan?.AtomicExecutionPlan;
+            if (atomicPlan is not null && (atomicPlan.UntouchedUniqueItems.Count > 0 || atomicPlan.IgnoredUnmovableItems.Count > 0))
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(p.TextPrimary, "Notes & Remarks:");
+                if (atomicPlan.UntouchedUniqueItems.Count > 0)
+                {
+                    ImGui.BulletText($"{atomicPlan.UntouchedUniqueItems.Count} unique item(s) left untouched due to destination/equipment conflicts.");
+                }
+                if (atomicPlan.IgnoredUnmovableItems.Count > 0)
+                {
+                    ImGui.BulletText($"{atomicPlan.IgnoredUnmovableItems.Count} item(s) could not be moved due to space or container constraints.");
+                }
+            }
+
+            if (_completionReport is not null && !string.IsNullOrWhiteSpace(_completionReport.SummaryLine))
+            {
+                ImGui.Spacing();
+                ImGui.TextColored(p.TextSecondary, _completionReport.SummaryLine);
+            }
+
             return;
         }
 
