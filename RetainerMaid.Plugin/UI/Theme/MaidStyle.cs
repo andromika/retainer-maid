@@ -58,6 +58,7 @@ public sealed class MaidThemeSettings
     public bool ShowReadOnlyContainersInOrganizer { get; set; } = true;
     public bool ShowAdvancedTooltip { get; set; }
     public bool AnonymizeRetainerNames { get; set; }
+    public bool ShowRetainerWindowButton { get; set; } = true;
 }
 
 /// <summary>

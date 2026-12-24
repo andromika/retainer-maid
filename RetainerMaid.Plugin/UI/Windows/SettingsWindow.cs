@@ -346,6 +346,14 @@ public sealed class SettingsWindow
         }
         ImGui.TextColored(p.TextMuted, "Hides real retainer names in all plugin windows.");
 
+        var showRetainerButton = settings.ShowRetainerWindowButton;
+        if (ImGui.Checkbox("Show Quick-Open Button on Retainer Window", ref showRetainerButton))
+        {
+            settings.ShowRetainerWindowButton = showRetainerButton;
+            _onPersistSettings();
+        }
+        ImGui.TextColored(p.TextMuted, "Attaches a small mascot button above the top-right corner of the in-game retainer window to open Retainer Maid.");
+
         if (settings.ShowMascot)
         {
             ImGui.Spacing();

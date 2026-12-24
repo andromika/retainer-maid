@@ -93,6 +93,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly MaidAssetProvider _assetProvider;
     private readonly OrganizerState _organizerState = new();
     private readonly IGameUiStepHighlightService _stepHighlightService;
+    private readonly RetainerWindowOverlayButton _retainerWindowOverlayButton;
 
     private readonly WindowSystem _windowSystem = new("RetainerMaid");
     private readonly DashboardWindow _dashboardView;
@@ -242,6 +243,7 @@ public sealed class Plugin : IDalamudPlugin
             HandleOrganizerKeepRemainingInPlace,
             HandleDockOriginalInventories);
         _stepHighlightService = new GameUiStepHighlightService(gameGui, dataManager, _metadataService, _pluginLog);
+        _retainerWindowOverlayButton = new RetainerWindowOverlayButton(gameGui, _themeManager, _assetProvider, ToggleMainWindow);
         _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
         _dashboardView = new DashboardWindow(
@@ -598,6 +600,7 @@ public sealed class Plugin : IDalamudPlugin
     private void DrawUi()
     {
         _stepHighlightService.DrawOverlay();
+        _retainerWindowOverlayButton.Draw();
         _windowSystem.Draw();
         MaidDragPreview.Draw(_themeManager.Current, _assetProvider, _organizerState);
         ProcessPendingDrop();
