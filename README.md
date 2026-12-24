@@ -38,7 +38,7 @@ The plugin will read your bags, your retainers, your saddlebags (reg and premium
 ---
 
 ## Themes
-The light and dark themes use **[Rosé Pine](https://rosepinetheme.com/)** color scheme. ([GitHub](https://github.com/rose-pine))
+The light and dark themes are based off of **[Rosé Pine](https://rosepinetheme.com/)** color scheme ([GitHub](https://github.com/rose-pine)). With a slight tinge of brown as a small reference to Ragnarok Online's Kafras.
 <p>
   
 
