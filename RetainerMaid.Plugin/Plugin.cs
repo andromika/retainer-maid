@@ -386,7 +386,9 @@ public sealed class Plugin : IDalamudPlugin
         _clientState.Logout += OnLogout;
         _framework.Update += OnFrameworkUpdate;
 
-        var pluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
+        var pluginDir = _pluginInterface.AssemblyLocation.DirectoryName
+            ?? Path.GetDirectoryName(typeof(Plugin).Assembly.Location)
+            ?? string.Empty;
         _addonLoader.LoadFromDirectory(pluginDir, new PluginAddonContext
         {
             PluginDirectory = pluginDir,
@@ -423,6 +425,7 @@ public sealed class Plugin : IDalamudPlugin
             },
         });
         _executionView.SetExecutionAddons(_addonLoader.ExecutionAddons);
+        _settingsView.SetSettingsAddons(_addonLoader.SettingsAddons);
 
         if (_discoveryAdapter.IsCharacterLoaded)
         {

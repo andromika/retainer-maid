@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.Loader;
 using RetainerMaid.Core.Addons;
 using RetainerMaid.Core.Disposition;
 using RetainerMaid.Core.Execution;
@@ -15,9 +16,11 @@ public sealed class PluginAddonLoader : IDisposable
 {
     private readonly List<IPluginAddon> _addons = [];
     private readonly List<IExecutionModeAddon> _executionAddons = [];
+    private readonly List<ISettingsAddon> _settingsAddons = [];
 
     public IReadOnlyList<IPluginAddon> Addons => _addons;
     public IReadOnlyList<IExecutionModeAddon> ExecutionAddons => _executionAddons;
+    public IReadOnlyList<ISettingsAddon> SettingsAddons => _settingsAddons;
 
     public void LoadFromDirectory(string? directory, PluginAddonContext context)
     {
@@ -26,33 +29,67 @@ public sealed class PluginAddonLoader : IDisposable
             return;
         }
 
-        foreach (var dllPath in Directory.EnumerateFiles(directory, "RetainerMaid.*.Addon.dll", SearchOption.TopDirectoryOnly))
+        var loadContext = AssemblyLoadContext.GetLoadContext(typeof(PluginAddonLoader).Assembly);
+        Assembly? ResolveLocalDependency(AssemblyLoadContext alc, AssemblyName name)
         {
-            try
+            if (string.IsNullOrWhiteSpace(name.Name))
             {
-                var assembly = Assembly.LoadFrom(dllPath);
-                foreach (var type in assembly.GetTypes())
-                {
-                    if (type.IsAbstract || type.IsInterface || !typeof(IPluginAddon).IsAssignableFrom(type))
-                    {
-                        continue;
-                    }
+                return null;
+            }
 
-                    if (Activator.CreateInstance(type) is IPluginAddon addon)
+            var candidate = Path.Combine(directory, $"{name.Name}.dll");
+            return File.Exists(candidate) ? alc.LoadFromAssemblyPath(candidate) : null;
+        }
+
+        if (loadContext is not null)
+        {
+            loadContext.Resolving += ResolveLocalDependency;
+        }
+
+        try
+        {
+            foreach (var dllPath in Directory.EnumerateFiles(directory, "RetainerMaid.*.Addon.dll", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var assembly = loadContext is not null
+                        ? loadContext.LoadFromAssemblyPath(dllPath)
+                        : Assembly.LoadFrom(dllPath);
+
+                    foreach (var type in assembly.GetTypes())
                     {
-                        addon.Initialize(context);
-                        _addons.Add(addon);
-                        if (addon is IExecutionModeAddon execAddon)
+                        if (type.IsAbstract || type.IsInterface || !typeof(IPluginAddon).IsAssignableFrom(type))
                         {
-                            _executionAddons.Add(execAddon);
+                            continue;
                         }
-                        context.LogInfo($"Loaded local addon: {addon.Name}");
+
+                        if (Activator.CreateInstance(type) is IPluginAddon addon)
+                        {
+                            addon.Initialize(context);
+                            _addons.Add(addon);
+                            if (addon is IExecutionModeAddon execAddon)
+                            {
+                                _executionAddons.Add(execAddon);
+                            }
+                            if (addon is ISettingsAddon settingsAddon)
+                            {
+                                _settingsAddons.Add(settingsAddon);
+                            }
+                            context.LogInfo($"Loaded local addon: {addon.Name}");
+                        }
                     }
                 }
+                catch (Exception ex)
+                {
+                    context.LogError($"Failed to load local addon '{Path.GetFileName(dllPath)}': {ex.Message}");
+                }
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            if (loadContext is not null)
             {
-                context.LogError($"Failed to load local addon '{Path.GetFileName(dllPath)}': {ex.Message}");
+                loadContext.Resolving -= ResolveLocalDependency;
             }
         }
     }
@@ -93,5 +130,6 @@ public sealed class PluginAddonLoader : IDisposable
 
         _addons.Clear();
         _executionAddons.Clear();
+        _settingsAddons.Clear();
     }
 }
