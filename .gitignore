@@ -17,3 +17,4 @@ RetainerMaid.Plugin/Automation/
 RetainerMaid.Core/Configuration/AutomationFeatureSettings.cs
 tests/RetainerMaid.Core.Tests/AutomatedExecutionStateMachineTests.cs
 .github/workflows/release-automation.yml
+/.vscode
