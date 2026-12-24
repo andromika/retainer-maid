@@ -54,8 +54,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Build (Release, automation disabled)
-        run: dotnet build RetainerMaid.Plugin/RetainerMaid.Plugin.csproj -c Release -p:EnableAutomation=false
+      - name: Build (Release)
+        run: dotnet build RetainerMaid.Plugin/RetainerMaid.Plugin.csproj -c Release
 
       - name: Prepare testing.zip (minimal)
         run: |

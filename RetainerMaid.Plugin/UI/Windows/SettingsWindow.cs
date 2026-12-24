@@ -42,14 +42,11 @@ public sealed class SettingsWindow
     private readonly PlanningSettings _planningSettings;
     private readonly MarketDataSettings _marketSettings;
     private readonly FreshnessSettings _freshnessSettings;
-    private readonly AutomationFeatureSettings _automationSettings;
-    private readonly bool _isAutomationCompiledIn;
     private readonly NpcSaleSettings _npcSaleSettings;
     private readonly UsageTrackingSettings _usageSettings;
     private readonly string _sqliteDbPath;
 
     private readonly Action _onPersistSettings;
-    private readonly Action<bool> _onAutomationFlagChanged;
     private readonly Action<RetainerTemplatePreset> _onApplyPreset;
     private readonly Action _onSettingsAndPlanChanged;
     private readonly Action _onSaveRetainerRoles;
@@ -89,13 +86,10 @@ public sealed class SettingsWindow
         PlanningSettings planningSettings,
         MarketDataSettings marketSettings,
         FreshnessSettings freshnessSettings,
-        AutomationFeatureSettings automationSettings,
-        bool isAutomationCompiledIn,
         NpcSaleSettings npcSaleSettings,
         UsageTrackingSettings usageSettings,
         string sqliteDbPath,
         Action onPersistSettings,
-        Action<bool> onAutomationFlagChanged,
         Action<RetainerTemplatePreset> onApplyPreset,
         Action onSettingsAndPlanChanged,
         Action onSaveRetainerRoles,
@@ -113,13 +107,10 @@ public sealed class SettingsWindow
         _planningSettings = planningSettings;
         _marketSettings = marketSettings;
         _freshnessSettings = freshnessSettings;
-        _automationSettings = automationSettings;
-        _isAutomationCompiledIn = isAutomationCompiledIn;
         _npcSaleSettings = npcSaleSettings;
         _usageSettings = usageSettings;
         _sqliteDbPath = sqliteDbPath;
         _onPersistSettings = onPersistSettings;
-        _onAutomationFlagChanged = onAutomationFlagChanged;
         _onApplyPreset = onApplyPreset;
         _onSettingsAndPlanChanged = onSettingsAndPlanChanged;
         _onSaveRetainerRoles = onSaveRetainerRoles;
@@ -808,24 +799,6 @@ public sealed class SettingsWindow
         MaidPanel.DrawSectionHeader("SAFETY — PROTECTED ITEMS, EXECUTION & DOUBLE CONFIRMATION", theme);
         ImGui.TextColored(p.TextSecondary, "Safety invariants (item protection, live pre/post slot verification, and two-stage SELL confirmation) are always enforced.");
         ImGui.Spacing();
-
-        if (_isAutomationCompiledIn)
-        {
-            var autoEnabled = _automationSettings.EnableAutomation;
-            if (ImGui.Checkbox("Enable Automated Actions (Automated Movement, Guided Auto-Navigation / Auto-Sort, Batch NPC Selling)", ref autoEnabled))
-            {
-                _onAutomationFlagChanged(autoEnabled);
-                SetStatus(
-                    autoEnabled
-                        ? "Automated actions enabled."
-                        : "Automated actions disabled and any active automated tasks halted.",
-                    isError: false);
-            }
-            ImGui.TextColored(
-                p.TextMuted,
-                "Master switch for non-1:1 automated game actions. Disabling shuts down automation immediately; 1:1 user actions (such as single-item Guided moves) remain available.");
-            ImGui.Spacing();
-        }
 
         var allowHqTrash = _ruleSettings.AllowHqNpcTrash;
         if (ImGui.Checkbox("Allow HQ items to enter NPC Vendor candidate rules", ref allowHqTrash))

@@ -23,7 +23,6 @@ using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Core.Validation;
-using RetainerMaid.Plugin.Automation;
 using RetainerMaid.Plugin.Services;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Components;
@@ -72,11 +71,9 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ExecutionPlanManager _executionPlanManager;
     private readonly FreshnessSettings _freshnessSettings = new();
     private readonly MarketDataSettings _marketSettings = new();
-    private readonly AutomationFeatureSettings _automationSettings = new();
     private readonly NpcSaleSettings _npcSaleSettings = new();
     private readonly NpcSaleCandidateService _npcSaleCandidateService = new();
     private readonly DealAppraisalService _dealAppraisalService = new();
-    private readonly IAutomationService _automation;
     private readonly IManualSlotMoveService _manualMoveService;
     private readonly IGameItemActionService _itemActionService;
     private readonly InventoryHeuristicEngine _inventoryHeuristics;
@@ -244,27 +241,6 @@ public sealed class Plugin : IDalamudPlugin
         _stepHighlightService = new GameUiStepHighlightService(gameGui, dataManager, _metadataService, _pluginLog);
         _executionPlanStepsWindow = new ExecutionPlanStepsWindow(_themeManager, _organizerState, _metadataService, _assetProvider, _stepHighlightService);
 
-        _automation = AutomationFactory.Create(
-            _automationSettings,
-            _npcSaleSettings,
-            condition,
-            _playerState,
-            gameGui,
-            objectTable,
-            dataManager,
-            _discoveryAdapter,
-            _repository,
-            _repository,
-            _metadataService,
-            _stepHighlightService,
-            logSink,
-            OnAutomatedRunFinished,
-            RefreshAutomatedWindowView,
-            OnNpcSaleRunFinished,
-            RefreshNpcSaleWindowView,
-            HandleGuidedAutomationFeedback,
-            () => _guidedInventoryDirty = true);
-
         _dashboardView = new DashboardWindow(
             _themeManager,
             _assetProvider,
@@ -318,7 +294,6 @@ public sealed class Plugin : IDalamudPlugin
             _themeManager,
             _assetProvider,
             _metadataService,
-            _automation,
             CalculateExecutionPlan,
             LoadDryRunSession,
             StartGuidedMode,
@@ -340,7 +315,6 @@ public sealed class Plugin : IDalamudPlugin
             _assetProvider,
             _metadataService,
             _npcSaleSettings,
-            _automation,
             RebuildNpcSaleCandidates,
             ExcludeFromNpcSale,
             StartNpcSales,
@@ -355,13 +329,10 @@ public sealed class Plugin : IDalamudPlugin
             _planningSettings,
             _marketSettings,
             _freshnessSettings,
-            _automationSettings,
-            _automation.IsCompiledIn,
             _npcSaleSettings,
             _usageSettings,
             dbPath,
             PersistAllSettings,
-            HandleAutomationFlagChanged,
             ApplyRetainerTemplatePreset,
             RecomputePlanFromCurrentState,
             SaveRetainerRolesAndRecompute,
@@ -394,9 +365,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _commandManager.AddHandler(PrimaryCommand, new CommandInfo(OnCommand)
         {
-            HelpMessage = _automation.IsCompiledIn
-                ? "Toggle Maid's Inventory ('/rmaid plan', '/rmaid advisor', '/rmaid dryrun', '/rmaid guided', '/rmaid auto', '/rmaid sell', '/rmaid settings')."
-                : "Toggle Maid's Inventory ('/rmaid plan', '/rmaid advisor', '/rmaid dryrun', '/rmaid guided', '/rmaid sell', '/rmaid settings').",
+            HelpMessage = "Toggle Maid's Inventory ('/rmaid plan', '/rmaid advisor', '/rmaid dryrun', '/rmaid guided', '/rmaid sell', '/rmaid settings').",
         });
         _commandManager.AddHandler(AliasCommand, new CommandInfo(OnCommand)
         {
@@ -432,7 +401,6 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         _disposeCts.Cancel();
-        _automation.EmergencyStopAll(DateTimeOffset.UtcNow);
 
         _framework.Update -= OnFrameworkUpdate;
         _clientState.Login -= OnLogin;
@@ -491,27 +459,9 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        if (string.Equals(arg, "auto", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!_automation.IsEnabled)
-            {
-                _chatGui.Print(_automation.IsCompiledIn
-                    ? "[RetainerMaid] Automated Mode is disabled. Enable Automated Actions in Settings -> Safety first."
-                    : "[RetainerMaid] Automated Mode is not included in this build.");
-                _executionView.SelectedMode = ExecutionWorkOrderMode.Guided;
-                NavigateToSection(MaidNavSection.Execution);
-                return;
-            }
-
-            _executionView.SelectedMode = ExecutionWorkOrderMode.Automated;
-            RefreshAutomatedWindowView();
-            NavigateToSection(MaidNavSection.Execution);
-            return;
-        }
-
         if (string.Equals(arg, "sell", StringComparison.OrdinalIgnoreCase))
         {
-            if (!_automation.IsNpcSaleActive && _latestState is not null)
+            if (_latestState is not null)
             {
                 RebuildNpcSaleCandidates();
             }
@@ -569,7 +519,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             TriggerScanOnFrameworkThread();
         }
-        else if (section == MaidNavSection.Selling && !_automation.IsNpcSaleActive)
+        else if (section == MaidNavSection.Selling)
         {
             RebuildNpcSaleCandidates();
         }
@@ -653,7 +603,6 @@ public sealed class Plugin : IDalamudPlugin
     private void EmergencyStopAllActiveTasks()
     {
         var now = DateTimeOffset.UtcNow;
-        _automation.EmergencyStopAll(now);
 
         if (_guidedSession is not null && !_guidedSession.IsFinished)
         {
@@ -661,57 +610,10 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private void HandleAutomationFlagChanged(bool enabled)
-    {
-        var now = DateTimeOffset.UtcNow;
-        var wasAutoActive = _automation.IsAutomatedMovementActive;
-        _automation.OnAutomationFlagChanged(enabled, now);
-        PersistAllSettings();
-
-        if (!enabled && wasAutoActive)
-        {
-            _stepHighlightService.Clear();
-            UnlockPlanAndRecalculateExecution(now);
-        }
-
-        RefreshAutomatedWindowView();
-        RefreshNpcSaleWindowView();
-    }
-
-    private void OnAutomatedRunFinished(AutomatedRunFinishedEvent finished, DateTimeOffset now)
-    {
-        if (finished.FinalState == AutomatedViewState.Completed)
-        {
-            PublishCompletionReport(
-                ExecutionMode.Automated,
-                finished.ActiveRun,
-                finished.DeferredCount,
-                finished.CurrentPass,
-                finished.RecalculationCount,
-                now);
-        }
-
-        _stepHighlightService.Clear();
-        UnlockPlanAndRecalculateExecution(now);
-    }
-
-    private void OnNpcSaleRunFinished()
-    {
-        RebuildNpcSaleCandidates();
-        _scanDebouncer.Debounce();
-    }
-
-    private void HandleGuidedAutomationFeedback(string message, bool isError)
-    {
-        _executionView.SetGuidedFeedback(message, isError);
-        _executionView.UpdateGuidedSession(_latestExecutionLiveState ?? _latestState, _guidedSession, _guidedHighlightEnabled);
-    }
-
     private void OnFrameworkUpdate(IFramework framework)
     {
         var now = DateTimeOffset.UtcNow;
 
-        _automation.Tick(now, _guidedSession, _latestExecutionLiveState ?? _latestState);
         TickGuidedExecution(now);
 
         // Keep inventories continuously fresh: immediately trigger a live scan whenever the user
@@ -753,7 +655,6 @@ public sealed class Plugin : IDalamudPlugin
         _sessionLiveSyncedContainerIds.Clear();
         _lastObservedLiveRetainerId = null;
         _lastObservedSaddlebagLive = false;
-        _automation.ResetOnLogout(DateTimeOffset.UtcNow);
         _executionView.SetPlanLocked(false);
         PublishExecutionPlanToViews();
         _latestState = null;
@@ -808,7 +709,7 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var isPluginMove = _automation.IsAnyAutomationActive;
+        var isPluginMove = false;
         var item = args.Item;
         var itemId = item.BaseItemId != 0 ? item.BaseItemId : item.ItemId;
         if (itemId == 0 || item.Quantity <= 0 || !IsPlayerBag(args.Inventory))
@@ -837,7 +738,7 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var isPluginMove = _automation.IsAnyAutomationActive;
+        var isPluginMove = false;
         var delta = args.OldItemState.Quantity - args.Item.Quantity;
         if (delta <= 0 || !IsPlayerBag(args.Inventory))
         {
@@ -871,7 +772,7 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        var isPluginMove = _automation.IsAnyAutomationActive;
+        var isPluginMove = false;
         var srcPlayer = IsPlayerBag(args.SourceInventory);
         var dstPlayer = IsPlayerBag(args.TargetInventory);
         if (srcPlayer == dstPlayer)
@@ -1181,7 +1082,7 @@ public sealed class Plugin : IDalamudPlugin
         _settingsView.UpdateContext(_latestState, _latestPlan, _latestOverrides, _desiredLayout.Overrides, _latestUsageProfiles, _latestDispositions);
         RefreshAutomatedWindowView();
 
-        if (!_automation.IsNpcSaleActive)
+        if (true)
         {
             RebuildNpcSaleCandidates();
         }
@@ -1632,19 +1533,16 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        _automation.StartNpcSales(_latestState.CharacterContentId, _npcSaleSession, _latestDispositions, DateTimeOffset.UtcNow);
         RefreshNpcSaleWindowView();
     }
 
     private void ResumeNpcSales()
     {
-        _automation.ResumeNpcSales(DateTimeOffset.UtcNow);
         RefreshNpcSaleWindowView();
     }
 
     private void EmergencyStopNpcSales()
     {
-        _automation.EmergencyStopNpcSales(DateTimeOffset.UtcNow);
         RefreshNpcSaleWindowView();
     }
 
@@ -1654,14 +1552,12 @@ public sealed class Plugin : IDalamudPlugin
         var audit = charId != 0 ? _repository.GetSaleAuditHistory(charId) : [];
         _sellingView.UpdateNpcSaleView(
             _npcSaleSession,
-            _automation.GetNpcSaleViewSnapshot(),
             audit);
     }
 
     private void CalculateExecutionPlan()
     {
         if (_isPlanLockedForExecution
-            || _automation.IsAutomatedMovementActive
             || (_guidedSession is not null && !_guidedSession.IsFinished))
         {
             return;
@@ -1705,7 +1601,6 @@ public sealed class Plugin : IDalamudPlugin
         _executionView.SetGuidedFeedback(string.Empty, isError: false);
         _executionView.UpdateGuidedSession(null, null, _guidedHighlightEnabled);
         _executionView.SetDryRunSession(null);
-        _automation.ResetMovementOnPlannerChange();
 
         var charId = _latestState?.CharacterContentId ?? _discoveryAdapter.CurrentCharacterContentId;
         if (charId != 0)
@@ -1723,35 +1618,22 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var now = DateTimeOffset.UtcNow;
-        if (_automation.StartAutomatedExecution(calc, _latestDispositions, now))
-        {
-            _activeAtomicExecutionPlan = calc.AtomicExecutionPlan;
-            _executionView.SetCompletionReport(null);
-            _latestExecutionLiveState = calc.InventoryState;
-            _isPlanLockedForExecution = true;
-            _executionView.SetPlanLocked(true);
-            _automation.SyncAutomatedHighlight(_latestExecutionLiveState ?? _latestState, _guidedSession is not null && !_guidedSession.IsFinished);
-        }
         RefreshAutomatedWindowView();
     }
 
     private void ToggleAutomatedHighlight()
     {
-        _automation.ToggleAutomatedHighlight(_latestExecutionLiveState ?? _latestState, _guidedSession is not null && !_guidedSession.IsFinished);
         RefreshAutomatedWindowView();
     }
 
     private void ResumeAutomatedExecution()
     {
-        _automation.ResumeAutomatedExecution(DateTimeOffset.UtcNow);
-        _automation.SyncAutomatedHighlight(_latestExecutionLiveState ?? _latestState, _guidedSession is not null && !_guidedSession.IsFinished);
         RefreshAutomatedWindowView();
     }
 
     private void EmergencyStopAutomatedExecution()
     {
         var now = DateTimeOffset.UtcNow;
-        _automation.EmergencyStopAutomatedExecution(now);
         _stepHighlightService.Clear();
         UnlockPlanAndRecalculateExecution(now);
         RefreshAutomatedWindowView();
@@ -1762,20 +1644,10 @@ public sealed class Plugin : IDalamudPlugin
         var now = DateTimeOffset.UtcNow;
         var currentState = _snapshotService.ScanAndPersist(now);
         PublishStateAndIntelligence(currentState, now);
-
-        var reconciledSnapshot = _automation.ReconcileAutomatedExecution(_executionCoordinator, currentState, now);
-        if (reconciledSnapshot is not null)
-        {
-            _executionView.UpdateAutomatedView(currentState, _latestPlan, reconciledSnapshot);
-        }
     }
 
     private void RefreshAutomatedWindowView()
     {
-        _executionView.UpdateAutomatedView(
-            _latestState,
-            _latestPlan,
-            _automation.GetAutomatedViewSnapshot());
     }
 
     private void LoadDryRunSession()
@@ -1836,7 +1708,6 @@ public sealed class Plugin : IDalamudPlugin
         _guidedSession = new GuidedExecutionSession(initialExecState, calc.Plan, _activeGuidedRun, _repository, _metadataService);
         _guidedHighlightEnabled = true;
         _guidedInventoryDirty = false;
-        _automation.CancelPendingGuidedOperation();
         _lastGuidedTickUtc = now;
 
         var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
@@ -1855,17 +1726,6 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var now = DateTimeOffset.UtcNow;
-
-        // When automation is enabled, allow multi-step auto-navigation (opening retainers/windows) before moving.
-        if (_automation.IsEnabled)
-        {
-            _automation.RequestGuidedOperation(
-                operationId,
-                _guidedSession,
-                _latestExecutionLiveState ?? _latestState,
-                now);
-            return;
-        }
 
         // Strict 1:1 user-initiated single-slot move (requires containers/retainers to already be open).
         var current = _guidedSession.CurrentStep;
@@ -1906,7 +1766,6 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         var itemName = _metadataService.GetItemMetadata(op.ItemId)?.Name ?? $"Item #{op.ItemId}";
-        _automation.AwaitingGuidedVerificationOpId = op.OperationId;
         _guidedInventoryDirty = true;
         _executionView.SetGuidedFeedback($"Moved {itemName} ×{op.Quantity}. Waiting for interface verification.", isError: false);
         _executionView.UpdateGuidedSession(_latestExecutionLiveState ?? _latestState, _guidedSession, _guidedHighlightEnabled);
@@ -1932,7 +1791,6 @@ public sealed class Plugin : IDalamudPlugin
         var uiState = _stepHighlightService.CaptureLiveInventoryUiState();
         var wasWaitingForInventory = _guidedSession.Phase == GuidedSessionPhase.WaitingForInventory;
         var wantsRescan = _guidedInventoryDirty
-            || (_automation.AwaitingGuidedVerificationOpId is not null && pollDue)
             || (wasWaitingForInventory && IsGuidedTargetInventoryOpen(_guidedSession, uiState) && pollDue);
 
         if (wantsRescan && scanDue && _discoveryAdapter.IsCharacterLoaded)
@@ -1952,24 +1810,6 @@ public sealed class Plugin : IDalamudPlugin
 
         var prevStepContainerId = _guidedSession.CurrentStep?.Step.ContainerId;
         var result = _guidedSession.Evaluate(execState, uiState, now);
-        if (result.StepAdvanced && !string.IsNullOrEmpty(prevStepContainerId))
-        {
-            _automation.EnqueueSortContainerOnExit(prevStepContainerId);
-            if (_guidedSession.Phase == GuidedSessionPhase.Completed
-                && !string.Equals(prevStepContainerId, DalamudInventoryAdapter.PlayerInventoryId, StringComparison.Ordinal))
-            {
-                _automation.EnqueuePendingSort(DalamudInventoryAdapter.PlayerInventoryId);
-            }
-        }
-
-        if (_automation.AwaitingGuidedVerificationOpId is not null
-            && (result.StepAdvanced
-                || _guidedSession.CurrentStep is null
-                || _guidedSession.CurrentStep.CompletedOperationIds.Contains(_automation.AwaitingGuidedVerificationOpId)
-                || _guidedSession.CurrentStep.Step.Operations.All(o => !string.Equals(o.OperationId, _automation.AwaitingGuidedVerificationOpId, StringComparison.Ordinal))))
-        {
-            _automation.AwaitingGuidedVerificationOpId = null;
-        }
 
         if (result.HighlightNeedsUpdate || _guidedSession.IsFinished)
         {
@@ -2091,7 +1931,6 @@ public sealed class Plugin : IDalamudPlugin
         var now = DateTimeOffset.UtcNow;
         _guidedSession.Cancel(now);
         _guidedInventoryDirty = false;
-        _automation.CancelPendingGuidedOperation();
         _stepHighlightService.Clear();
         UnlockPlanAndRecalculateExecution(now);
         _executionView.SetGuidedFeedback("Guided Mode aborted. Plan unlocked and execution steps recalculated.", isError: true);
@@ -2517,7 +2356,6 @@ public sealed class Plugin : IDalamudPlugin
             _freshnessSettings.RetainerMaxAge = TimeSpan.FromHours(Math.Clamp(loaded.RetainerFreshnessHours, 1, 168));
             _freshnessSettings.SaddlebagMaxAge = _freshnessSettings.RetainerMaxAge;
 
-            _automationSettings.EnableAutomation = loaded.EnableAutomation ?? loaded.EnableAutomatedMode;
             _npcSaleSettings.AllowHqItems = loaded.AllowHqNpcSale;
             _npcSaleSettings.AllowRareItems = loaded.AllowRareNpcSale;
             _usageSettings.Enabled = loaded.UsageTrackingEnabled;
@@ -2552,8 +2390,6 @@ public sealed class Plugin : IDalamudPlugin
                 HighVelocityCacheHours = (int)_marketSettings.HighVelocityCacheTtl.TotalHours,
                 LowVelocityCacheHours = (int)_marketSettings.LowVelocityCacheTtl.TotalHours,
                 RetainerFreshnessHours = (int)_freshnessSettings.RetainerMaxAge.TotalHours,
-                EnableAutomation = _automationSettings.EnableAutomation,
-                EnableAutomatedMode = _automationSettings.EnableAutomation,
                 AllowHqNpcSale = _npcSaleSettings.AllowHqItems,
                 AllowRareNpcSale = _npcSaleSettings.AllowRareItems,
                 UsageTrackingEnabled = _usageSettings.Enabled,

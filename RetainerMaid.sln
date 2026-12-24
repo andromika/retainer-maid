@@ -11,8 +11,6 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Core.Tests", "tests\RetainerMaid.Core.Tests\RetainerMaid.Core.Tests.csproj", "{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RetainerMaid.Automation", "RetainerMaid.Automation\RetainerMaid.Automation.csproj", "{07922097-3CC9-4711-BF33-C6727825F297}"
-EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -59,18 +57,6 @@ Global
 		{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63}.Release|x64.Build.0 = Release|Any CPU
 		{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63}.Release|x86.ActiveCfg = Release|Any CPU
 		{963CBE06-0BD8-47E2-A0E5-1B8ECBD65B63}.Release|x86.Build.0 = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|Any CPU.Build.0 = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|x64.ActiveCfg = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|x64.Build.0 = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|x86.ActiveCfg = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Debug|x86.Build.0 = Debug|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|Any CPU.Build.0 = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|x64.ActiveCfg = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|x64.Build.0 = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|x86.ActiveCfg = Release|Any CPU
-		{07922097-3CC9-4711-BF33-C6727825F297}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

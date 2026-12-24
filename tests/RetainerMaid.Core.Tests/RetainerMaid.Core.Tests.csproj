@@ -18,7 +18,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="AutomatedExecutionStateMachineTests.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\RetainerMaid.Core\RetainerMaid.Core.csproj" />
-    <ProjectReference Include="..\..\RetainerMaid.Automation\RetainerMaid.Automation.csproj" />
   </ItemGroup>
 </Project>

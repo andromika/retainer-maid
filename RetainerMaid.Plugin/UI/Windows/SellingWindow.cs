@@ -9,7 +9,6 @@ using RetainerMaid.Core.MarketData;
 using RetainerMaid.Core.Metadata;
 using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Planning;
-using RetainerMaid.Plugin.Automation;
 using RetainerMaid.Plugin.UI.Assets;
 using RetainerMaid.Plugin.UI.Components;
 using RetainerMaid.Plugin.UI.Theme;
@@ -34,7 +33,6 @@ public sealed class SellingWindow
     private readonly MaidAssetProvider _assets;
     private readonly IMetadataService _metadataService;
     private readonly NpcSaleSettings _npcSettings;
-    private readonly IAutomationService _automation;
     private readonly Action _onRebuildCandidates;
     private readonly Action<uint> _onExcludeItem;
     private readonly Action _onStartSales;
@@ -48,7 +46,6 @@ public sealed class SellingWindow
     private IReadOnlyDictionary<string, DispositionDecision> _dispositions = new Dictionary<string, DispositionDecision>();
 
     private NpcSaleSession? _session;
-    private NpcSaleViewSnapshot _saleSnapshot = NpcSaleViewSnapshot.Idle;
     private IReadOnlyList<NpcSaleAuditRecord> _auditHistory = [];
     private DealAppraisalResult _dealAppraisal = DealAppraisalResult.Empty;
 
@@ -57,7 +54,6 @@ public sealed class SellingWindow
         MaidAssetProvider assets,
         IMetadataService metadataService,
         NpcSaleSettings npcSettings,
-        IAutomationService automation,
         Action onRebuildCandidates,
         Action<uint> onExcludeItem,
         Action onStartSales,
@@ -68,7 +64,6 @@ public sealed class SellingWindow
         _assets = assets;
         _metadataService = metadataService;
         _npcSettings = npcSettings;
-        _automation = automation;
         _onRebuildCandidates = onRebuildCandidates;
         _onExcludeItem = onExcludeItem;
         _onStartSales = onStartSales;
@@ -76,7 +71,7 @@ public sealed class SellingWindow
         _onEmergencyStop = onEmergencyStop;
     }
 
-    public bool IsNpcSaleRunning => _automation.IsEnabled && _saleSnapshot.IsRunning;
+    public bool IsNpcSaleRunning => false;
 
     public void UpdateDealAppraisal(DealAppraisalResult result)
     {
@@ -97,11 +92,9 @@ public sealed class SellingWindow
 
     public void UpdateNpcSaleView(
         NpcSaleSession? session,
-        NpcSaleViewSnapshot snapshot,
         IReadOnlyList<NpcSaleAuditRecord> auditHistory)
     {
         _session = session;
-        _saleSnapshot = snapshot;
         _auditHistory = auditHistory;
     }
 
@@ -144,25 +137,6 @@ public sealed class SellingWindow
             : MaidButton.Neutral($"Audit Ledger ({_auditHistory.Count})", theme))
         {
             _activeTab = SellingTab.SaleAuditHistory;
-        }
-
-        if (_automation.IsEnabled)
-        {
-            var stopLabel = "STOP";
-            var stopW = ImGui.CalcTextSize(stopLabel).X + MaidIcon.CalcSize(FontAwesomeIcon.Stop).X + (48f * s.Scale);
-            var avail = ImGui.GetContentRegionAvail().X;
-            if (avail > stopW + 10f)
-            {
-                ImGui.SameLine(ImGui.GetCursorPosX() + avail - stopW);
-            }
-            else
-            {
-                ImGui.SameLine();
-            }
-            if (MaidButton.Danger(FontAwesomeIcon.Stop, stopLabel, theme, id: "emergencyStop"))
-            {
-                _onEmergencyStop();
-            }
         }
 
         MaidPanel.DrawLaceSeparator(theme);
@@ -299,51 +273,12 @@ public sealed class SellingWindow
     {
         var p = theme.Palette;
         var s = theme.Style;
-        var automationEnabled = _automation.IsEnabled;
         var isRunning = IsNpcSaleRunning;
-        var snap = automationEnabled ? _automation.GetNpcSaleViewSnapshot() : NpcSaleViewSnapshot.Idle;
-        var saleState = snap.State;
 
-        if (automationEnabled)
-        {
-            // Explicit irreversibility warning banner (Section 10)
-            MaidIcon.DrawInline(
-                FontAwesomeIcon.ExclamationTriangle,
-                MaidColors.StatusError,
-                "IRREVERSIBLE ACTION: Items sold to an NPC vendor cannot be recovered by the plugin. Every candidate is live-verified immediately before sale.");
-
-            StatusIndicator.DrawInline(
-                snap.IsVendorOpen ? MaidSemanticStatus.Fresh : MaidSemanticStatus.RequiresReview,
-                snap.IsVendorOpen
-                    ? $"Vendor Open: {snap.VendorName}  •  Current Gil: {snap.CurrentPlayerGil:N0}g"
-                    : "Vendor Closed: Open an NPC Shop and Player Inventory before committing sales.");
-
-            ImGui.SameLine(0, 14f * s.Scale);
-            var stateSem = saleState switch
-            {
-                NpcSaleViewState.Completed => MaidSemanticStatus.Successful,
-                NpcSaleViewState.Running or NpcSaleViewState.WaitingForAck => MaidSemanticStatus.Pending,
-                NpcSaleViewState.HaltedDiverged or NpcSaleViewState.HaltedError or NpcSaleViewState.HaltedUncertain or NpcSaleViewState.EmergencyStopped => MaidSemanticStatus.Error,
-                _ => MaidSemanticStatus.Unknown,
-            };
-            StatusIndicator.DrawInline(stateSem, $"{saleState} ({snap.CompletedCount}/{snap.TotalApprovedCount}, +{snap.VerifiedGilEarned:N0}g) — {snap.StatusMessage}");
-
-            if (saleState == NpcSaleViewState.Paused)
-            {
-                ImGui.SameLine();
-                if (MaidButton.Secondary("Resume Batch", theme))
-                {
-                    _onResumeSales();
-                }
-            }
-        }
-        else
-        {
-            var note = _automation.IsCompiledIn
-                ? "Manual Appraisal Mode — Automated NPC selling is disabled (enable in Settings → Safety to use automated selling). Review candidates below and sell them manually at any NPC vendor."
-                : "Manual Appraisal Mode — Review NPC vendor sale candidates below and sell them manually at any NPC vendor.";
-            MaidIcon.DrawInline(FontAwesomeIcon.InfoCircle, p.AccentSecondary, note);
-        }
+        MaidIcon.DrawInline(
+            FontAwesomeIcon.InfoCircle,
+            p.AccentSecondary,
+            "Manual Appraisal Mode — Review NPC vendor sale candidates below and sell them manually at any NPC vendor.");
 
         using (ImRaii.Disabled(isRunning))
         {
@@ -381,31 +316,9 @@ public sealed class SellingWindow
             return;
         }
 
-        if (automationEnabled)
-        {
-            using (ImRaii.Disabled(isRunning))
-            {
-                if (MaidButton.Small("Select All Eligible", theme))
-                {
-                    session.SelectAllEligible();
-                }
-                ImGui.SameLine();
-                if (MaidButton.Small("Clear Selection", theme))
-                {
-                    session.ClearSelection();
-                }
-                ImGui.SameLine();
-                ImGui.TextColored(p.TextSecondary, $"Candidates: {session.Items.Count}  •  Eligible: {session.EligibleCount}  •  Selected: {session.SelectedItems.Count}");
-            }
-        }
-        else
-        {
-            ImGui.TextColored(p.TextSecondary, $"Candidates: {session.Items.Count}  •  Eligible: {session.EligibleCount}");
-        }
+        ImGui.TextColored(p.TextSecondary, $"Candidates: {session.Items.Count}  •  Eligible: {session.EligibleCount}");
 
-        var confirmFooterH = automationEnabled
-            ? (s.Density == MaidUiDensity.Compact ? 115f : 132f) * s.Scale
-            : 1f;
+        var confirmFooterH = 1f;
         const ImGuiTableFlags flags = ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY;
 
         using (var table = ImRaii.Table("##AppraisalNpcTable", 11, flags, new Vector2(0, -confirmFooterH)))
@@ -433,7 +346,7 @@ public sealed class SellingWindow
 
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
-                    using (ImRaii.Disabled(!automationEnabled || isRunning || item.IsBlocked))
+                    using (ImRaii.Disabled(true))
                     {
                         var selected = item.IsSelected;
                         if (ImGui.Checkbox($"##nps_{idx}", ref selected))
@@ -540,53 +453,6 @@ public sealed class SellingWindow
             }
         }
 
-        if (!automationEnabled)
-        {
-            return;
-        }
-
-        // Double Confirmation Panel (Confirmation 1: Review + Confirmation 2: Typed SELL)
-        using var confirmCard = MaidPanel.BeginCard("##NpcDoubleConfirmCard", theme, new Vector2(0, 0), border: true);
-        ImGui.TextColored(
-            p.TextPrimary,
-            $"Confirmation 1 — Review: {session.SelectedItems.Count} stack(s) ({session.SelectedQuantity} units)  •  Expected Gil: {session.ExpectedTotalVendorGil:N0}g");
-        ImGui.SameLine(0, 12f * s.Scale);
-        var warnSum = session.SelectedHqCount + session.SelectedRareCount + session.SelectedUntradableCount + session.SelectedHighValueCount;
-        ImGui.TextColored(
-            warnSum > 0 ? MaidColors.SellingHighValueWarning : p.TextMuted,
-            $"Warnings — HQ: {session.SelectedHqCount} | Rare: {session.SelectedRareCount} | Untradable: {session.SelectedUntradableCount} | High-Value: {session.SelectedHighValueCount}");
-
-        using (ImRaii.Disabled(isRunning || session.SelectedItems.Count == 0))
-        {
-            var stage1 = session.IsReviewConfirmed;
-            if (ImGui.Checkbox("Stage 1: I have reviewed every selected item, warning, and expected gil total (any list edit resets both stages).", ref stage1))
-            {
-                session.SetReviewConfirmed(stage1);
-            }
-        }
-
-        using (ImRaii.Disabled(isRunning || !session.IsReviewConfirmed))
-        {
-            var typed = session.TypedConfirmation;
-            ImGui.SetNextItemWidth(160f * s.Scale);
-            if (ImGui.InputTextWithHint("##Stage2SellInput", "Type SELL", ref typed, 16))
-            {
-                session.SetTypedConfirmation(typed);
-            }
-        }
-
-        ImGui.SameLine();
-        ImGui.TextColored(p.TextSecondary, "Stage 2: Type SELL to unlock commit");
-        ImGui.SameLine(0, 12f * s.Scale);
-
-        var canCommit = !isRunning && session.IsDoubleConfirmed && snap.IsVendorOpen;
-        using (ImRaii.Disabled(!canCommit))
-        {
-            if (MaidButton.Danger("Commit Approved NPC Sales", theme))
-            {
-                _onStartSales();
-            }
-        }
     }
 
     private void DrawMarketBoardStaging(MaidTheme theme)
