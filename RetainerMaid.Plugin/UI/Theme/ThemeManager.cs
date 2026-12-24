@@ -108,6 +108,17 @@ public sealed class ThemeManager
         Rebuild();
     }
 
+    public void SetUseDalamudTheme(bool useDalamudTheme)
+    {
+        if (_settings.UseDalamudTheme == useDalamudTheme)
+        {
+            return;
+        }
+
+        _settings.UseDalamudTheme = useDalamudTheme;
+        Rebuild();
+    }
+
     public void SetUiScale(float scale)
     {
         var clamped = Math.Clamp(scale, MaidThemeSettings.MinUiScale, MaidThemeSettings.MaxUiScale);
@@ -143,9 +154,19 @@ public sealed class ThemeManager
     /// </summary>
     public IDisposable PushWindowThemeScope()
     {
+        var scope = new MaidStyleScope(this, _backend);
+        if (_settings.UseDalamudTheme)
+        {
+            if (ImGuiHelpers.IsImGuiInitialized)
+            {
+                _current = BuildTheme(_settings);
+            }
+
+            return scope;
+        }
+
         var p = _current.Palette;
         var s = _current.Style;
-        var scope = new MaidStyleScope(this, _backend);
 
         scope.PushColor(ImGuiCol.WindowBg, p.WindowBg);
         scope.PushColor(ImGuiCol.ChildBg, Vector4.Zero);
@@ -228,9 +249,11 @@ public sealed class ThemeManager
 
     private static MaidTheme BuildTheme(MaidThemeSettings settings)
     {
-        var palette = settings.Variant == MaidThemeVariant.DayMaid
-            ? MaidColors.DayMaid
-            : MaidColors.NightMaid;
+        var palette = settings.UseDalamudTheme
+            ? MaidColors.FromCurrentImGuiStyle(settings.Variant)
+            : settings.Variant == MaidThemeVariant.DayMaid
+                ? MaidColors.DayMaid
+                : MaidColors.NightMaid;
         var style = MaidStyle.Compute(settings.UiScale, settings.Density);
         return new MaidTheme
         {

@@ -1,4 +1,6 @@
 using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 
 namespace RetainerMaid.Plugin.UI.Theme;
 
@@ -145,6 +147,73 @@ public static class MaidColors
         ScrollbarBg = FromHex(0xEAE3DF),
         ScrollbarGrab = FromHex(0xC8B8C1),
     };
+
+    public static MaidThemePalette FromCurrentImGuiStyle(MaidThemeVariant variant)
+    {
+        if (!ImGuiHelpers.IsImGuiInitialized)
+        {
+            return variant == MaidThemeVariant.DayMaid ? DayMaid : NightMaid;
+        }
+
+        var style = ImGui.GetStyle();
+        Vector4 Col(ImGuiCol target) => style.Colors[(int)target];
+
+        var windowBg = Col(ImGuiCol.WindowBg);
+        var childBg = Col(ImGuiCol.ChildBg);
+        var frameBg = Col(ImGuiCol.FrameBg);
+        var text = Col(ImGuiCol.Text);
+        var textDisabled = Col(ImGuiCol.TextDisabled);
+        var border = Col(ImGuiCol.Border);
+        var separator = Col(ImGuiCol.Separator);
+        var buttonBg = Col(ImGuiCol.Button);
+        var buttonHovered = Col(ImGuiCol.ButtonHovered);
+        var buttonActive = Col(ImGuiCol.ButtonActive);
+
+        return new MaidThemePalette
+        {
+            Variant = variant,
+            WindowBg = windowBg,
+            TitleBg = Col(ImGuiCol.TitleBg),
+            TitleBgActive = Col(ImGuiCol.TitleBgActive),
+            SidebarBg = childBg.W > 0.05f ? childBg : windowBg,
+            PanelBg = childBg.W > 0.05f ? childBg : WithAlpha(frameBg, MathF.Max(frameBg.W * 0.65f, 0.25f)),
+            CardBg = childBg.W > 0.05f ? childBg : WithAlpha(frameBg, MathF.Max(frameBg.W * 0.80f, 0.35f)),
+            CardHeaderBg = Col(ImGuiCol.Header),
+            PopupBg = Col(ImGuiCol.PopupBg),
+            FrameBg = frameBg,
+            FrameBgHovered = Col(ImGuiCol.FrameBgHovered),
+            FrameBgActive = Col(ImGuiCol.FrameBgActive),
+            CellBg = frameBg,
+            CellEmptyBg = WithAlpha(frameBg, frameBg.W * 0.55f),
+            CellHoverBg = Col(ImGuiCol.FrameBgHovered),
+            CellUnavailableBg = WithAlpha(frameBg, frameBg.W * 0.35f),
+            TextPrimary = text,
+            TextSecondary = Vector4.Lerp(text, textDisabled, 0.35f),
+            TextMuted = textDisabled,
+            TextOnAccent = text,
+            Border = border,
+            BorderSubtle = WithAlpha(border, border.W * 0.60f),
+            Separator = separator,
+            LaceAccent = WithAlpha(separator, MathF.Max(separator.W, 0.45f)),
+            AccentPrimary = buttonActive,
+            AccentPrimaryHover = buttonHovered,
+            AccentPrimaryActive = buttonActive,
+            AccentSecondary = Col(ImGuiCol.HeaderHovered),
+            AccentSecondaryHover = Col(ImGuiCol.HeaderActive),
+            AccentGold = Gold,
+            ButtonBg = buttonBg,
+            ButtonHovered = buttonHovered,
+            ButtonActive = buttonActive,
+            DangerBg = NightMaid.DangerBg,
+            DangerHovered = NightMaid.DangerHovered,
+            DangerActive = NightMaid.DangerActive,
+            TableHeaderBg = Col(ImGuiCol.TableHeaderBg),
+            TableRowBg = Col(ImGuiCol.TableRowBg),
+            TableRowAltBg = Col(ImGuiCol.TableRowBgAlt),
+            ScrollbarBg = Col(ImGuiCol.ScrollbarBg),
+            ScrollbarGrab = Col(ImGuiCol.ScrollbarGrab),
+        };
+    }
 
     public static Vector4 FromHex(uint rgb, float alpha = 1.0f)
     {

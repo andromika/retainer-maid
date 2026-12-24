@@ -34,6 +34,7 @@ public sealed class MaidThemeSettings
     private float _uiScale = 1.00f;
 
     public MaidThemeVariant Variant { get; set; } = MaidThemeVariant.NightMaid;
+    public bool UseDalamudTheme { get; set; }
 
     public float UiScale
     {

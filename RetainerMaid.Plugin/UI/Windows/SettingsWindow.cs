@@ -231,18 +231,30 @@ public sealed class SettingsWindow
         MaidPanel.DrawSectionHeader("APPEARANCE — THE MAID'S DRESSING ROOM", theme);
         MaidPanel.DrawLaceSeparator(theme);
 
-        ImGui.TextColored(p.TextSecondary, "Theme Palette:");
-        ImGui.SameLine();
-        if (MaidButton.Small("Night Maid (Dark Gothic)", theme, active: settings.Variant == MaidThemeVariant.NightMaid))
+        var useDalamudTheme = settings.UseDalamudTheme;
+        if (ImGui.Checkbox("Use Dalamud's ImGui Theme", ref useDalamudTheme))
         {
-            _themeManager.SetVariant(MaidThemeVariant.NightMaid);
+            _themeManager.SetUseDalamudTheme(useDalamudTheme);
             _onPersistSettings();
         }
-        ImGui.SameLine();
-        if (MaidButton.Small("Day Maid (Apron Cream & Rose)", theme, active: settings.Variant == MaidThemeVariant.DayMaid))
+        ImGui.TextColored(p.TextMuted, "Uses Dalamud's active ImGui colors and style instead of the Night/Day Maid theme.");
+
+        ImGui.Spacing();
+        using (ImRaii.Disabled(settings.UseDalamudTheme))
         {
-            _themeManager.SetVariant(MaidThemeVariant.DayMaid);
-            _onPersistSettings();
+            ImGui.TextColored(p.TextSecondary, "Theme Palette:");
+            ImGui.SameLine();
+            if (MaidButton.Small("Night Maid (Dark Gothic)", theme, active: !settings.UseDalamudTheme && settings.Variant == MaidThemeVariant.NightMaid))
+            {
+                _themeManager.SetVariant(MaidThemeVariant.NightMaid);
+                _onPersistSettings();
+            }
+            ImGui.SameLine();
+            if (MaidButton.Small("Day Maid (Apron Cream & Rose)", theme, active: !settings.UseDalamudTheme && settings.Variant == MaidThemeVariant.DayMaid))
+            {
+                _themeManager.SetVariant(MaidThemeVariant.DayMaid);
+                _onPersistSettings();
+            }
         }
 
         ImGui.Spacing();
