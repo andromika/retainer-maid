@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using RetainerMaid.Core.Addons;
 using RetainerMaid.Core.Execution;
 using RetainerMaid.Core.Inventory;
 using RetainerMaid.Core.Metadata;
@@ -71,9 +72,10 @@ public sealed class ExecutionWindow
     private string _guidedFeedback = string.Empty;
     private bool _guidedFeedbackIsError;
 
-    private ReconciliationReport? _autoReconciliation;
     private ExecutionCompletionReport? _completionReport;
     private IReadOnlyList<string> _containersNeedingRefresh = [];
+    private IReadOnlyList<IExecutionModeAddon> _executionAddons = [];
+    private IExecutionModeAddon? _selectedAddon;
 
     public ExecutionWindow(
         ThemeManager themeManager,
@@ -124,6 +126,15 @@ public sealed class ExecutionWindow
     }
 
     public bool IsAutomatedRunning => false;
+
+    public void SetExecutionAddons(IReadOnlyList<IExecutionModeAddon> addons)
+    {
+        _executionAddons = addons ?? [];
+        if (_selectedAddon is not null && !_executionAddons.Contains(_selectedAddon))
+        {
+            _selectedAddon = null;
+        }
+    }
 
     public void SetPlanLocked(bool isLocked)
     {
@@ -247,6 +258,12 @@ public sealed class ExecutionWindow
 
     private void DrawSelectedModeView(MaidTheme theme)
     {
+        if (_selectedAddon is not null)
+        {
+            _selectedAddon.DrawExecutionMode();
+            return;
+        }
+
         switch (_selectedMode)
         {
             case ExecutionWorkOrderMode.DryRun:
@@ -265,18 +282,27 @@ public sealed class ExecutionWindow
     {
         var s = theme.Style;
 
-        if (DrawModeButton("GUIDED MODE", _selectedMode == ExecutionWorkOrderMode.Guided, theme))
+        if (DrawModeButton("GUIDED MODE", _selectedAddon is null && _selectedMode == ExecutionWorkOrderMode.Guided, theme))
         {
+            _selectedAddon = null;
             _selectedMode = ExecutionWorkOrderMode.Guided;
         }
         ImGui.SameLine(0, 6f * s.Scale);
 
-        if (DrawModeButton("DRY RUN", _selectedMode == ExecutionWorkOrderMode.DryRun, theme))
+        if (DrawModeButton("DRY RUN", _selectedAddon is null && _selectedMode == ExecutionWorkOrderMode.DryRun, theme))
         {
+            _selectedAddon = null;
             _selectedMode = ExecutionWorkOrderMode.DryRun;
         }
 
-        // Automated mode is disabled on main branch
+        foreach (var addon in _executionAddons)
+        {
+            ImGui.SameLine(0, 6f * s.Scale);
+            if (DrawModeButton(addon.ExecutionModeLabel, _selectedAddon == addon, theme))
+            {
+                _selectedAddon = addon;
+            }
+        }
 
         // Prominent Abort / Stop always visible in header
         var stopLabel = _isPlanLocked ? "ABORT & UNLOCK PLAN" : "STOP";
@@ -299,6 +325,14 @@ public sealed class ExecutionWindow
 
     private void TriggerActiveEmergencyStop()
     {
+        foreach (var addon in _executionAddons)
+        {
+            if (addon.IsExecutionActive)
+            {
+                addon.StopExecution();
+            }
+        }
+
         if (_guidedSession is not null && !_guidedSession.IsFinished)
         {
             _onCancelGuided();

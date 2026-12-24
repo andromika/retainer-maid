@@ -1,5 +1,9 @@
 using System.Reflection;
 using RetainerMaid.Core.Addons;
+using RetainerMaid.Core.Disposition;
+using RetainerMaid.Core.Execution;
+using RetainerMaid.Core.Inventory;
+using RetainerMaid.Core.Planning;
 
 namespace RetainerMaid.Plugin.Services;
 
@@ -10,8 +14,10 @@ namespace RetainerMaid.Plugin.Services;
 public sealed class PluginAddonLoader : IDisposable
 {
     private readonly List<IPluginAddon> _addons = [];
+    private readonly List<IExecutionModeAddon> _executionAddons = [];
 
     public IReadOnlyList<IPluginAddon> Addons => _addons;
+    public IReadOnlyList<IExecutionModeAddon> ExecutionAddons => _executionAddons;
 
     public void LoadFromDirectory(string? directory, PluginAddonContext context)
     {
@@ -36,6 +42,10 @@ public sealed class PluginAddonLoader : IDisposable
                     {
                         addon.Initialize(context);
                         _addons.Add(addon);
+                        if (addon is IExecutionModeAddon execAddon)
+                        {
+                            _executionAddons.Add(execAddon);
+                        }
                         context.LogInfo($"Loaded local addon: {addon.Name}");
                     }
                 }
@@ -55,6 +65,18 @@ public sealed class PluginAddonLoader : IDisposable
         }
     }
 
+    public void UpdateExecutionPlanContext(
+        CharacterInventoryState? state,
+        ReorganizationPlan? plan,
+        CalculatedExecutionPlan? freshPlan,
+        IReadOnlyDictionary<string, DispositionDecision> dispositions)
+    {
+        foreach (var addon in _executionAddons)
+        {
+            addon.UpdatePlanContext(state, plan, freshPlan, dispositions);
+        }
+    }
+
     public void Dispose()
     {
         foreach (var addon in _addons)
@@ -70,5 +92,6 @@ public sealed class PluginAddonLoader : IDisposable
         }
 
         _addons.Clear();
+        _executionAddons.Clear();
     }
 }

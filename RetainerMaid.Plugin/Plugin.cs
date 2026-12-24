@@ -23,6 +23,7 @@ using RetainerMaid.Core.Ownership;
 using RetainerMaid.Core.Persistence;
 using RetainerMaid.Core.Planning;
 using RetainerMaid.Core.Addons;
+using RetainerMaid.Core.Logging;
 using RetainerMaid.Core.Validation;
 using RetainerMaid.Plugin.Services;
 using RetainerMaid.Plugin.UI.Assets;
@@ -391,7 +392,37 @@ public sealed class Plugin : IDalamudPlugin
             PluginDirectory = pluginDir,
             LogInfo = msg => _pluginLog.Information(msg),
             LogError = msg => _pluginLog.Error(msg),
+            ResolveService = type =>
+            {
+                if (type == typeof(ICondition)) return _condition;
+                if (type == typeof(IPlayerState)) return _playerState;
+                if (type == typeof(IGameGui)) return _gameGui;
+                if (type == typeof(IObjectTable)) return _objectTable;
+                if (type == typeof(IDataManager)) return dataManager;
+                if (type == typeof(DalamudInventoryAdapter) || type == typeof(IInventoryDiscoveryService)) return _discoveryAdapter;
+                if (type == typeof(SqliteSnapshotRepository) || type == typeof(ISnapshotRepository) || type == typeof(IExecutionJournalRepository) || type == typeof(INpcSaleAuditRepository)) return _repository;
+                if (type == typeof(IMetadataService)) return _metadataService;
+                if (type == typeof(IGameUiStepHighlightService)) return _stepHighlightService;
+                if (type == typeof(ExecutionPlanManager)) return _executionPlanManager;
+                if (type == typeof(ExecutionCoordinator)) return _executionCoordinator;
+                if (type == typeof(ThemeManager)) return _themeManager;
+                if (type == typeof(IPluginLog)) return _pluginLog;
+                if (type == typeof(ILogSink)) return logSink;
+                return null;
+            },
+            SetPlanLocked = locked =>
+            {
+                _isPlanLockedForExecution = locked;
+                _executionView.SetPlanLocked(locked);
+            },
+            RequestPlanUnlockAndRecalculate = () => UnlockPlanAndRecalculateExecution(DateTimeOffset.UtcNow),
+            CalculateExecutionPlan = () =>
+            {
+                CalculateExecutionPlan();
+                return _executionPlanManager.FreshPlan;
+            },
         });
+        _executionView.SetExecutionAddons(_addonLoader.ExecutionAddons);
 
         if (_discoveryAdapter.IsCharacterLoaded)
         {
@@ -615,6 +646,14 @@ public sealed class Plugin : IDalamudPlugin
     {
         var now = DateTimeOffset.UtcNow;
 
+        foreach (var addon in _addonLoader.ExecutionAddons)
+        {
+            if (addon.IsExecutionActive)
+            {
+                addon.StopExecution();
+            }
+        }
+
         if (_guidedSession is not null && !_guidedSession.IsFinished)
         {
             CancelGuidedRun();
@@ -700,7 +739,15 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (events.Count > 0)
         {
-            if (_guidedSession is not null && !_guidedSession.IsFinished)
+            foreach (var addon in _addonLoader.ExecutionAddons)
+        {
+            if (addon.IsExecutionActive)
+            {
+                addon.StopExecution();
+            }
+        }
+
+        if (_guidedSession is not null && !_guidedSession.IsFinished)
             {
                 _guidedInventoryDirty = true;
             }
@@ -1597,6 +1644,11 @@ public sealed class Plugin : IDalamudPlugin
             _executionPlanManager.Status,
             _executionPlanManager.FreshPlan,
             _executionPlanManager.InvalidationReason);
+        _addonLoader.UpdateExecutionPlanContext(
+            _latestState,
+            _latestPlan,
+            _executionPlanManager.FreshPlan,
+            _latestDispositions);
         RefreshAutomatedWindowView();
     }
 
