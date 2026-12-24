@@ -130,7 +130,7 @@ public sealed class DryRunSimulationSession
                 p.OriginalStack.SubContainerKey,
                 p.OriginalStack.SlotIndex))
             .ToHashSet(StringComparer.Ordinal);
-        var violations = SimulationInvariantChecker.CheckInvariants(InitialState, CurrentSimulatedState, _dispositions, protectedKeys);
+        var violations = SimulationInvariantChecker.CheckInvariants(InitialState, CurrentSimulatedState, protectedKeys);
         InvariantViolations = violations;
 
         if (violations.Count > 0)

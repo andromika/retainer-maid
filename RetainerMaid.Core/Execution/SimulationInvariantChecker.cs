@@ -10,17 +10,14 @@ public static class SimulationInvariantChecker
     public static IReadOnlyList<string> CheckInvariants(
         CharacterInventoryState initial,
         CharacterInventoryState current,
-        IReadOnlyDictionary<string, DispositionDecision> dispositions,
         IReadOnlyCollection<string>? userProtectedSlotKeys = null)
     {
         ArgumentNullException.ThrowIfNull(initial);
         ArgumentNullException.ThrowIfNull(current);
-        ArgumentNullException.ThrowIfNull(dispositions);
 
         var violations = new List<string>();
 
         // 1. Quantity conservation per IdentityKey (no duplication, no loss)
-        _ = dispositions;
         var initialTotals = SumByIdentity(initial);
         var currentTotals = SumByIdentity(current);
 
