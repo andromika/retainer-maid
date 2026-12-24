@@ -50,6 +50,15 @@ The light and dark themes use **[Rosé Pine](https://rosepinetheme.com/)** color
 </p>
 
 
+<p align="center">
+  <img  width="500"   alt="image" src="https://github.com/user-attachments/assets/902f880f-aaab-442b-9001-9d13d8338f53" /><br>
+  <sub>
+<i>(The default Dalamud UI Theme is also an option)</i>
+</sub>
+</p>
+
+
+
 ## Before you begin
 
 Retainer Maid handles many items at once. Keep these points in mind:
