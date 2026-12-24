@@ -13,10 +13,7 @@ public sealed class PlanningCalculationOutput
 }
 
 /// <summary>
-/// Clean top-level entry point orchestrating:
-/// Phase 1 (Pre-Flight Sync & Freshness Gate) ->
-/// Phase 2 (3-Way Reconciliation & Freeze) ->
-/// Phase 3 (Deterministic Plan Solver).
+/// Validates snapshot freshness, reconciles the target plan against live state, and solves an execution plan.
 /// </summary>
 public sealed class ExecutionPlannerService
 {
@@ -45,7 +42,6 @@ public sealed class ExecutionPlannerService
         ArgumentNullException.ThrowIfNull(liveCurrentState);
         ArgumentNullException.ThrowIfNull(retainerOrder);
 
-        // Phase 1: Freshness Gate (no skip or stale-cache override)
         var gateResult = _syncGate.Evaluate(liveCurrentState.HasPremiumSaddlebag, retainerOrder);
         if (!gateResult.IsReady)
         {
@@ -53,10 +49,8 @@ public sealed class ExecutionPlannerService
                 new FreshnessGateBlockedError(gateResult.MissingOrStaleSources, gateResult.StatusMessage));
         }
 
-        // Phase 2: 3-Way State Reconciliation & Freeze
         var reconciled = StateReconciler.Reconcile(presumedOldState, targetPlan, liveCurrentState);
 
-        // Phase 3: Deterministic Plan Solver on immutable frozen snapshots
         var solveResult = _solver.Solve(
             reconciled.FrozenInitialState,
             reconciled.FrozenTargetPlan,

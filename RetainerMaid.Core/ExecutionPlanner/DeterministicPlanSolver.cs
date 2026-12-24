@@ -20,10 +20,8 @@ public readonly record struct UIContext(
 }
 
 /// <summary>
-/// Phase 3: Deterministic Plan Solver (Virtual Simulation).
-/// Operates exclusively on a deep-cloned mutable VirtualState initialized from FrozenInitialState.
-/// Produces deterministic, atomic ExecutionPlan steps with explicit UI context transitions,
-/// saddlebag tab granularity, 80% buffer diversion, full-inventory diversion, and deadlock guards.
+/// Simulates container moves on an isolated <see cref="VirtualState"/> to produce a deterministic
+/// <see cref="ExecutionPlan"/> with explicit UI context transitions and deadlock guards.
 /// </summary>
 public sealed class DeterministicPlanSolver
 {
@@ -62,7 +60,6 @@ public sealed class DeterministicPlanSolver
 
         var ctx = InitSolverContext(frozenInitial, frozenTarget, retainerOrder, explicitInstanceTargets);
 
-        // Guard against unresolvable unique-item conflicts (Equipped/Armoury, locked/staying PlayerInventory, or destination).
         ApplyStaticUniqueConflictGuards(ctx);
 
         if (uniqueConflictPolicy == UniqueConflictPolicy.BlockPlanning && ctx.UntouchedUniqueItems.Count > 0)
@@ -70,7 +67,6 @@ public sealed class DeterministicPlanSolver
             return PlannerResult<ExecutionPlan>.Fail(BuildUniqueConflictError(ctx.UntouchedUniqueItems));
         }
 
-        // Prune any items targeting permanently full containers (0 free slots and 0 movable items leaving).
         IgnoreItemsTargetingPermanentlyFullContainers(ctx);
 
         if (CountMisplacedItems(ctx) == 0)
@@ -96,13 +92,13 @@ public sealed class DeterministicPlanSolver
                 ctx.IgnoredUnmovableItems));
         }
 
-        // Step 0: Flush any items currently in PlayerInventory that belong in Saddlebags
         FlushPlayerToSaddlebags(ctx);
 
         const int currentIndex = 0;
         var passCount = 0;
 
-        // Track last checkpoint where misplaced count strictly decreased so cycles never emit wasted steps.
+        // Keep the last state that actually reduced the number of misplaced items.
+        // If the solver starts cycling, discard work after this point.
         var bestMisplacedCount = CountMisplacedItems(ctx);
         var checkpointStepCount = ctx.Steps.Count;
         var checkpointUI = ctx.CurrentUI;
@@ -113,7 +109,6 @@ public sealed class DeterministicPlanSolver
         {
             var passStartStepCount = ctx.Steps.Count;
 
-            // Pull items from Saddlebags into PlayerInventory if they belong to Retainers/Player and space allows
             PullMisplacedFromSaddlebags(ctx, currentIndex);
 
             for (var stepOffset = 0; stepOffset < retainerOrder.Count; stepOffset++)
@@ -129,7 +124,7 @@ public sealed class DeterministicPlanSolver
                 ProcessRetainer(ctx, idx);
                 FlushPlayerToSaddlebags(ctx);
 
-                // Check Full-Inventory No-Drop Diversion before moving to next retainer
+                // Avoid visiting the next retainer with a full bag when we have nothing to drop off there.
                 if (ctx.State.PlayerInventory.FreeSlots() == 0)
                 {
                     var nextIdx = FindNextActiveRetainerIndex(ctx, idx);
@@ -149,7 +144,6 @@ public sealed class DeterministicPlanSolver
                                 ProcessRetainer(ctx, divertIdx);
                                 FlushPlayerToSaddlebags(ctx);
 
-                                // Return to interrupted retainer if it still has pending work
                                 if (RetainerNeedsVisit(ctx, retainerId))
                                 {
                                     ProcessRetainer(ctx, idx);
@@ -161,10 +155,8 @@ public sealed class DeterministicPlanSolver
                 }
             }
 
-            // Flush any saddlebag-bound items that remain in PlayerInventory
             FlushPlayerToSaddlebags(ctx);
 
-            // Update progress checkpoint whenever misplaced count strictly drops
             var currentMisplaced = CountMisplacedItems(ctx);
             if (currentMisplaced < bestMisplacedCount)
             {
@@ -180,11 +172,6 @@ public sealed class DeterministicPlanSolver
                 break;
             }
 
-            // If still misplaced and zero steps were emitted in this pass:
-            // 1. Try 80% buffer diversion if PlayerInventory is full
-            // 2. Try locking any residual unique-blocked items
-            // 3. Try ignoring items targeting permanently full containers
-            // 4. Otherwise ignore remaining unmovable items and finish cleanly (0% deadlocks).
             if (ctx.Steps.Count == passStartStepCount)
             {
                 if (ctx.State.PlayerInventory.FreeSlots() == 0 && ExecuteBufferDiversion(ctx, originRetainerId: null))
