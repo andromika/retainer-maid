@@ -51,10 +51,19 @@ public sealed class PlanningSettings
     public Dictionary<string, HeuristicCategoryPriorities> HeuristicCategoryPrioritiesByReceiver { get; init; } = new(StringComparer.Ordinal);
     public HashSet<uint> EssentialItemIds { get; init; } = [];
     public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
+    public List<SavedAssignmentTemplate> SavedAssignmentTemplates { get; init; } = [];
 
     public double WeightMove { get; set; } = 1.0;
     public double WeightRetainerVisit { get; set; } = 3.0;
     public double WeightStaging { get; set; } = 0.5;
+}
+
+public sealed class SavedAssignmentTemplate
+{
+    public required string Name { get; set; }
+    public DateTimeOffset SavedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public Dictionary<string, RetainerRoleConfig> RetainerRoles { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, HeuristicCategoryPriorities> HeuristicCategoryPrioritiesByReceiver { get; init; } = new(StringComparer.Ordinal);
 }
 
 public sealed class HeuristicCategoryPriorities

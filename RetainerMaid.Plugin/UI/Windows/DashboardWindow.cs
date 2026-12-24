@@ -143,11 +143,6 @@ public sealed class DashboardWindow
             _onScanRequested();
         }
         ImGui.SameLine();
-        if (MaidButton.Neutral("Reload SQLite Cache", theme))
-        {
-            _onReloadFromDbRequested();
-        }
-        ImGui.SameLine();
         using (ImRaii.Disabled(_isFetchingPrices))
         {
             if (MaidButton.Neutral(_isFetchingPrices ? "Fetching Universalis..." : "Refresh Market Prices", theme))

@@ -1086,7 +1086,7 @@ public sealed class Plugin : IDalamudPlugin
         PublishPlanToAllViews();
     }
 
-    private void PublishPlanToAllViews()
+    private void PublishPlanToAllViews(bool preserveExecutionPlan = false)
     {
         _assignmentsView.UpdateHeuristicContext(_latestPrices, _latestOwnership);
         _organizerState.UpdateData(
@@ -1115,7 +1115,7 @@ public sealed class Plugin : IDalamudPlugin
             _latestState,
             _latestAdvisories);
 
-        if (!_isPlanLockedForExecution)
+        if (!_isPlanLockedForExecution && !preserveExecutionPlan)
         {
             // Creating or updating the planner erases, invalidates and resets all execution state.
             // Execution is never calculated here; it is calculated when the user opens the plan.
@@ -1898,7 +1898,7 @@ public sealed class Plugin : IDalamudPlugin
                     passesRun: 1,
                     recalculationCount: 0,
                     now);
-                UnlockPlanAndRecalculateExecution(now);
+                UnlockPlanAndRecalculateExecution(now, preserveExecutionPlan: true);
             }
         }
     }
@@ -2076,9 +2076,9 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
-    private void UnlockPlanAndRecalculateExecution(DateTimeOffset nowUtc)
+    private void UnlockPlanAndRecalculateExecution(DateTimeOffset nowUtc, bool preserveExecutionPlan = false)
     {
-        if (!_isPlanLockedForExecution)
+        if (!_isPlanLockedForExecution && !preserveExecutionPlan)
         {
             return;
         }
@@ -2099,8 +2099,11 @@ public sealed class Plugin : IDalamudPlugin
 
         _latestExecutionLiveState = null;
         _executionView.SetPlanLocked(false);
-        _executionPlanManager.Invalidate("Inventory changed after execution. Recalculate the execution plan before running again.");
-        _executionView.SetDryRunSession(null);
+        if (!preserveExecutionPlan)
+        {
+            _executionPlanManager.Invalidate("Inventory changed after execution. Recalculate the execution plan before running again.");
+            _executionView.SetDryRunSession(null);
+        }
 
         if (postState is null)
         {
@@ -2149,7 +2152,7 @@ public sealed class Plugin : IDalamudPlugin
                 StackOverrides = _desiredLayout.Overrides,
             });
 
-        PublishPlanToAllViews();
+        PublishPlanToAllViews(preserveExecutionPlan);
     }
 
     private void ToggleOffLimits(uint itemId, bool isOffLimits)
