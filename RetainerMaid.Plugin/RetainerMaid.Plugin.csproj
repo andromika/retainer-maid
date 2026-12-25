@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>RetainerMaid</AssemblyName>
     <RootNamespace>RetainerMaid.Plugin</RootNamespace>
-    <Version>0.9.2.28</Version>
+    <Version>0.9.2.29</Version>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <ImplicitUsings>enable</ImplicitUsings>
     <IconUrl>https://i.imgur.com/qLCLJs2.png</IconUrl>

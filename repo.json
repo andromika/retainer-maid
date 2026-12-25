@@ -4,7 +4,7 @@
     "Name": "Retainer Maid",
     "Description": "No more Retainerocalypse",
     "InternalName": "RetainerMaid",
-    "AssemblyVersion": "0.9.2.28",
+    "AssemblyVersion": "0.9.2.29",
     "TestingAssemblyVersion": null,
     "RepoUrl": "https://github.com/andromika/retainer-maid",
     "ApplicableVersion": "any",
