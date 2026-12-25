@@ -41,18 +41,12 @@ The plugin will read your bags, your retainers, your saddlebags (reg and premium
 The light and dark themes are based off of **[Rosé Pine](https://rosepinetheme.com/)** color scheme ([GitHub](https://github.com/rose-pine)). With a slight tinge of brown as a small reference to Ragnarok Online's Kafras.
 
 <p align="center">
-
-<img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/af35f05b-71ce-4a0e-86b2-3e5908e8e40d" />
-<img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/36694d70-e4de-46e1-ab82-3850876aaba1" />
-
-
-
-
-
+  <img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/af35f05b-71ce-4a0e-86b2-3e5908e8e40d" />
+  <img width="500" height="340" alt="image" src="https://github.com/user-attachments/assets/36694d70-e4de-46e1-ab82-3850876aaba1" />
   <img  width="500"   alt="image" src="https://github.com/user-attachments/assets/902f880f-aaab-442b-9001-9d13d8338f53" /><br>
   <sub>
-<i>(The default Dalamud UI Theme is also an option)</i>
-</sub>
+    <i>(The default Dalamud UI Theme is also an option)</i>
+  </sub>
 </p>
 
 
